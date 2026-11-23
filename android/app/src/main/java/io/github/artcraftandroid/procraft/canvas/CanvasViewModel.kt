@@ -999,8 +999,17 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** What was last copied or cut, for pasting (in this artwork or another). */
     private var clipboard: io.github.artcraftandroid.procraft.core.ThumbnailImage? = null
+    private var clipboardCopiedAt = 0L
     var canPaste by mutableStateOf(false)
         private set
+
+    private fun keepClipboard(image: io.github.artcraftandroid.procraft.core.ThumbnailImage?) {
+        if (image != null) {
+            clipboard = image
+            clipboardCopiedAt = System.currentTimeMillis()
+        }
+        canPaste = clipboard != null
+    }
 
     /** The shape the last stroke snapped to (drawn and held), and whether its handles are shown. */
     var quickShape by mutableStateOf<QuickShapeInfo?>(null)
@@ -2719,8 +2728,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // off the main thread: the picture waits for the canvas to finish any remaking first
         viewModelScope.launch {
             val copied = withContext(Dispatchers.IO) { runCatching { s.copyCanvas() }.getOrNull() }
-            clipboard = copied ?: clipboard
-            canPaste = clipboard != null
+            keepClipboard(copied)
             if (copied != null) showNotice("Canvas copied")
         }
     }
@@ -2731,8 +2739,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             return false
         }
         val cut = session?.cutLayer()
-        clipboard = cut ?: clipboard
-        canPaste = clipboard != null
+        keepClipboard(cut)
         closePanels()
         refresh()
         if (cut != null) showNotice("Layer cut")
@@ -4960,14 +4967,47 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         return withContext(Dispatchers.Default) { sourceFrom(bitmap) }
     }
 
-    /** A picture on the clipboard as a source image; none if there isn't one. */
+    /** The most recently copied picture (from the system clipboard or this app) as a source image; none if there isn't one. */
     suspend fun pastedSource(): ByteArray? {
-        val uri = systemClipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        val clip = systemClipboard?.primaryClip
+        val uri = clip?.let { c ->
+            (0 until c.itemCount).firstNotNullOfOrNull { i -> c.getItemAt(i)?.uri }
+        }
+        val systemTime = if (uri != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            clip.description?.timestamp ?: 0L
+        } else {
+            0L
+        }
+        val internal = clipboard
+        if (uri != null && (internal == null || systemTime >= clipboardCopiedAt)) {
+            decodeSource(uri)?.let { return it }
+        }
+        if (internal != null && internal.rgba.isNotEmpty()) {
+            return withContext(Dispatchers.Default) {
+                val straight = unpremultiplyRgba(internal.rgba)
+                io.github.artcraftandroid.procraft.core.sourceFromPicture(straight, internal.width, internal.height)
+            }
+        }
         if (uri == null) {
             message = "There's no picture to paste."
-            return null
         }
-        return decodeSource(uri)
+        return null
+    }
+
+    /** Turns premultiplied RGBA8 pixels (as [clipboard] holds) into straight RGBA8 for [sourceFromPicture]. */
+    private fun unpremultiplyRgba(src: ByteArray): ByteArray {
+        val out = src.copyOf()
+        var i = 0
+        while (i + 3 < out.size) {
+            val a = out[i + 3].toInt() and 0xFF
+            if (a in 1..254) {
+                out[i] = (((out[i].toInt() and 0xFF) * 255 + a / 2) / a).coerceIn(0, 255).toByte()
+                out[i + 1] = (((out[i + 1].toInt() and 0xFF) * 255 + a / 2) / a).coerceIn(0, 255).toByte()
+                out[i + 2] = (((out[i + 2].toInt() and 0xFF) * 255 + a / 2) / a).coerceIn(0, 255).toByte()
+            }
+            i += 4
+        }
+        return out
     }
 
     /** The editor's tick: the studio brush's [kind] of source becomes [pixels], or shipped image [shipped]. */
@@ -7303,8 +7343,7 @@ addRootLayer()
     }
 
     fun copyLayerContents(l: LayerInfo) {
-        clipboard = session?.copyLayerContents(l.id) ?: clipboard
-        canPaste = clipboard != null
+        keepClipboard(session?.copyLayerContents(l.id))
     }
 
     fun fillLayer(l: LayerInfo) = layerChange { it.fillLayer(l.id) }
