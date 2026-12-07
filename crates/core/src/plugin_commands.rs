@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
+use craft_plugin_host::runtime::{self, Caller, Extern, Linker, Memory, Module, ValType};
 use procraft_engine::document::{LayerId, LayerKind};
 use procraft_engine::geom::IRect;
-use wasmi::{Caller, Extern, Linker, Memory, Module, StoreLimits, ValType};
 
 use crate::CanvasSession;
 use crate::plugin_panel::{PluginPanel, read_panel_with};
@@ -74,7 +74,6 @@ impl PluginPermission {
 /// (a [`CanvasSession`], held unnamed so the plugin list needn't take on all it holds), and the panel
 /// it asked to show or to close meanwhile.
 pub(crate) struct Host {
-    pub(crate) limits: StoreLimits,
     pub(crate) session: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(crate) panel: Option<PluginPanel>,
     pub(crate) close_panel: bool,
@@ -83,6 +82,9 @@ pub(crate) struct Host {
     pub(crate) set_controls: Vec<(usize, f32)>,
     /// The plugin's id, for what only its own may reach (its brushes' data).
     pub(crate) owner: String,
+    /// The id the marks it keeps with layers go by: its own, or that of a plugin it took the place
+    /// of whose marks it keeps (interface 16).
+    pub(crate) marks: String,
     /// What the last utility made, until the plugin reads it.
     pub(crate) answer: Vec<u8>,
     /// While it makes brushes of a file: set when that is no longer wanted (a long call stops at
@@ -94,14 +96,14 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    pub(crate) fn new(limits: StoreLimits) -> Host {
+    pub(crate) fn new() -> Host {
         Host {
-            limits,
             session: None,
             panel: None,
             close_panel: false,
             set_controls: Vec::new(),
             owner: String::new(),
+            marks: String::new(),
             answer: Vec::new(),
             cancel: None,
             file_span: None,
@@ -116,7 +118,7 @@ impl Host {
 
     /// The `len` bytes at `from` were handed a utility: how far into the file it makes brushes of
     /// they reach, if they are of it.
-    fn reads(&self, from: i32, len: i32) {
+    pub(crate) fn reads(&self, from: i32, len: i32) {
         let (Some((start, size)), Some(read)) = (self.file_span, self.read.as_ref()) else { return };
         let (Ok(from), Ok(len)) = (usize::try_from(from), usize::try_from(len)) else { return };
         let end = from.saturating_add(len);
@@ -231,8 +233,14 @@ pub(crate) fn decoded_image(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     (rgba.len() == w * h * 4).then_some((width, height, rgba))
 }
 
+/// The app's picture decoder given to the shared host's utilities (version 2's `decode_image`),
+/// once.
+pub(crate) fn give_decoder() {
+    craft_plugin_host::utilities::set_decoder(decoded_image);
+}
+
 /// The utilities, put in `linker` for any plugin's module to import.
-fn link_utilities(linker: &mut Linker<Host>) -> Result<(), wasmi::Error> {
+fn link_utilities(linker: &mut Linker<Host>) -> Result<(), runtime::Error> {
     fn handed(caller: &Caller<'_, Host>, from: i32, len: i32) -> Option<Vec<u8>> {
         let len = usize::try_from(len).ok().filter(|&n| n <= MOST_HANDED)?;
         read_bytes(caller, from, len)
@@ -286,7 +294,7 @@ fn read_text(caller: &Caller<'_, Host>, at: i32, len: i32) -> Option<String> {
 
 /// The rectangle (`x`, `y`, `w` × `h`) if it is wholly on a canvas `size` big and not too many
 /// pixels; with its size in bytes.
-fn rect_on(size: (u32, u32), x: i32, y: i32, w: i32, h: i32) -> Option<(IRect, usize)> {
+pub(crate) fn rect_on(size: (u32, u32), x: i32, y: i32, w: i32, h: i32) -> Option<(IRect, usize)> {
     let (w, h) = (u32::try_from(w).ok().filter(|&w| w > 0)?, u32::try_from(h).ok().filter(|&h| h > 0)?);
     if u64::from(w) * u64::from(h) > MOST_PIXELS {
         return None;
@@ -316,11 +324,56 @@ impl Drop for PluginStep<'_> {
     }
 }
 
+/// [`PluginStep`] holding its artwork, for a version 2 plugin's message (see `plugin_host.rs`): begun
+/// as the message first changes the artwork, and one step once the message is done.
+pub(crate) struct OwnedPluginStep(Arc<CanvasSession>);
+
+impl OwnedPluginStep {
+    /// Begun once no stroke is being drawn (waiting at most `most`, or until `stop` says to stop
+    /// waiting), so it never ends a stroke before the pen lifts; and how long it waited. From the
+    /// plugin's own thread, never the interface's.
+    pub(crate) fn begin_after_pen(
+        session: Arc<CanvasSession>,
+        most: std::time::Duration,
+        stop: impl Fn() -> bool,
+    ) -> (OwnedPluginStep, std::time::Duration) {
+        let started = std::time::Instant::now();
+        loop {
+            let mut st = session.shared.lock();
+            // (looked at and marked under one hold of the canvas: no stroke begins in between)
+            if st.stroke.is_none() || stop() || started.elapsed() >= most {
+                session.mark_plugin_step(&mut st);
+                drop(st);
+                return (OwnedPluginStep(session), started.elapsed());
+            }
+            drop(st);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    pub(crate) fn session(&self) -> &Arc<CanvasSession> {
+        &self.0
+    }
+}
+
+impl Drop for OwnedPluginStep {
+    fn drop(&mut self) {
+        self.0.end_plugin_step();
+    }
+}
+
 impl CanvasSession {
     /// Marks the history before a plugin's action or panel touch: until what this gives goes, no
     /// stroke begins and undo and redo wait (they would join the plugin's step).
     pub(crate) fn plugin_step(&self) -> PluginStep<'_> {
         let mut st = self.shared.lock();
+        self.mark_plugin_step(&mut st);
+        drop(st);
+        PluginStep(self)
+    }
+
+    /// [`CanvasSession::plugin_step`]'s mark, the canvas held.
+    fn mark_plugin_step(&self, st: &mut crate::State) {
         st.finish_stroke();
         // (one inside another, an event told during an action, joins its step)
         if st.plugin_stepping == 0
@@ -329,8 +382,6 @@ impl CanvasSession {
             canvas.mark_steps();
         }
         st.plugin_stepping += 1;
-        drop(st);
-        PluginStep(self)
     }
 
     /// What a plugin's action changed becomes one step undo takes back.
@@ -343,11 +394,15 @@ impl CanvasSession {
         {
             canvas.collapse_steps();
         }
+        // what a plugin changed tells no plugin (version 2's `layer.change`), so none sets another off
+        if st.plugin_stepping == 0 {
+            st.v2_told_revision = st.revision;
+        }
         self.shared.frame(st);
     }
 
     /// `part` (premultiplied RGBA8, its rows) written over layer `id` inside `rect`.
-    fn plugin_write(&self, id: u64, rect: IRect, part: Vec<u8>) -> bool {
+    pub(crate) fn plugin_write(&self, id: u64, rect: IRect, part: Vec<u8>) -> bool {
         if !paintable(self, id) {
             return false;
         }
@@ -364,7 +419,7 @@ impl CanvasSession {
 
 /// The utilities and the app's functions `granted` gives, put in `linker` for a plugin's module
 /// to import.
-pub(crate) fn link(linker: &mut Linker<Host>, granted: &[PluginPermission]) -> Result<(), wasmi::Error> {
+pub(crate) fn link(linker: &mut Linker<Host>, granted: &[PluginPermission]) -> Result<(), runtime::Error> {
     link_utilities(linker)?;
     if granted.contains(&PluginPermission::View) {
         // how far the canvas is turned on the screen, clockwise, in radians (-pi to pi)
@@ -398,7 +453,7 @@ pub(crate) fn link(linker: &mut Linker<Host>, granted: &[PluginPermission]) -> R
         })?;
         // the number the plugin keeps with a layer, 0 for none (interface 10)
         linker.func_wrap(FROM, "layer_mark", |caller: Caller<'_, Host>, layer: i64| -> i64 {
-            session(&caller).map_or(0, |s| s.layer_mark(&caller.data().owner, layer as u64))
+            session(&caller).map_or(0, |s| s.layer_mark(&caller.data().marks, layer as u64))
         })?;
         linker.func_wrap(FROM, "current_layer", |caller: Caller<'_, Host>| -> i64 {
             let found = session(&caller).and_then(|s| s.layers().iter().find(|l| l.current).map(|l| l.id));
@@ -445,7 +500,7 @@ pub(crate) fn link(linker: &mut Linker<Host>, granted: &[PluginPermission]) -> R
         })?;
         // a number kept with a layer for the plugin, saved with the artwork, 0 taking it off
         linker.func_wrap(FROM, "set_layer_mark", |caller: Caller<'_, Host>, layer: i64, mark: i64| -> i32 {
-            session(&caller).map_or(0, |s| i32::from(s.set_layer_mark(&caller.data().owner, layer as u64, mark)))
+            session(&caller).map_or(0, |s| i32::from(s.set_layer_mark(&caller.data().marks, layer as u64, mark)))
         })?;
     }
     if granted.contains(&PluginPermission::Brush) {
@@ -502,7 +557,12 @@ pub(crate) fn link(linker: &mut Linker<Host>, granted: &[PluginPermission]) -> R
             // its brushes found by their keys, as the library is now
             let s = session(&caller);
             let brush = |key: i64| s.as_ref().and_then(|s| s.plugin_brush(key));
-            let Some(panel) = read.as_deref().and_then(|json| read_panel_with(json, &brush)) else { return 0 };
+            // its own controls by their keys, under its id (interface 15)
+            let owner = caller.data().owner.clone();
+            let control = |key: &str| crate::plugin_file::valid_key(key).then(|| format!("{owner}.{key}"));
+            let Some(panel) = read.as_deref().and_then(|json| read_panel_with(json, &brush, &control)) else {
+                return 0;
+            };
             // one that asks for a key press has somewhere for it to go
             let takes = |name: &str| caller.get_export(name).and_then(Extern::into_func).is_some();
             if panel.key_press && !(takes(crate::plugin_run::PANEL_KEY) && takes(crate::plugin_run::KEY_BUFFER)) {

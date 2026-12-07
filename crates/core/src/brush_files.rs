@@ -14,6 +14,8 @@ use procraft_engine::textures::{self, TEXTURE_SIZE, grain, shape};
 
 use crate::brush_library::LibrarySet;
 pub use crate::plugin_brushes::BrushFileBytes;
+use crate::stand_ins::{blank_grain, drawn_grain, drawn_shape};
+use crate::stock_images;
 use crate::{CanvasSession, MobileError};
 
 /// The set brushes from single brush files go into.
@@ -90,6 +92,17 @@ impl CanvasSession {
     }
 
     fn brush_pictures(&self, brush: &Brush, set: u32, index: u32) -> Made {
+        // its pictures still in their files (or still to be drawn) read on twins of their own, let
+        // go once written: a library of thousands written out held every brush's after (#415)
+        let mut apart = brush.clone();
+        crate::brushes::each_source(&mut apart, &mut |source| {
+            if !source.pixels.is_drawn()
+                && let Some(twin) = source.pixels.twin()
+            {
+                source.pixels = twin;
+            }
+        });
+        let brush = &apart;
         // the preview it came with, else one drawn
         let thumbnail = brush.thumbnail.as_deref().map(<[u8]>::to_vec).unwrap_or_else(|| {
             self.brush_preview_for_file(set, index, THUMBNAIL.0, THUMBNAIL.1)
@@ -256,15 +269,19 @@ impl CanvasSession {
                 }
                 let mut st = self.shared.lock();
                 brushes.iter_mut().for_each(|b| st.grain_store.take(b));
+                // (the big pictures of the stock images a set's brushes name are made as each is
+                // chosen, not all of them now)
                 let name = if name.trim().is_empty() { IMPORTED.to_owned() } else { name.trim().to_owned() };
                 let origins = vec![None; brushes.len()];
-                st.library.insert(0, LibrarySet { name, brushes, origins, icon: crate::brush_library::IMPORTED_ICON });
+                let icon = crate::brush_library::IMPORTED_ICON;
+                st.library.insert(0, LibrarySet { name, brushes, origins, icon, plugin: None });
                 st.move_brush_refs(|(rs, ri)| Some((rs + 1, ri)));
                 Some(0)
             }
             ReadBrushes::One(mut brush) => {
                 let mut st = self.shared.lock();
                 st.grain_store.take(&mut brush);
+                crate::big_pictures::make_ahead(crate::big_pictures::reached_by(&brush));
                 let at = match st.library.iter().position(|s| s.name == IMPORTED) {
                     Some(at) => at,
                     None => {
@@ -275,6 +292,7 @@ impl CanvasSession {
                                 brushes: Vec::new(),
                                 origins: Vec::new(),
                                 icon: crate::brush_library::IMPORTED_ICON,
+                                plugin: None,
                             },
                         );
                         st.move_brush_refs(|(rs, ri)| Some((rs + 1, ri)));
@@ -430,6 +448,12 @@ pub struct BrushFileReading {
     /// What to say once an engine has had the file (a title, if it is to be asked to be read, and
     /// the text): what came in, or what went wrong.
     notice: std::sync::Mutex<Option<(Option<String>, String)>>,
+    /// The brushes' folder each brush read puts its pictures in as it is read, not holding them
+    /// (see `brush_pictures::spill`); none: held.
+    spill_to: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// The makers' pictures and signatures read so far, by their bytes' hash: every brush of a set
+    /// naming the same shares one (each held its own, a set's maker's picture thousands of times).
+    makers: std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<[u8]>>>,
 }
 
 #[uniffi::export]
@@ -520,11 +544,40 @@ impl BrushFileReading {
     }
 
     /// `file` made a brush, unless the reading was stopped; counted.
+    /// `brush`'s maker's picture and signature (and its second's) shared with the brushes read
+    /// before it that have the same.
+    fn share_makers(&self, brush: &mut Brush) {
+        let mut makers = self.makers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(author) = brush.author.as_mut() {
+            for picture in [&mut author.picture, &mut author.signature].into_iter().flatten() {
+                let shared = makers.entry(crate::project::pixels_hash(picture)).or_insert_with(|| picture.clone());
+                if **shared == **picture {
+                    *picture = std::sync::Arc::clone(shared);
+                }
+            }
+        }
+        drop(makers);
+        if let Some(second) = brush.secondary.as_deref_mut() {
+            self.share_makers(second);
+        }
+    }
+
     fn made(&self, file: Option<BrushFile>) -> Option<Brush> {
         if self.cancelled() {
             return None;
         }
-        let brush = file.map(|f| brush_from(&f));
+        let mut brush = file.map(|f| brush_from(&f));
+        if let Some(brush) = brush.as_mut() {
+            self.share_makers(brush);
+        }
+        let spill_to = self.spill_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let (Some(brush), Some(dir)) = (brush.as_mut(), spill_to) {
+            crate::brush_pictures::spill(
+                &dir.join(crate::brush_pictures::FOLDER),
+                &crate::grain_store::folder_in(&dir),
+                brush,
+            );
+        }
         self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         brush
     }
@@ -548,6 +601,9 @@ pub fn read_brushes_from(
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name.as_str(), ""));
     let stem = stem.trim().to_owned();
     let other = OTHER_BRUSH_EXTENSIONS.iter().any(|o| o.eq_ignore_ascii_case(ext));
+    // each brush's pictures put in their files as it is read, so however many there are only a
+    // few are held (thousands of them closed the app on a phone, #415)
+    *reading.spill_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = crate::brush_pictures::spill_folder();
     if !other && let Some(zip) = procraft_engine::zip::ZipReader::open(path) {
         if ext.eq_ignore_ascii_case(brushlibrary::EXTENSION) || brushlibrary::is_library(zip.names()) {
             reading.begin(zip.names().filter(|n| n.ends_with(".brush")).count());
@@ -2347,7 +2403,7 @@ pub(crate) fn brush_from(file: &BrushFile) -> Brush {
         roughness: stock(&file.roughness),
     };
     // its own preview, if it can be shown
-    b.thumbnail = file.thumbnail.as_deref().filter(|t| thumbnail_pixels(t).is_some()).map(Into::into);
+    b.thumbnail = file.thumbnail.as_deref().filter(|t| own_thumbnail_pixels(t).is_some()).map(Into::into);
     // drawn by a plugin's brush engine, if one was
     b.engine = file.engine.as_ref().map(|(engine, data)| procraft_engine::brush::OutsideBrush {
         engine: engine.clone(),
@@ -2365,6 +2421,13 @@ pub(crate) fn brush_from(file: &BrushFile) -> Brush {
 
 /// A preview image (PNG) as premultiplied RGBA8, with its width and height; none if it can't be
 /// read.
+/// A brush's own preview's pixels (see [`thumbnail_pixels`]), none for the clear 1 × 1 stand-in a
+/// set file holds where no stroke could be drawn for it as it was written (a plugin's set, written
+/// with no GPU): shown as supplied, each such brush was blank in the library (Discord, 12-04).
+pub(crate) fn own_thumbnail_pixels(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    thumbnail_pixels(bytes).filter(|(w, h, rgba)| !(*w == 1 && *h == 1 && rgba.get(3) == Some(&0)))
+}
+
 pub(crate) fn thumbnail_pixels(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h, channels, buf) = decode_picture(bytes)?;
     let mut rgba = Vec::with_capacity(w * h * 4);
@@ -2422,8 +2485,17 @@ pub(crate) fn shape_for(t: &Texture) -> (Option<u32>, Option<Source>, Option<f32
                 (Some(shape::GRAINY_DISC), None, None)
             }
         },
-        Texture::Stock { name, inverted } => drawn_shape(&shape_stand_in(name, *inverted)),
-        Texture::Drawn(s) => drawn_shape(s),
+        Texture::Stock { name, inverted } => stock_shape_for(&shape_stand_in(name, *inverted)),
+        Texture::Drawn(s) => stock_shape_for(s),
+    }
+}
+
+fn stock_shape_for(s: &StandIn) -> (Option<u32>, Option<Source>, Option<f32>) {
+    if let Some(source) = stock_images::source(s.key, s.inverted) {
+        let hardness = if let Pick::Round(h) = s.pick { Some(h) } else { None };
+        (None, Some(source), hardness)
+    } else {
+        drawn_shape(s)
     }
 }
 
@@ -2441,151 +2513,6 @@ pub(crate) fn shape_stand_in(name: &str, inverted: bool) -> StandIn {
     StandIn { pick, key, inverted }
 }
 
-/// The shape a stand-in for a stock one draws (see [`shape_for`]), its image drawn the first time
-/// it is wanted.
-fn drawn_shape(s: &StandIn) -> (Option<u32>, Option<Source>, Option<f32>) {
-    let (key, inverted) = (s.key, s.inverted);
-    let i = match s.pick {
-        Pick::Round(hardness) => return (None, None, Some(hardness)),
-        // a plain image: the stamp's whole square (nothing, inverted)
-        Pick::Blank => {
-            let fill = if inverted { 0 } else { 255 };
-            return (
-                None,
-                Some(drawn(SHAPE, s, TEXTURE_SIZE, move |_| Some(vec![fill; TEXTURE_SIZE * TEXTURE_SIZE]))),
-                None,
-            );
-        }
-        // a tip printed in dots: ours dotted on the same lattice, each dot as big as the stock
-        // tip's ink there
-        Pick::Halftone(lattice) => {
-            let measured = (
-                textures::stock_shape_rows_of(key, inverted),
-                textures::stock_shape_cols_of(key, inverted),
-                textures::stock_shape_tones_of(key, inverted),
-            );
-            let (Some(rows), Some(cols), Some(tones)) = measured else { return (Some(shape::STOCK_DOTS), None, None) };
-            let most = sharpest(textures::stock_shape_side(key));
-            let dots = drawn(SHAPE, s, most, move |side| {
-                let cover = tones.iter().map(|&t| f32::from(t)).sum::<f32>() / (tones.len().max(1) as f32 * 255.0);
-                Some(textures::halftone_shape_at(lattice, &rows, &cols, cover, side))
-            });
-            return (Some(shape::STOCK_DOTS), Some(dots), None);
-        }
-        Pick::Ours(None) => return (None, None, None),
-        Pick::Ours(Some(i)) => i,
-    };
-    // our shape with the stock one's own lights and darks and its rows' share of the ink, where
-    // they were measured: all of the stock one as its brush shows it (inverted, for one that
-    // inverts it: most stock tips are drawn dark on white), our shape as it is
-    let Some(tones) = textures::stock_shape_tones_of(key, inverted) else { return (Some(i), None, None) };
-    if i >= textures::SHAPE_COUNT {
-        return (Some(i), None, None);
-    }
-    // drawn sharper for a big stamp (up to the real tip's own size) where ours shows more so, or
-    // takes marks finer than its texels show
-    let marked = textures::stock_shape_feature_of(key).flatten().is_some();
-    let most =
-        if textures::shape_sharpens(i) || marked { sharpest(textures::stock_shape_side(key)) } else { TEXTURE_SIZE };
-    let retoned = drawn(SHAPE, s, most, move |side| {
-        let mut pixels = textures::shape_at(i, side)?;
-        // as wide and tall as the real tip, where it lies in its square (the grainy square,
-        // standing in for a tip we know nothing else of, takes its outline across and down below)
-        if i != shape::STOCK_GRAINY_SQUARE
-            && let (Some(rows), Some(cols)) =
-                (textures::stock_shape_rows_of(key, inverted), textures::stock_shape_cols_of(key, inverted))
-            && let Some(fitted) = textures::fitted_to_box(&pixels, &rows, &cols)
-        {
-            pixels = fitted;
-        }
-        // its marks as fine as the real tip's: standing in for a tip we know nothing else of, the
-        // grainy square (smooth for a solid one); any other shape of ours takes them over itself,
-        // but one drawn to the picture, which has its own
-        let drawn = textures::drawn_to_stock(i);
-        if let Some(feature) = textures::stock_shape_feature_of(key).filter(|_| !drawn) {
-            let cover = tones.iter().map(|&t| f32::from(t)).sum::<f32>() / (tones.len().max(1) as f32 * 255.0);
-            if i == shape::STOCK_GRAINY_SQUARE {
-                pixels = textures::grainy_square_at(feature, cover, side);
-            } else if let Some(marked) = textures::textured_shape(&pixels, feature, cover) {
-                pixels = marked;
-            }
-        }
-        // its streaks and gaps across the stroke first (and, standing in for a tip we know
-        // nothing else of, its outline across too)
-        let rows = textures::stock_shape_rows_of(key, inverted).filter(|_| !drawn);
-        let cols = textures::stock_shape_cols_of(key, inverted).filter(|_| i == shape::STOCK_GRAINY_SQUARE);
-        let striped = match (rows, cols) {
-            (Some(rows), Some(cols)) => Some(textures::shaped(&pixels, &rows, &cols)),
-            (Some(rows), None) => Some(textures::striped(&pixels, &rows)),
-            _ => None,
-        };
-        let pixels = striped.as_deref().unwrap_or(&pixels);
-        Some(textures::retoned_shape(pixels, &tones, &textures::SHAPE_TONE_SHARES))
-    });
-    (Some(i), Some(retoned), None)
-}
-
-/// What [`drawn`] draws: a shape or a grain.
-const SHAPE: u8 = 0;
-const GRAIN: u8 = 1;
-
-/// A stand-in drawn, as what it is drawn from tells it apart from any other.
-type DrawnKey = (u8, u64, bool, [u32; 4]);
-
-/// The stand-ins made already, while a brush holds them: brushes standing in for the same stock
-/// image share its pixels, drawn once, rather than each drawing and holding its own.
-static DRAWN: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<DrawnKey, procraft_engine::brush::WeakPixels>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// Stand-in `s` (a shape or a grain, `kind`), its image what `draw` draws at a side (`TEXTURE_SIZE`
-/// square the first time it is wanted, sharper up to `most` a side for a big stamp or tile), or
-/// another brush's for the same; known by what it is drawn from, and as standing in for the stock
-/// image `s` is for.
-fn drawn(
-    kind: u8,
-    s: &StandIn,
-    most: usize,
-    draw: impl Fn(usize) -> Option<Vec<u8>> + Send + Sync + 'static,
-) -> Source {
-    let pick = match s.pick {
-        Pick::Round(h) => [1, h.to_bits(), 0, 0],
-        Pick::Blank => [2, 0, 0, 0],
-        Pick::Ours(i) => [3, i.unwrap_or(u32::MAX), 0, 0],
-        Pick::Halftone([(a, b), (c, d)]) => [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()],
-    };
-    let key: DrawnKey = (kind, s.key, s.inverted, pick);
-    // its id: FNV-1a of what it is drawn from
-    let words = [u64::from(kind), s.key, u64::from(s.inverted)].into_iter().chain(pick.map(u64::from));
-    let id = words
-        .flat_map(u64::to_le_bytes)
-        .fold(0x6c62_272e_07bb_0142u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    let mut map = DRAWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let pixels = match map.get(&key).and_then(procraft_engine::brush::WeakPixels::upgrade) {
-        Some(pixels) => pixels,
-        None => {
-            if map.len() >= 1024 {
-                map.retain(|_, pixels| pixels.upgrade().is_some());
-            }
-            let pixels = procraft_engine::brush::Pixels::later_at(most, draw);
-            map.insert(key, pixels.downgrade());
-            pixels
-        }
-    };
-    Source::drawn_later(id, pixels).standing_in_for(s.key)
-}
-
-/// The most pixels a side a stand-in for a stock image `side` pixels across (if it is known) is drawn
-/// at, sharper, for a big stamp or tile: as far as the image itself goes (the largest power of two
-/// in it), up to [`textures::SHARPEST`]; that, for one not known.
-fn sharpest(side: Option<usize>) -> usize {
-    match side {
-        Some(side) if side >= TEXTURE_SIZE => (1 << side.ilog2()).min(textures::SHARPEST),
-        Some(_) => TEXTURE_SIZE,
-        None => textures::SHARPEST,
-    }
-}
-
 /// The lattice a stock tip printed in dots has its dots on, as [`textures::halftone_shape`] takes it
 /// (each set of rows as its cycles across and down the image), as measured; none for any other.
 fn halftone_lattice(name: &str) -> Option<[(f32, f32); 2]> {
@@ -2595,7 +2522,7 @@ fn halftone_lattice(name: &str) -> Option<[(f32, f32); 2]> {
 }
 
 /// Our stand-in for the stock shape `name`: our nearest shape, or the round tip at a hardness, or
-/// (blank) the whole square.
+/// a small soft dot, or (blank) the whole square.
 fn stock_stand_in(name: &str) -> Pick {
     let n = name.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| names(&n, w));
@@ -2611,6 +2538,9 @@ fn stock_stand_in(name: &str) -> Pick {
     } else if has(&["oval"]) {
         // a flat oval, not the round tip (as wide as its tones say, where they were measured)
         Pick::Ours(Some(shape::SLIM_OVAL))
+    } else if says(&["point"]) {
+        // a small soft dot in the middle of the square, not a square of grain
+        Pick::Point
     } else if has(&["medium-hard", "medium hard", "mediumhard"]) {
         Pick::Round(0.75)
     } else if says(&["hard", "pen", "solid", "round"]) && !has(&["soft", "ink", "rect", "glow"]) {
@@ -2768,77 +2698,68 @@ const EVEN_PREVIEW: f32 = 0.95;
 /// says nothing of its grain.
 const OPAQUE_PREVIEW: f32 = 0.99;
 
-/// The grain for a file's: its image, or our nearest, or none. A stock grain whose name says nothing
-/// we know stands in as a dark speckle if the brush's own preview (`preview`, a PNG) draws faintly,
-/// as none if its middle draws evenly, else as a light mottle, as most stock grains are.
+/// The grain for a file's: its image, or our nearest. A file with no grain to show (none named or
+/// carried, or a picture that can't be read) has the blank grain, white all over, as it does when
+/// it names it: its grain blend mode still combines it with the shape (a white grain dodged paints
+/// in full), so it is never left out. A stock grain whose name says nothing we know stands in as a
+/// dark speckle if the brush's own preview (`preview`, a PNG) draws faintly, as the blank grain if
+/// its middle draws evenly, else as a light mottle, as most stock grains are.
 pub(crate) fn grain_for(t: &Texture, preview: Option<&[u8]>) -> (Option<u32>, Option<Source>) {
     match t {
-        Texture::None => (None, None),
+        Texture::None => blank_grain(false),
         Texture::Image { bytes, inverted } => match gray_texture(bytes, *inverted) {
             Some(s) => (None, Some(s)),
-            None => (Some(grain::PAPER), None),
+            None => {
+                log::warn!("a brush file's grain can't be read: drawing with a blank one");
+                blank_grain(*inverted)
+            }
         },
-        Texture::Stock { name, inverted } => drawn_grain(&grain_stand_in(name, *inverted, preview)),
-        Texture::Drawn(s) => drawn_grain(s),
+        Texture::Stock { name, inverted } => {
+            let s = grain_stand_in(name, *inverted, preview);
+            let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            if !name.to_ascii_lowercase().contains("blank")
+                && let Some(source) = stock_images::source(s.key, s.inverted)
+            {
+                return (None, Some(source));
+            }
+            drawn_grain(&s)
+        }
+        Texture::Drawn(s) => {
+            if s.pick != Pick::Blank
+                && let Some(source) = stock_images::source(s.key, s.inverted)
+            {
+                (None, Some(source))
+            } else {
+                drawn_grain(s)
+            }
+        }
     }
 }
 
-/// Our stand-in for the stock grain a brush file names `name`, chosen by what its name says (none
-/// for a blank one); one whose name says nothing we know by the brush's own preview (`preview`, a
-/// PNG): a dark speckle if it draws faintly, none if its middle draws evenly, else a light mottle.
+/// Our stand-in for the stock grain a brush file names `name`, chosen by what its name says (the
+/// blank grain for a blank one); one whose name says nothing we know by the brush's own preview
+/// (`preview`, a PNG): a dark speckle if it draws faintly, the blank grain if its middle draws
+/// evenly, else a light mottle.
 pub(crate) fn grain_stand_in(name: &str, inverted: bool, preview: Option<&[u8]>) -> StandIn {
     let n = name.to_lowercase();
     let unknown = || match preview.and_then(preview_look) {
-        Some(PreviewLook::Faint) => Some(grain::SPECKLED),
-        // about white: as good as none
-        Some(PreviewLook::Even) => None,
-        _ => Some(grain::MOTTLED),
+        Some(PreviewLook::Faint) => Pick::Ours(Some(grain::SPECKLED)),
+        // about white
+        Some(PreviewLook::Even) => Pick::Blank,
+        _ => Pick::Ours(Some(grain::MOTTLED)),
     };
-    let image = if n.contains("blank") { None } else { named_grain(&n).map_or_else(unknown, Some) };
-    StandIn { pick: Pick::Ours(image), key: textures::stock_key(name), inverted }
-}
-
-/// The grain a stand-in for a stock one draws (see [`grain_for`]), its image drawn the first time
-/// it is wanted: our pattern with the stock grain's own lights and darks, where they were measured;
-/// one drawn to the stock image's proportions as it is drawn (measured smaller, the stock image's
-/// fine lines and dots go grey, which would take the pattern's contrast).
-fn drawn_grain(s: &StandIn) -> (Option<u32>, Option<Source>) {
-    let Pick::Ours(Some(i)) = s.pick else { return (None, None) };
-    let (key, inverted) = (s.key, s.inverted);
-    let invert = move |mut pixels: Vec<u8>| {
-        if inverted {
-            pixels.iter_mut().for_each(|v| *v = 255 - *v);
-        }
-        pixels
-    };
-    let tones = textures::stock_grain_tones_of(key);
-    let source = if textures::drawn_by_octaves(i)
-        && let (Some((_, octaves)), Some(tones)) = (textures::stock_grain_octaves_of(key), tones)
-    {
-        // a paper or a wash: noise as strong at each size as the stock image is, with its tones
-        // (tiled as a share of that image is; its finest octave is its texels, nothing finer known)
-        Some(drawn(GRAIN, s, TEXTURE_SIZE, move |_| Some(invert(textures::octave_grain(&octaves, &tones)))))
-    } else if i < textures::GRAIN_COUNT && (textures::drawn_to_stock_size(i) || tones.is_some()) {
-        // drawn sharper for a big tile (up to the stock image's own size) where ours shows more so
-        let most = if textures::grain_sharpens(i) { sharpest(textures::stock_grain_side(key)) } else { TEXTURE_SIZE };
-        Some(drawn(GRAIN, s, most, move |side| {
-            let pattern = textures::grain_at(i, side)?;
-            let pixels = match tones.filter(|_| !textures::drawn_to_stock_size(i)) {
-                Some(tones) => textures::retoned(&pattern, &tones, &textures::TONE_SHARES),
-                None => pattern,
-            };
-            Some(invert(pixels))
-        }))
-    } else {
-        None
-    };
-    (Some(i), source)
+    let pick =
+        if n.contains("blank") { Pick::Blank } else { named_grain(&n).map_or_else(unknown, |g| Pick::Ours(Some(g))) };
+    StandIn { pick, key: textures::stock_key(name), inverted }
 }
 
 /// The source a file's metalness or roughness is painted through: its image, or our nearest grain
 /// to a stock image it names, or none (the amount all over) for one it can't show or names in
 /// words we don't know.
 pub(crate) fn material_for(t: &Texture) -> (Option<u32>, Option<Source>) {
+    if let Some(source) = stock_images::material(t) {
+        return (None, Some(source));
+    }
     match t {
         Texture::None => (None, None),
         Texture::Image { bytes, inverted } => (None, gray_texture(bytes, *inverted)),
@@ -2888,6 +2809,10 @@ fn named_grain(n: &str) -> Option<u32> {
         (&["hatch"], grain::HATCHING),
         (&["crumple", "crease", "fold"], grain::CRUMPLED),
         (&["stipple"], grain::STIPPLE),
+        // water lit from above: light refracted into a web of bright lines on the dark
+        (&["refract", "caustic"], grain::CAUSTICS),
+        // a sea's face: long bright ripples running across, as our wood's rings do (not its foam)
+        (&["artery-ocean", "ripple"], grain::WOOD),
         (&["wash", "water", "wet"], grain::WASH),
         // ink dried in patches, most of it bare
         (&["dry"], grain::DRY_PATCHES),
@@ -2898,6 +2823,9 @@ fn named_grain(n: &str) -> Option<u32> {
         (&["scale"], grain::SCALES),
         (&["hex", "honeycomb"], grain::HEXAGONS),
         (&["leather", "skin"], grain::LEATHER),
+        // bark chips heaped every way, of every size (not a trunk's furrows): stood in as the
+        // noise of the stock image's own octaves
+        (&["brush-preset-bark"], grain::WASH),
         (&["bark"], grain::BARK),
         (&["rust"], grain::RUST),
         (&["scratch"], grain::SCRATCHES),
@@ -2925,7 +2853,11 @@ fn gray_texture(bytes: &[u8], inverted: bool) -> Option<Source> {
 /// What the image of a brush file's grain gives it beyond `source`: its width, and the image at up
 /// to [`FULL_GRAIN_MOST`] a side if it has more than `source` holds.
 fn grain_file_for(t: &Texture, source: Option<&Source>) -> Option<GrainFile> {
-    let (Texture::Image { bytes, inverted }, Some(source)) = (t, source) else { return None };
+    let source = source?;
+    if let Some(width) = stock_images::width_of(source) {
+        return Some(GrainFile { source: source.id, width, full: None });
+    }
+    let Texture::Image { bytes, inverted } = t else { return None };
     let (w, h, channels, buf) = decode_picture(bytes)?;
     Some(GrainFile { source: source.id, width: w as u32, full: full_image((w, h, channels), &buf, *inverted) })
 }
@@ -3009,13 +2941,16 @@ fn shape_pixels(b: &Brush) -> Vec<u8> {
     if let Some(img) = b.shape.image.and_then(textures::shape_image) {
         return img.pixels;
     }
-    // the round tip filling the image, its edge as soft as the brush's hardness says
+    // the round tip as a stock tip is drawn, across the share of the image that the sizes in files
+    // go by (the file keeps the stamp's square, of which our round tip covers that share), its
+    // edge as soft as the brush's hardness says
     let n = TEXTURE_SIZE;
     let soft = (1.0 - b.hardness.clamp(0.0, 1.0)).max(0.02);
+    let across = brushfile::ROUND_TIP_SHARE;
     (0..n * n)
         .map(|i| {
             let (x, y) = ((i % n) as f32 + 0.5, (i / n) as f32 + 0.5);
-            let r = ((x / n as f32 - 0.5).powi(2) + (y / n as f32 - 0.5).powi(2)).sqrt() * 2.0;
+            let r = ((x / n as f32 - 0.5).powi(2) + (y / n as f32 - 0.5).powi(2)).sqrt() * 2.0 / across;
             let v = ((1.0 - r) / soft).clamp(0.0, 1.0);
             (v * v * (3.0 - 2.0 * v) * 255.0).round() as u8
         })
@@ -3087,16 +3022,45 @@ mod tests {
     }
 
     #[test]
+    fn stock_water_grains_stand_in_as_water_not_a_speckle() {
+        // light refracted through water (the stock Water brush's grain, and the water brushes
+        // people make from it): our caustics, a web of bright lines on the dark. Its name said
+        // nothing we knew, so it stood in as the dark speckle a faint preview takes
+        let stand_in = |name| drawn_grain(&grain_stand_in(name, false, None));
+        let (image, source) = stand_in("Brush-Artery-Refract.png");
+        assert_eq!(image, Some(grain::CAUSTICS));
+        assert!(source.is_some());
+        assert_eq!(named_grain("pool-caustics.png"), Some(grain::CAUSTICS));
+        // the sea's ripples running across (the stock Oceans brush's): our wood's rings, not a speckle
+        assert_eq!(stand_in("Brush-Artery-Ocean.jpg").0, Some(grain::WOOD));
+        assert_eq!(named_grain("ripples.png"), Some(grain::WOOD));
+        // its foam is no ripple: it goes by its preview as before
+        assert_ne!(named_grain("ocean-foam.jpg"), Some(grain::WOOD));
+        // the stock library's own brushes drawn with it stand in the same
+        let picks = |name: &str| -> Vec<Pick> {
+            let key = textures::stock_key(name);
+            crate::stock_brushes::SETS
+                .iter()
+                .flat_map(|set| set.brushes.iter())
+                .flat_map(|b| std::iter::once(b).chain(b.second))
+                .filter_map(|b| b.grain.filter(|g| g.key == key).map(|g| g.pick))
+                .collect()
+        };
+        assert_eq!(picks("Brush-Artery-Refract.png"), [Pick::Ours(Some(grain::CAUSTICS))]);
+        assert_eq!(picks("Brush-Artery-Ocean.jpg"), [Pick::Ours(Some(grain::WOOD))]);
+    }
+
+    #[test]
     fn an_oil_painted_canvas_stands_in_as_its_own_noise_not_a_weave() {
         // painted over, its weave doesn't show: its own octaves of noise, measured, not our canvas
-        let stock = |name: &str| Texture::Stock { name: name.into(), inverted: false };
-        let (image, source) = grain_for(&stock("Oil-Canvas.jpg"), None);
+        let stand_in = |name| drawn_grain(&grain_stand_in(name, false, None));
+        let (image, source) = stand_in("Oil-Canvas.jpg");
         assert_eq!(image, Some(grain::WASH));
         assert!(textures::stock_grain_octaves("Oil-Canvas.jpg").is_some() && source.is_some());
         // one whose weave shows keeps it
-        assert_eq!(grain_for(&stock("Raw-Canvas.jpg"), None).0, Some(grain::ROUGH_CANVAS));
+        assert_eq!(stand_in("Raw-Canvas.jpg").0, Some(grain::ROUGH_CANVAS));
         // a daisy's long narrow petals, not our rounder flower's
-        assert_eq!(shape_for(&stock("Brush-Artery-Flower.jpg")).0, Some(shape::DAISY));
+        assert_eq!(drawn_shape(&shape_stand_in("Brush-Artery-Flower.jpg", false)).0, Some(shape::DAISY));
     }
 
     #[test]
@@ -3118,13 +3082,12 @@ mod tests {
     fn stock_flicks_a_spike_and_stubble_stand_in_as_drawn_to_them() {
         // splashes, one fine line, short hairs: our drawings of them, taking the pictures' tones
         // but not the marks put on a shape of ours standing in for one we know less of
-        let stock = |name: &str| Texture::Stock { name: name.into(), inverted: false };
         for (name, want) in [
             ("Brush-Artery-Water-Flicks.jpg", shape::FLICKS),
             ("Brush-Preset-Spike.png", shape::SPINDLE),
             ("Brush-Artery-Stubble.jpg", shape::STUBBLE),
         ] {
-            let (image, source, _) = shape_for(&stock(name));
+            let (image, source, _) = drawn_shape(&shape_stand_in(name, false));
             assert_eq!(image, Some(want), "{name}");
             assert!(textures::drawn_to_stock(want) && source.is_some(), "{name}");
         }
@@ -3674,12 +3637,51 @@ mod tests {
         assert_eq!(second.setting("pressure_flow"), 0.0);
     }
 
+    /// Whether a grain (as [`grain_for`] gives it) is a plain image all `value`: none of ours, a
+    /// picture of its own of that one value throughout.
+    fn plain_grain(grain: &(Option<u32>, Option<Source>), value: u8) -> bool {
+        grain.0.is_none() && grain.1.as_ref().is_some_and(|s| s.pixels.iter().all(|&v| v == value))
+    }
+
+    #[test]
+    fn a_grain_with_nothing_to_show_is_the_blank_grain_white_all_over() {
+        // the stock blank grain by its name, none at all, a picture that can't be read: white
+        let blank = |inverted| Texture::Stock { name: "Brush-Preset-Blank.png".into(), inverted };
+        let unreadable = |inverted| Texture::Image { bytes: b"not a picture".to_vec(), inverted };
+        for t in [blank(false), Texture::None, unreadable(false)] {
+            assert!(plain_grain(&grain_for(&t, None), 255), "{t:?}");
+        }
+        // inverted (as the grain is read through, whatever it is): black
+        for t in [blank(true), unreadable(true)] {
+            assert!(plain_grain(&grain_for(&t, None), 0), "{t:?}");
+        }
+        // each the same picture, drawn once for every brush that has it
+        let (Some(a), Some(b)) = (grain_for(&Texture::None, None).1, grain_for(&blank(false), None).1) else {
+            panic!("no grain")
+        };
+        assert_eq!(a.id, b.id);
+        assert!(procraft_engine::brush::Pixels::same(&a.pixels, &b.pixels));
+        // a file's own white picture is white too, and its metalness and roughness on the blank
+        // image stay the amount all over
+        let white = Texture::Image { bytes: crate::project::rgba_png(8, 8, &[255; 256]), inverted: false };
+        assert!(plain_grain(&grain_for(&white, None), 255));
+        assert_eq!(material_for(&blank(false)), (None, None));
+    }
+
     #[test]
     fn stock_names_find_our_nearest() {
+        // a hard tip: our disc as its picture; a medium one, the round tip by its hardness
+        let (image, source, hardness) = shape_for(&Texture::Stock { name: "Brush-Hard.png".into(), inverted: false });
+        assert_eq!((image, hardness), (None, Some(0.95)));
+        assert!(*source.unwrap().pixels == textures::hard_round_at(TEXTURE_SIZE));
         assert_eq!(
-            shape_for(&Texture::Stock { name: "Brush-Hard.png".into(), inverted: false }),
-            (None, None, Some(0.95))
+            shape_for(&Texture::Stock { name: "Brush-Medium.png".into(), inverted: false }),
+            (None, None, Some(0.5))
         );
+        // the small point: our soft dot, not a square of grain
+        let (image, source, hardness) = drawn_shape(&shape_stand_in("Brush-Small-Point.png", false));
+        assert_eq!((image, hardness), (None, None));
+        assert!(*source.unwrap().pixels == textures::point_at(TEXTURE_SIZE));
         assert_eq!(shape_for(&Texture::Stock { name: "Soft.png".into(), inverted: false }).0, Some(shape::SOFT_ROUND));
         let ultra = Texture::Stock { name: "Ultra-Soft.jpg".into(), inverted: false };
         assert_eq!(shape_for(&ultra).0, Some(shape::ULTRA_SOFT_ROUND));
@@ -3696,7 +3698,7 @@ mod tests {
         assert_eq!(shape("Old-Square-Dots.jpg"), Some(shape::STOCK_SQUARE_DOTS));
         // a stock blot keeps its drops close, not ours that are pushed out for stamps that turn
         assert_eq!(shape("Old-Ink-Blot.jpg"), Some(shape::STOCK_BLOT));
-        assert_eq!(grain_for(&Texture::Stock { name: "Blank.png".into(), inverted: false }, None), (None, None));
+        assert!(plain_grain(&grain_for(&Texture::Stock { name: "Blank.png".into(), inverted: false }, None), 255));
         assert_eq!(
             grain_for(&Texture::Stock { name: "Old-Canvas.jpg".into(), inverted: false }, None).0,
             Some(grain::ROUGH_CANVAS)
@@ -3721,7 +3723,7 @@ mod tests {
             let px: Vec<u8> = (0..60 * 30).flat_map(|i| [alpha(i); 4]).collect();
             crate::project::rgba_png(60, 30, &px)
         };
-        assert_eq!(grain_for(&mystery, Some(&stroke(&|_| 220))).0, None);
+        assert!(plain_grain(&grain_for(&mystery, Some(&stroke(&|_| 220))), 255));
         assert_eq!(grain_for(&mystery, Some(&stroke(&|i| if i % 3 == 0 { 120 } else { 240 }))).0, Some(grain::MOTTLED));
         assert_eq!(
             grain_for(&Texture::Stock { name: "Munched-Paper.png".into(), inverted: false }, None).0,
@@ -4621,5 +4623,238 @@ mod tests {
         );
         assert!(found >= kept as u64 * 9 / 10, "{found} strokes taken of {kept} kept");
         assert!(warm < cold, "written in {warm:?} after the library was shown, {cold:?} before");
+    }
+
+    /// A soft blending brush as another app's file keeps it: every key that softens a stroke set
+    /// away from where it starts (the opacity and the flow following the pressure on curves of
+    /// their own, a soft tip, a low flow in a glaze that builds up, tapers that fade, wet mix and
+    /// opacity jitter).
+    fn soft_brush_file() -> Vec<u8> {
+        use procraft_engine::keyed::Builder;
+        use procraft_engine::plist::Value;
+        let mut b = Builder::new();
+        let root = b.reserve();
+        let curve = |b: &mut Builder, points: &[(f32, f32)]| {
+            let points: Vec<Value> = points.iter().map(|(x, y)| b.string(&format!("{{{x}, {y}}}"))).collect();
+            let list = b.array(points, true);
+            b.object(&["ValkyrieMagnitudinalCurve", "NSObject"], vec![("points", list)])
+        };
+        let mut fields = vec![
+            ("name", b.string("Soft Blend")),
+            ("bundledShapePath", b.string("Brush-Preset-Soft.png")),
+            ("dynamicsPressureOpacityCurve", curve(&mut b, &[(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)])),
+            ("dynamicsPressureTransferModulationCurve", curve(&mut b, &[(0.0, 0.2), (1.0, 1.0)])),
+            ("dynamicsPressureOpacityJitterCurve", curve(&mut b, &[(0.0, 1.0), (1.0, 0.0)])),
+        ];
+        let reals = [
+            ("maxSize", 1.0),
+            ("minSize", 0.0),
+            ("plotSpacing", 0.04),
+            ("dynamicsPressureOpacity", 1.0),
+            ("dynamicsPressureSize", 0.0),
+            ("dynamicsPressureOpacitySpeed", 0.0),
+            ("dynamicsPressureResponse", 0.0),
+            ("dynamicsPressureOpacityTransfer", 0.6),
+            ("dynamicsGlazedFlow", 0.45),
+            ("pencilTaperStartLength", 0.3),
+            ("pencilTaperEndLength", 0.6),
+            ("pencilTaperOpacity", 0.7),
+            ("pencilTaperSize", 0.0),
+            ("pencilTaperShape", 0.0),
+            ("taperPressure", 0.0),
+            ("taperStartLength", 0.1),
+            ("taperEndLength", 0.2),
+            ("taperOpacity", 0.4),
+            ("taperSize", 0.0),
+            ("dynamicsJitterOpacity", 0.25),
+            ("dynamicsMix", 0.6),
+            ("dynamicsLoad", 0.4),
+            ("dynamicsPressureMix", 0.5),
+            ("dynamicsWetAccumulation", 0.3),
+            ("dynamicsMixSoftening", -0.2),
+            ("minOpacity", 0.05),
+            ("maxOpacity", 0.8),
+        ];
+        fields.extend(reals.map(|(k, v)| (k, Value::Real(v))));
+        fields.extend([
+            ("renderingRecursiveMixing", Value::Bool(false)),
+            ("renderingMaxTransfer", Value::Bool(false)),
+            ("renderingModulatedTransfer", Value::Bool(true)),
+            ("taperVersion", Value::Int(1)),
+        ]);
+        b.fill(&root, &["SilicaBrush", "ValkyrieBrush", "NSObject"], fields);
+        let mut zip = procraft_engine::zip::ZipWriter::new();
+        zip.add("Brush.archive", &b.finish(root));
+        zip.finish()
+    }
+
+    #[test]
+    fn a_soft_brush_file_s_softening_keys_read_as_what_they_say() {
+        use procraft_engine::brush::{PressureCurve, Rendering};
+        let b = brush_from(&brushfile::read(&soft_brush_file()).unwrap());
+        for (key, want) in [
+            ("pressure_opacity", 1.0),
+            ("pressure_size", 0.0),
+            ("pressure_opacity_response", 0.0),
+            ("pressure_flow", 0.6),
+            ("flow", 0.45),
+            ("rendering_mode", 3.0),
+            ("pen_taper_start", 0.3),
+            ("pen_taper_end", 0.6),
+            ("pen_taper_opacity", 0.7),
+            ("pen_taper_size", 0.0),
+            ("touch_taper_start", 0.1),
+            ("touch_taper_end", 0.2),
+            ("touch_taper_opacity", 0.4),
+            ("classic_taper", 0.0),
+            ("jitter_opacity", 0.25),
+            ("wet_dilution", 0.6),
+            ("wet_charge", 0.4),
+            ("wet_attack", 0.5),
+            ("wet_pull", 0.3),
+            ("wet_grade", -0.2),
+            ("min_opacity", 0.05),
+            ("max_opacity", 0.8),
+        ] {
+            let got = b.setting(key);
+            assert!((got - want).abs() < 1e-4, "{key}: {got}, the file's {want}");
+        }
+        // a glaze that builds up by what is left (the file's modulated transfer alone)
+        assert_eq!(b.rendering, Rendering::Gradual);
+        // the curves: the opacity's own, the flow's (the transfer's) and the opacity jitter's
+        assert!((b.opacity_curve.eval(0.5) - 0.25).abs() < 0.01, "{}", b.opacity_curve.eval(0.5));
+        let curves = &b.pressure_curves;
+        assert!((curves.through(PressureCurve::Flow, 0.0) - 0.2).abs() < 0.01);
+        assert!((curves.at(PressureCurve::OpacityJitter, 0.0) - 1.0).abs() < 0.01);
+        assert!(curves.at(PressureCurve::OpacityJitter, 1.0) < 0.01);
+        assert_eq!(b.shape.image, None);
+        let source = b.shape.source.unwrap();
+        assert_eq!(source.stand_in_for, Some(textures::stock_key("Brush-Preset-Soft.png")));
+        let n = TEXTURE_SIZE;
+        assert!(source.pixels[n / 2 * n + n / 2] > source.pixels[0]);
+    }
+
+    /// A stamp's opacity under a pen pressing `p` (upright, slow, nothing fallen off) as the
+    /// reference works it out for brush `b`: the flow times the pressure's share (its amount
+    /// taking away along its opacity curve) through the opacity range, held to 0.01..1, to the
+    /// power 2.5, times what the transfer lets through (its amount taking away along its curve).
+    fn reference_stamp_alpha(b: &Brush, p: f32) -> f32 {
+        use procraft_engine::brush::PressureCurve;
+        let amount = b.setting("pressure_opacity");
+        let c = b.opacity_curve.eval(p);
+        let pressed = if amount >= 0.0 { 1.0 - amount * (1.0 - c) } else { 1.0 + amount * c };
+        let (least, most) = (b.setting("min_opacity"), b.setting("max_opacity"));
+        let opacity = (least + (most - least) * b.setting("flow") * pressed).clamp(0.01, 1.0).powf(2.5);
+        let transfer = 1.0 - b.setting("pressure_flow") * (1.0 - b.pressure_curves.through(PressureCurve::Flow, p));
+        opacity * transfer.clamp(0.0, 1.0)
+    }
+
+    /// `brush`'s stamps along a line from x 50 to 450, the pen pressing as `pressure` says at each
+    /// share of the way, taken as it comes (no lag, no speed).
+    fn pressed_line(brush: &Brush, pressure: impl Fn(f32) -> f32) -> Vec<procraft_engine::stroke::Stamp> {
+        use procraft_engine::geom::Vec2;
+        use procraft_engine::input::{Pointer, Sample};
+        let samples: Vec<Sample> = (0..=200)
+            .map(|i| {
+                let t = i as f32 / 200.0;
+                Sample::at(Vec2::new(50.0 + 400.0 * t, 100.0), pressure(t), f64::from(i) * 4.0)
+            })
+            .collect();
+        let mut s = procraft_engine::stroke::StrokeBuilder::new(brush.clone(), 40.0, Pointer::Stylus).steady();
+        s.add(&samples);
+        s.finish()
+    }
+
+    #[test]
+    fn a_soft_brush_s_stroke_fades_with_the_pen_as_its_file_says() {
+        // pressing from nothing to fully and back: each stamp as faint as the reference's rule
+        // makes it at its pressure (its random opacity jitter and wet paint aside, and no taper)
+        let mut b = brush_from(&brushfile::read(&soft_brush_file()).unwrap());
+        for key in ["jitter_opacity", "wet_dilution", "pen_taper_opacity"] {
+            b.set_setting(key, 0.0);
+        }
+        let ramp = |t: f32| 1.0 - (2.0 * t - 1.0).abs();
+        let stamps = pressed_line(&b, ramp);
+        assert!(stamps.len() > 100, "{} stamps", stamps.len());
+        let (mut worst, mut fullest) = (0.0f32, 0.0f32);
+        for s in &stamps {
+            let p = ramp(((s.center.x - 50.0) / 400.0).clamp(0.0, 1.0));
+            let want = reference_stamp_alpha(&b, p);
+            // relative to what it should be, but no finer than a ten-thousandth
+            worst = worst.max((s.alpha - want).abs() / want.max(1e-4));
+            fullest = fullest.max(s.alpha);
+        }
+        let light = reference_stamp_alpha(&b, 0.3) / reference_stamp_alpha(&b, 1.0);
+        println!(
+            "{} stamps: worst {:.2}% off the reference's rule; fullest {fullest:.4} (the rule's {:.4}); at a \
+             third of the pressure {:.1}% of the full press's",
+            stamps.len(),
+            worst * 100.0,
+            reference_stamp_alpha(&b, 1.0),
+            light * 100.0
+        );
+        assert!(worst < 0.02, "{:.2}% off", worst * 100.0);
+        // (the stamps lie a few pixels apart, so the fullest is a press a little short of full)
+        assert!((fullest / reference_stamp_alpha(&b, 1.0) - 1.0).abs() < 0.05, "{fullest}");
+        // a light press is a faint fraction of a full one: the soft brush doesn't draw like an ink pen
+        assert!(light < 0.1, "{light}");
+    }
+
+    #[test]
+    fn a_soft_brush_s_stroke_fades_in_and_out_by_its_taper_s_opacity() {
+        // pressing fully throughout: its ends as faint as the taper's opacity says at their tips
+        // (an opacity o leaves 1 - o^2.5 of the stamp where the taper hasn't grown at all)
+        for o in [0.4f32, 0.7, 1.0] {
+            let mut b = brush_from(&brushfile::read(&soft_brush_file()).unwrap());
+            for key in ["jitter_opacity", "wet_dilution"] {
+                b.set_setting(key, 0.0);
+            }
+            b.set_setting("pen_taper_opacity", o);
+            let stamps = pressed_line(&b, |_| 1.0);
+            let mid = stamps[stamps.len() / 2].alpha;
+            let (first, last) = (stamps[0].alpha / mid, stamps[stamps.len() - 1].alpha / mid);
+            let want = 1.0 - o.powf(2.5);
+            println!(
+                "taper opacity {o}: the stroke starts at {first:.3} and ends at {last:.3} of its middle (rule {want:.3})"
+            );
+            assert!((first - want).abs() < 0.05 && (last - want).abs() < 0.05, "{o}: {first} {last}, {want}");
+            assert!((mid - reference_stamp_alpha(&b, 1.0)).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_soft_round_brush_shared_and_brought_back_is_as_wide_and_as_soft() {
+        // a stock brush drawn with our round tip at a medium hardness: its file's shape is that
+        // tip drawn as a stock tip is, as big a share of the stamp's square as the sizes in files
+        // go by, so that brought back (here, or in the other app) its stamp is as wide
+        let s = CanvasSession::new(32, 32);
+        let (set, index, was) = {
+            let st = s.shared.lock();
+            st.library
+                .iter()
+                .enumerate()
+                .find_map(|(set, l)| {
+                    let i =
+                        l.brushes.iter().position(|b| b.round_tip() && b.hardness < 0.8 && b.secondary.is_none())?;
+                    Some((set, i, l.brushes[i].clone()))
+                })
+                .expect("a stock brush with a soft round tip")
+        };
+        let file = s.brush_as_file(set as u32, index as u32).unwrap();
+        let back_set = s.import_any_brushes(file, Some("Round.brush".into()), 0).unwrap();
+        let back = s.shared.lock().library[back_set as usize].brushes[0].clone();
+        // the width at which its stamp is half covered, at its most size: the round tip's edge fades
+        // from its hardness's share of its radius out
+        let was_half = was.biggest() * (1.0 + was.hardness) / 2.0;
+        let pixels = back.shape.source.as_ref().expect("the tip as a picture").pixels.to_vec();
+        let n = TEXTURE_SIZE;
+        let covered = pixels[n * (n / 2)..n * (n / 2 + 1)].iter().filter(|&&v| v >= 128).count() as f32 / n as f32;
+        let back_half = back.biggest() * covered;
+        println!(
+            "{}: half covered across {was_half:.1} px, brought back {back_half:.1} px ({:.3} times)",
+            was.name,
+            back_half / was_half
+        );
+        assert!((back_half / was_half - 1.0).abs() < 0.02, "{back_half} against {was_half}");
     }
 }

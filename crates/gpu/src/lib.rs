@@ -5,32 +5,58 @@
 //! nothing relies on reading the render target in the shader (Android GPUs have no portable way).
 
 mod canvas;
+mod choice;
 #[cfg(windows)]
 mod compiler;
+mod filter_times;
+mod float_reads;
+// (naga's GLSL writer comes with the OpenGL backend, which Apple's systems go without)
+#[cfg(all(test, not(target_vendor = "apple")))]
+mod gles_shaders;
 mod kept;
 mod lighting;
 mod placed;
 mod scene;
+mod sent;
+mod slow_model;
 mod sphere;
+// (naga's SPIR-V writer comes with the Vulkan backend, which Apple's systems go without)
+#[cfg(test)]
+#[cfg(not(target_vendor = "apple"))]
+mod spirv_shapes;
+mod stale;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+pub use filter_times::take_filter_times;
+#[doc(hidden)]
+pub use slow_model::{SlowModel, model_slow};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-pub use canvas::plugin_filter::{FilterCode, FilterProgram, FilterRun, read_filter};
+pub use canvas::filter_layers::{FilterReach, FilterTable, LayerFilterProgram, MOST_LAYER_FILTER_VALUES};
+pub use canvas::plugin_filter::{
+    FilterCode, FilterProgram, FilterRun, read_filter, read_layer_filter, read_layer_table_filter,
+};
 pub use canvas::plugin_picture::{PictureCode, PictureProgram, PictureStop, read_picture, read_picture_given};
 pub use canvas::{
-    Backdrop, Canvas, DisplayLut, FillPreview, Filter, FineThumbnail, LayerStore, LayerThumbnailStep, LiquifyMode,
-    LiquifyStamp, MOST_TIPS, PendingAlphas, PendingThumbnail, Readback, ReadyToPark, RemakeStats, Resample, STORE_LIT,
-    SecondStroke, SelectionLook, SharedStroke, SmallScene, Stripes, StrokeStyle, StrokeTool, SurroundGrid, Target,
-    Thumbnail, TipKind, VEIL_GRID, VeilCell, VeilCells, most_resident, read_texture, start_reading, textures_bytes,
+    Backdrop, Canvas, CanvasBorder, DisplayLut, FillPreview, Filter, FineThumbnail, LayerStore, LayerThumbnailStep,
+    LiquifyMode, LiquifyStamp, MOST_TIPS, PendingAlphas, PendingThumbnail, Readback, ReadyToPark, RemakeStats,
+    RenderNote, Resample, STORE_LIT, SecondStroke, SelectionLook, SharedStroke, SmallScene, Stripes, StrokeStyle,
+    StrokeTool, SurroundGrid, Target, Thumbnail, TipKind, VEIL_GRID, VeilCell, VeilCells, grey_levels, most_resident,
+    read_texture, start_reading, textures_bytes,
 };
-pub use canvas::{CanvasPaper, GREY_LOOK, ViewLook};
-pub use kept::keep_pipelines_in;
+pub use canvas::{CanvasPaper, CarryFault, GREY_LOOK, PYRAMID_LEVELS, STROKES_AT_ONCE, ViewLook, pyramid_levels};
+pub use choice::{
+    GpuMemory, best_gpu, choose_gpu, gpu_memory, gpus_to_choose, know_gpu_memory, passed_over, prefer_gpu,
+    preferred_gpu,
+};
+pub use kept::{forget_kept_pipelines, keep_pipelines_for, keep_pipelines_in};
 pub use lighting::Lighting;
 pub use scene::{
     GrainLook, Light, MOST_LIGHTS, MaterialLook, MeshView, Orbit, ShownSelection, SurfaceMap, material_source,
 };
+pub use sent::{Queue, work_sent_here};
 pub use sphere::{SphereLook, SpherePreview, preview_environment};
+pub use stale::{STALE, StaleTextures, clears_new_textures, draws_copies, starts_stale};
 pub use wgpu;
 
 #[cfg(windows)]
@@ -61,35 +87,139 @@ pub fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 /// Whether a wait on the GPU that failed has been told in the log: only the first is.
 static WAIT_FAILED_TOLD: AtomicBool = AtomicBool::new(false);
 
+std::thread_local! {
+    /// Whether this thread is in a call into wgpu whose panic is caught and taken for an error
+    /// (see [`caught`]).
+    // (already const: clippy 1.99 asks for it again when built for Android)
+    #[allow(clippy::missing_const_for_thread_local)]
+    static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How long this thread has waited on the GPU in all (see [`gpu_waited_here`]).
+    #[allow(clippy::missing_const_for_thread_local)]
+    static WAITED_HERE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// How long this thread has waited on the GPU so far, in all (every wait goes through [`poll`]):
+/// two looks around a frame tell how much of it went on waiting for the GPU to get through what
+/// was sent before (a slow frame's line in the log says so).
+pub fn gpu_waited_here() -> std::time::Duration {
+    WAITED_HERE.with(std::cell::Cell::get)
+}
+
+/// Whether this thread is in a call into wgpu whose panic is caught and taken for an error: a poll
+/// of a device its driver lost (wgpu's poll panics there, having no error to give). A panic hook
+/// tells such a panic in the log as what it is, not as a crash.
+pub fn panic_caught_here() -> bool {
+    CATCHING.with(std::cell::Cell::get)
+}
+
+/// Runs `call`, a call into wgpu, its panic caught (and told by [`panic_caught_here`] while it
+/// runs).
+fn caught<T>(call: impl FnOnce() -> T) -> std::thread::Result<T> {
+    let was = CATCHING.with(|c| c.replace(true));
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call));
+    CATCHING.with(|c| c.set(was));
+    done
+}
+
 /// Polls `device` as `how` says (waiting for what was sent to it, or not), failing soft: wgpu's own
 /// poll panics where the device is lost or out of memory (errors it can't return), which here is
 /// [`GpuError::Lost`], and any other failure [`GpuError::Failed`], the first of them logged. A wait
-/// that runs out of time fails too, as nothing wrong: not logged. A wait without end goes in slices
-/// (see [`WAIT_SLICE`]).
+/// that runs out of time fails too, as nothing wrong: not logged. Every wait goes in slices (see
+/// [`WAIT_SLICE`]); one without end gives up after [`WAIT_MOST`]: a GPU that hasn't finished by then
+/// never will (a hung driver), and what waits on it (an export, a save) fails, saying so, rather
+/// than wait for good.
 pub fn poll(device: &wgpu::Device, how: wgpu::PollType) -> Result<wgpu::PollStatus, GpuError> {
+    let waits = matches!(how, wgpu::PollType::Wait { .. });
+    let began = std::time::Instant::now();
+    if waits {
+        slow_model::wait(device, &how);
+    }
+    let polled = poll_as(device, how);
+    if waits {
+        WAITED_HERE.with(|waited| waited.set(waited.get().saturating_add(began.elapsed())));
+    }
+    polled
+}
+
+/// [`poll`], its wait not counted.
+fn poll_as(device: &wgpu::Device, how: wgpu::PollType) -> Result<wgpu::PollStatus, GpuError> {
     let submission_index = match how {
         wgpu::PollType::Wait { submission_index, timeout: None } => submission_index,
+        wgpu::PollType::Wait { submission_index, timeout: Some(limit) } => {
+            return polled_within(limit, |slice| {
+                let slice = wgpu::PollType::Wait { submission_index: submission_index.clone(), timeout: Some(slice) };
+                caught(|| device.poll(slice))
+            });
+        }
         how => return polled(|| device.poll(how)),
     };
-    loop {
+    waited_in_slices(WAIT_MOST, || {
         let slice = wgpu::PollType::Wait { submission_index: submission_index.clone(), timeout: Some(WAIT_SLICE) };
-        let polled_now = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.poll(slice)));
+        caught(|| device.poll(slice))
+    })
+}
+
+/// A wait made of `slice`s (each a poll that may run out of time) until one ends otherwise, for at
+/// most `most` in all: then [`GpuError::Failed`], said in the log once.
+fn waited_in_slices(
+    most: std::time::Duration,
+    mut slice: impl FnMut() -> std::thread::Result<Result<wgpu::PollStatus, wgpu::PollError>>,
+) -> Result<wgpu::PollStatus, GpuError> {
+    let started = std::time::Instant::now();
+    loop {
+        let polled_now = slice();
         if !matches!(polled_now, Ok(Err(wgpu::PollError::Timeout))) {
             return told(polled_now);
+        }
+        if started.elapsed() >= most {
+            let why = format!("the GPU didn't finish its work in {} s", most.as_secs());
+            if !WAIT_GAVE_UP_TOLD.swap(true, Ordering::Relaxed) {
+                log::error!("{why}: given up on (later ones aren't logged)");
+            }
+            return Err(GpuError::Failed(why));
         }
         // the context let go a moment, for a thread waiting on it to take it
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
-/// The longest a wait on the GPU holds it at once: on OpenGL a wait holds the one context the whole
-/// time, and wgpu panics in any other thread kept from it for a second (the window's frame, as an
-/// export waited for a big canvas to be read back). Between slices the context is let go.
-const WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
+/// A wait on the GPU with a limit of its own (`limit`), in slices of no more than [`WAIT_SLICE`]
+/// (`slice` polls for the time it is given), as [`poll`] gives it: run out of time once `limit` has
+/// gone by. One poll for the whole of it held the device: a sample stroke's piece waited for up to
+/// five seconds on a weak GPU, and the window's frames, which take the device to themselves to be
+/// shown, waited behind it (on OpenGL another thread kept from the context a second panics).
+fn polled_within(
+    limit: std::time::Duration,
+    mut slice: impl FnMut(std::time::Duration) -> std::thread::Result<Result<wgpu::PollStatus, wgpu::PollError>>,
+) -> Result<wgpu::PollStatus, GpuError> {
+    let until = std::time::Instant::now() + limit;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let polled_now = slice(left.min(WAIT_SLICE));
+        if left <= WAIT_SLICE || !matches!(polled_now, Ok(Err(wgpu::PollError::Timeout))) {
+            return told(polled_now);
+        }
+        // the device let go a moment, for a thread waiting on it to take it
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// The longest a wait on the GPU holds it at once. A wait holds the device: on OpenGL its one
+/// context, and wgpu panics in any other thread kept from it for a second (the window's frame, as
+/// an export waited for a big canvas to be read back); on Vulkan the window's frames, which take
+/// the device to themselves to be shown, wait for it. Between slices it is let go.
+const WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The longest a wait on the GPU goes on (see [`poll`]): far past any work a frame, an export or
+/// a save gives it (the slowest tablets read a 16k layer back in a second or two).
+pub const WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a wait given up on has been told in the log: only the first is.
+static WAIT_GAVE_UP_TOLD: AtomicBool = AtomicBool::new(false);
 
 /// [`poll`] with the poll given, as wgpu's might go.
 fn polled(poll: impl FnOnce() -> Result<wgpu::PollStatus, wgpu::PollError>) -> Result<wgpu::PollStatus, GpuError> {
-    told(std::panic::catch_unwind(std::panic::AssertUnwindSafe(poll)))
+    told(caught(poll))
 }
 
 /// What a poll came to, as [`poll`] gives it, the first failure logged.
@@ -156,6 +286,32 @@ fn weak_gpu(name: &str, device_type: wgpu::DeviceType) -> bool {
     false
 }
 
+/// Whether the GPU `info` is a weak one: a phone's or tablet's (see [`weak_gpu`]), or an old or
+/// entry-level graphics card (see [`choice::weak_card`]), drawn with as there was nothing better or
+/// as the person picked it.
+fn weak(info: &wgpu::AdapterInfo) -> bool {
+    weak_gpu(&info.name, info.device_type)
+        || (info.device_type == wgpu::DeviceType::DiscreteGpu
+            && choice::weak_card(&info.name, gpu_memory(info.vendor, info.device)))
+}
+
+/// Of the GPUs `seen` (one backend's), the one to draw with: as [`choose_gpu`] finds best of those
+/// that can show on `surface` (all, without one); none if none can. Where it isn't the graphics
+/// card wgpu takes, why is logged.
+fn pick(seen: Vec<wgpu::Adapter>, surface: Option<&wgpu::Surface<'_>>) -> Option<wgpu::Adapter> {
+    let mut usable: Vec<wgpu::Adapter> =
+        seen.into_iter().filter(|a| surface.is_none_or(|s| a.is_surface_supported(s))).collect();
+    let infos: Vec<wgpu::AdapterInfo> = usable.iter().map(wgpu::Adapter::get_info).collect();
+    if surface.is_some() {
+        choice::keep_to_choose(&infos);
+    }
+    let at = choose_gpu(&infos)?;
+    if let Some(why) = passed_over(&infos, at) {
+        log::info!("the GPU to draw with: {why}");
+    }
+    (at < usable.len()).then(|| usable.swap_remove(at))
+}
+
 /// Every GPU taken for a weak one (see [`weak_gpu`]): for measuring what that saves on others.
 static WEAK: AtomicBool = AtomicBool::new(false);
 
@@ -191,6 +347,174 @@ fn keeps_textures_uncompressed(name: &str, backend: wgpu::Backend) -> bool {
     backend == wgpu::Backend::Vulkan && name.to_ascii_lowercase().contains("mali")
 }
 
+/// Whether a GPU named `name` starts on OpenGL ES on Android: an old PowerVR Rogue (GE8100,
+/// GE8300, GE8320 and the like, in budget MediaTek and Unisoc phones and tablets), whose Vulkan
+/// driver crashed the app in the queue's submit some seconds after a canvas opened.
+fn crashes_on_vulkan(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("powervr rogue")
+}
+
+/// Whether a Mali GPU named `name`, its Vulkan driver telling its version as `driver` (as
+/// "v1.r38p1-01eac0-mbs2v41_0.0b37…"), loses the app's Vulkan device as a canvas opens: release
+/// r38p1, on Mali-G52 and Mali-G68 tablets and phones alike (Galaxy Tab S9 FE, Tab S10 Lite, A12,
+/// A13: lost 0 to 300 ms after a canvas was made, again on each new device, and in each later
+/// build). Such a GPU starts on OpenGL ES, without trying Vulkan first (see the core's
+/// `device::lost::start_known`). Other releases draw on Vulkan (r18p0 on a MatePad's Mali-G52), so
+/// a driver updated past it is tried on Vulkan again.
+pub fn loses_vulkan_devices(name: &str, driver: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("mali") && mali_release(driver) == Some((38, 1))
+}
+
+/// A Mali driver's release, as its version text tells it: "v1.r38p1-01eac0…" is r38p1, (38, 1).
+/// None where the text names none (another GPU's driver).
+fn mali_release(driver: &str) -> Option<(u32, u32)> {
+    let digits = |s: &str| -> Option<(u32, usize)> {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        Some((s.get(..n)?.parse().ok()?, n))
+    };
+    driver.match_indices('r').find_map(|(at, _)| {
+        // the release follows a "v1." or a space, not a letter of another word
+        let before = driver.get(..at)?.chars().next_back();
+        if before.is_some_and(char::is_alphanumeric) {
+            return None;
+        }
+        let rest = driver.get(at + 1..)?;
+        let (release, n) = digits(rest)?;
+        let (patch, _) = digits(rest.get(n..)?.strip_prefix('p')?)?;
+        Some((release, patch))
+    })
+}
+
+/// The GPU Vulkan sees whose driver loses the app's device as a canvas opens (see
+/// [`loses_vulkan_devices`]), as the log names it: its name and its driver's version. Only on
+/// Android, asked once; none elsewhere, or for every other GPU.
+pub fn vulkan_known_to_lose() -> Option<String> {
+    if !cfg!(target_os = "android") {
+        return None;
+    }
+    vulkan_gpus()
+        .iter()
+        .find(|g| loses_vulkan_devices(&g.name, &g.driver))
+        .map(|g| format!("{}'s Vulkan driver {}", g.name, g.driver))
+}
+
+/// The backends on Android, best first, for the GPUs Vulkan sees (`vulkan_gpus`, by name): Vulkan,
+/// then OpenGL ES (for a device whose Vulkan is missing or fails); the other way round for a GPU
+/// whose Vulkan driver is known to crash (see [`crashes_on_vulkan`]).
+fn android_backends(vulkan_gpus: &[String]) -> Vec<wgpu::Backends> {
+    if vulkan_gpus.iter().any(|name| crashes_on_vulkan(name)) {
+        vec![wgpu::Backends::GL, wgpu::Backends::VULKAN]
+    } else {
+        vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
+    }
+}
+
+/// Whether a device on `backend` whose canvases' pipelines failed in part is kept, not given up
+/// for the next backend: OpenGL ES, not lost, where it is kept whatever fails (`kept`, see
+/// [`opengl_kept`]). What needs the pipelines that failed doesn't draw; the rest does.
+fn takes_opengl_with_errors(backend: wgpu::Backend, lost: bool, kept: bool) -> bool {
+    let taken = backend == wgpu::Backend::Gl && !lost && kept;
+    if taken {
+        log::warn!(
+            "OpenGL ES kept all the same, as Vulkan's driver crashes on this GPU: only what needs the pipelines \
+             that failed (above) won't draw"
+        );
+    }
+    taken
+}
+
+/// What is told of each pipeline the canvases make, just before it is made (see
+/// [`tell_pipelines`]).
+static PIPELINES_TOLD: OnceLock<fn(&str, &str)> = OnceLock::new();
+
+/// `tell` is told each pipeline the canvases make (its label and entry point) just before its
+/// driver compiles it, so that a driver crashing the app as it compiles one leaves word of which
+/// (the app's record of its GPU starts keeps it). Once: later calls change nothing.
+pub fn tell_pipelines(tell: fn(&str, &str)) {
+    let _ = PIPELINES_TOLD.set(tell);
+}
+
+/// What is told when the GPU has no memory for what it is asked (see [`tell_out_of_memory`]).
+static OUT_OF_MEMORY_TOLD: OnceLock<fn()> = OnceLock::new();
+
+/// `tell` is told each time the GPU has no memory for a texture or buffer it was asked for (as
+/// [`Gpu::checked`] finds), so that the app can ask for less from then on. Once: later calls change
+/// nothing.
+pub fn tell_out_of_memory(tell: fn()) {
+    let _ = OUT_OF_MEMORY_TOLD.set(tell);
+}
+
+/// `device`'s render pipeline made from `desc`, told first (see [`tell_pipelines`]).
+pub(crate) fn render_pipeline(
+    device: &wgpu::Device,
+    desc: &wgpu::RenderPipelineDescriptor<'_>,
+) -> wgpu::RenderPipeline {
+    if let Some(tell) = PIPELINES_TOLD.get() {
+        let entry = desc.fragment.as_ref().and_then(|f| f.entry_point).or(desc.vertex.entry_point);
+        tell(desc.label.unwrap_or_default(), entry.unwrap_or_default());
+    }
+    device.create_render_pipeline(desc)
+}
+
+/// `device`'s compute pipeline made from `desc`, told first (see [`tell_pipelines`]).
+pub(crate) fn compute_pipeline(
+    device: &wgpu::Device,
+    desc: &wgpu::ComputePipelineDescriptor<'_>,
+) -> wgpu::ComputePipeline {
+    if let Some(tell) = PIPELINES_TOLD.get() {
+        tell(desc.label.unwrap_or_default(), desc.entry_point.unwrap_or_default());
+    }
+    device.create_compute_pipeline(desc)
+}
+
+/// Whether the app's record says Vulkan's driver crashed the app on this device and system (see
+/// [`vulkan_crashed`]).
+static VULKAN_CRASHED: AtomicBool = AtomicBool::new(false);
+
+/// Tells the GPU whether Vulkan's driver crashed the app on this device and system, as the app's
+/// record of its starts says: OpenGL ES is then kept even where some of the canvases' pipelines
+/// fail on it (see [`Gpu::for_canvases`]).
+pub fn vulkan_crashed(crashed: bool) {
+    VULKAN_CRASHED.store(crashed, Ordering::Relaxed);
+}
+
+/// Whether OpenGL ES is kept whatever pipelines fail on it, never giving way to Vulkan: Vulkan's
+/// driver crashed the app here (see [`vulkan_crashed`]), or is known to crash on this GPU (see
+/// [`crashes_on_vulkan`]). A crash takes the app down where a pipeline that fails costs only what
+/// needs it.
+fn opengl_kept() -> bool {
+    VULKAN_CRASHED.load(Ordering::Relaxed)
+        || (cfg!(target_os = "android") && vulkan_gpus().iter().any(|g| crashes_on_vulkan(&g.name)))
+}
+
+/// A GPU as Vulkan sees it, listing it (see [`vulkan_gpus`]).
+struct VulkanGpu {
+    name: String,
+    /// Its driver's own version text ("v1.r38p1-01eac0…" on a Mali).
+    driver: String,
+}
+
+/// The GPUs Vulkan sees, asked once (it lists them, making no device); none where it can't.
+fn vulkan_gpus() -> &'static [VulkanGpu] {
+    static SEEN: OnceLock<Vec<VulkanGpu>> = OnceLock::new();
+    SEEN.get_or_init(|| {
+        let seen: Vec<VulkanGpu> = std::panic::catch_unwind(|| Gpu::adapters(wgpu::Backends::VULKAN))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| VulkanGpu { name: a.name, driver: a.driver_info })
+            .collect();
+        if let Some(g) = seen.iter().find(|g| crashes_on_vulkan(&g.name)) {
+            log::info!("{}: its Vulkan driver is known to crash, so OpenGL ES first", g.name);
+        }
+        seen
+    })
+}
+
+/// The names of the GPUs Vulkan sees (see [`vulkan_gpus`]).
+fn vulkan_gpu_names() -> Vec<String> {
+    vulkan_gpus().iter().map(|g| g.name.clone()).collect()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum GpuError {
     #[error("no suitable GPU: {0}")]
@@ -217,10 +541,15 @@ pub struct Gpu {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
+    /// wgpu's queue, what each thread sends on it counted (see [`work_sent_here`]).
+    pub queue: Queue,
     errors: Arc<AtomicU64>,
     /// Whether the device has been lost (its driver reset or stopped).
     lost: Arc<AtomicBool>,
+    /// When it was lost, as the driver told it (see [`Gpu::lost_at`]).
+    lost_at: Arc<OnceLock<std::time::Instant>>,
+    /// Whether its loss has been taken into account (see [`Gpu::take_loss`]).
+    loss_taken: Arc<AtomicBool>,
     /// The canvases' pipelines, once the first canvas has made them.
     canvas_pipelines: Arc<OnceLock<Arc<canvas::Pipelines>>>,
     /// The pipeline cache kept between runs (see [`kept`]), once the canvases' pipelines are made
@@ -234,7 +563,39 @@ pub struct Gpu {
     /// Whether its copies are made as Direct3D 12 without unrestricted copy pitches makes them
     /// (see [`Gpu::emulate_placed_copies`]).
     placed: Arc<placed::Placed>,
+    /// Whether its new textures start stale, so each is cleared as it is made (see `stale.rs`).
+    stale: Arc<stale::Stale>,
+    /// Whether a dual brush's parts laid by their rule are carried from lot to lot here: checked
+    /// before the first stroke that would carry one (see `canvas/carry_check.rs`).
+    carry: Arc<canvas::CarryCheck>,
+    /// Whether what is drawn into its float textures reads back as drawn, by format: checked before
+    /// the canvases' pipelines are made, on OpenGL (ES) (see `float_reads.rs`).
+    float_reads: Arc<float_reads::FloatReads>,
+    /// Whether it refuses the canvases made on it, as a test asks (see [`Gpu::refuse_canvases`]).
+    refuses: Arc<AtomicBool>,
+    /// Where its rule passes write as a test asks, if it does (see [`Gpu::emulate_rule_out`]):
+    /// [`RuleOut`] as a number, 0 for none asked.
+    rule_out: Arc<AtomicU8>,
 }
+
+/// Where the compute passes laying stamps by their stroke's rule write a part of the canvas, to be
+/// copied into the stroke after (see `Canvas::lay_by_rule`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleOut {
+    /// A storage buffer: its copy into the stroke stays on the GPU in Vulkan, Direct3D and Metal.
+    Buffer = 1,
+    /// Storage textures, copied into the stroke as textures: on OpenGL (ES), whose copy from a
+    /// buffer into a texture goes through a pixel buffer, and waits on the CPU for the GPU to get
+    /// through the passes writing it (as smudge windows' did: see `WindowBack`); a Mali-G68's
+    /// frames of a glaze held the canvas 0.2 to 0.8 s.
+    Images = 2,
+}
+
+/// Work sent to the GPU, looked at for whether it is done without waiting on it (see
+/// [`Gpu::sent`], [`Gpu::finished`]); and, a slow GPU being modelled (see `slow_model.rs`), when
+/// that one is done with it.
+#[derive(Clone, Debug)]
+pub struct Sent(Arc<AtomicBool>, Option<std::time::Instant>);
 
 /// Elsewhere there's no Direct3D 12 to choose a shader compiler for.
 #[cfg(not(windows))]
@@ -252,7 +613,8 @@ impl Gpu {
 
     /// The backends a device is made from, best first: those `WGPU_BACKEND` names if it is set
     /// (to try another when a driver fails); on Android Vulkan, then OpenGL ES (for a device
-    /// whose Vulkan is missing or fails); on Windows Vulkan and Direct3D 12, Direct3D 12 first on
+    /// whose Vulkan is missing or fails), the other way round for a GPU whose Vulkan driver is
+    /// known to crash (see [`android_backends`]); on Windows Vulkan and Direct3D 12, Direct3D 12 first on
     /// ARM (the Snapdragon X's Vulkan driver fails as a canvas opens), then OpenGL (a GPU or
     /// driver too old for either); on Linux Vulkan, then OpenGL (the same); elsewhere the native
     /// API. A backend's index here is the one the other calls take.
@@ -261,7 +623,7 @@ impl Gpu {
             return vec![chosen];
         }
         if cfg!(target_os = "android") {
-            vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
+            android_backends(&vulkan_gpu_names())
         } else if cfg!(all(windows, target_arch = "aarch64")) {
             vec![wgpu::Backends::DX12, wgpu::Backends::VULKAN, wgpu::Backends::GL]
         } else if cfg!(windows) {
@@ -378,7 +740,8 @@ impl Gpu {
 
     /// The app's device, the canvases' pipelines made: from the first instance that makes one
     /// and builds them without an error or losing it (a driver that fails on them gives way to
-    /// the next backend; the last is kept as it is).
+    /// the next backend; the last is kept as it is). OpenGL ES with pipelines failing on it is
+    /// kept all the same where Vulkan's driver crashes (see [`opengl_kept`]).
     pub fn for_canvases() -> Result<Gpu, GpuError> {
         Gpu::for_canvases_from(0, |_| {}).map(|(gpu, _)| gpu)
     }
@@ -393,7 +756,7 @@ impl Gpu {
             if !fine {
                 log::warn!("the canvases' pipelines: {} GPU errors, lost {}", gpu.errors(), gpu.is_lost());
             }
-            fine
+            fine || takes_opengl_with_errors(gpu.adapter.get_info().backend, gpu.is_lost(), opengl_kept())
         })
     }
 
@@ -463,28 +826,37 @@ impl Gpu {
         // each stage timed in the log: on a slow driver, where a start stopped shows
         let started = std::time::Instant::now();
         // every GPU the backend sees, for the log (a laptop's two, a driver's own name and version)
-        for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
+        let seen = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        for adapter in &seen {
             let info = adapter.get_info();
+            let memory = gpu_memory(info.vendor, info.device).map(|m| format!(", {} MB of its own", m >> 20));
             log::info!(
-                "GPU seen: {} ({:?}, {:?}, driver {} {})",
+                "GPU seen: {} ({:?}, {:?}, driver {} {}{})",
                 info.name,
                 info.backend,
                 info.device_type,
                 info.driver,
-                one_line(&info.driver_info)
+                one_line(&info.driver_info),
+                memory.unwrap_or_default()
             );
         }
         log::info!("the GPUs listed in {} ms", started.elapsed().as_millis());
         let chosen = std::time::Instant::now();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            // the faster GPU of a laptop's two, unless `WGPU_POWER_PREF` says (`low`: to try the
-            // other when one fails or lags)
-            power_preference: wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance),
-            force_fallback_adapter: software,
-            compatible_surface: surface,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
+        // as `choice` finds best of those that can show on the window (not where `WGPU_POWER_PREF`
+        // says which, to try the other when one fails or lags, nor for the software GPU)
+        let picked = if software || wgpu::PowerPreference::from_env().is_some() { None } else { pick(seen, surface) };
+        let adapter = match picked {
+            Some(adapter) => adapter,
+            None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                // the faster GPU of a laptop's two, unless `WGPU_POWER_PREF` says (`low`: to try the
+                // other when one fails or lags)
+                power_preference: wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance),
+                force_fallback_adapter: software,
+                compatible_surface: surface,
+                apply_limit_buckets: false,
+            }))
+            .map_err(|e| GpuError::NoAdapter(e.to_string()))?,
+        };
         let info = adapter.get_info();
         log::info!(
             "GPU: {} ({:?}, driver {}), chosen in {} ms",
@@ -498,13 +870,36 @@ impl Gpu {
             UNCOMPRESSED.store(true, Ordering::Relaxed);
             log::info!("the canvas's textures kept uncompressed on this GPU");
         }
-        if weak_gpu(&info.name, info.device_type) {
+        if weak(&info) {
             log::info!("a weak GPU: the frosted glass is blurred from a smaller picture");
         }
+        let stale = clears_new_textures(&info);
+        if starts_stale(&info) {
+            log::info!("new textures start stale on this GPU: each is cleared as it is made");
+        } else if stale {
+            log::info!("new textures are each cleared as they are made (a computer's GPU)");
+        }
+        // (`PROCRAFT_DRAWN_COPIES`: as such a GPU, for running the tests so)
+        let drawn = draws_copies(&info) || std::env::var_os("PROCRAFT_DRAWN_COPIES").is_some();
+        if drawn {
+            log::info!("texture copies drawn on this GPU (PowerVR GL)");
+        }
+        let wet_storage = !old
+            && !software
+            && info.backend != wgpu::Backend::Gl
+            && adapter
+                .get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm)
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::STORAGE_READ_WRITE);
+        let optional = wgpu::Features::PIPELINE_CACHE
+            | if wet_storage {
+                wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+            } else {
+                wgpu::Features::empty()
+            };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("procraft"),
-            // where the GPU has it: the pipelines' compiled form to keep between runs
-            required_features: adapter.features() & wgpu::Features::PIPELINE_CACHE,
+            required_features: adapter.features() & optional,
             // the adapter's own limits, so large canvases fit where the GPU allows them
             required_limits:
                 within.clone().map_or_else(|| adapter.limits(), |l| l.or_worse_values_from(&adapter.limits())),
@@ -542,23 +937,32 @@ impl Gpu {
         }));
         // a device lost keeps nothing it held: what its textures had is gone
         let lost = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&lost);
+        let lost_at = Arc::new(OnceLock::new());
+        let (flag, when) = (Arc::clone(&lost), Arc::clone(&lost_at));
         device.set_device_lost_callback(move |reason, message| {
+            let _ = when.set(std::time::Instant::now());
             flag.store(true, Ordering::Relaxed);
             log::error!("GPU lost ({reason:?}): {message}");
         });
         let gpu = Gpu {
             instance,
             adapter,
+            queue: Queue::new(queue, device.clone()),
             device,
-            queue,
             errors,
             lost,
+            lost_at,
+            loss_taken: Arc::default(),
             canvas_pipelines: Arc::default(),
             kept: Arc::default(),
             readbacks: Arc::default(),
             old,
             placed: Arc::default(),
+            stale: Arc::new(stale::Stale::new(stale, drawn)),
+            carry: Arc::default(),
+            float_reads: Arc::default(),
+            refuses: Arc::default(),
+            rule_out: Arc::default(),
         };
         // what an old GPU can't do, and what the canvas does without it (in the shared log)
         for lack in gpu.lacks() {
@@ -615,6 +1019,60 @@ impl Gpu {
         self.lost.load(Ordering::Relaxed)
     }
 
+    /// The work sent last (just now, by the caller), to be looked at for whether it is done (see
+    /// [`Gpu::finished`]): wgpu says so once all that was sent by then is done (work another
+    /// thread sent after it among it, which only takes it for done a little later).
+    pub fn sent(&self) -> Sent {
+        let done = Arc::new(AtomicBool::new(false));
+        let told = Arc::clone(&done);
+        self.queue.on_submitted_work_done(move || told.store(true, Ordering::Release));
+        Sent(done, slow_model::due(&self.device))
+    }
+
+    /// Whether the work `sent` is done, looked at by a poll that waits for nothing: wgpu's wait of
+    /// no time for a submission, as another thread polls, can find the queue emptied by that poll
+    /// and its own look at the GPU older, and then panics ("If the queue is empty, the current
+    /// submission index ... should be at least the wait submission index"), dropping what the poll
+    /// was to call back (another thread's readback waited for). The canvas looked so at how fast
+    /// the GPU got through each render's stamps; the window's frames did, and the renderer stopped
+    /// (#412).
+    pub fn finished(&self, sent: &Sent) -> bool {
+        if sent.1.is_some_and(|at| at > std::time::Instant::now()) {
+            return false;
+        }
+        if !sent.0.load(Ordering::Acquire) {
+            let _ = poll(&self.device, wgpu::PollType::Poll);
+        }
+        sent.0.load(Ordering::Acquire)
+    }
+
+    /// Whether everything sent to the device is done, looked at and never waited on (true if it is
+    /// lost: nothing more comes of it). By a poll that waits for nothing: a wait of no time for all
+    /// the work sent, as another thread sends more, can find the newest not yet tracked, and wgpu
+    /// then panics in its poll (on the render thread, which stopped the renderer).
+    pub fn idle(&self) -> bool {
+        self.is_lost()
+            || (!slow_model::busy(&self.device)
+                && matches!(poll(&self.device, wgpu::PollType::Poll), Ok(wgpu::PollStatus::QueueEmpty)))
+    }
+
+    /// When the device was lost, if it has been (as its driver told it, which can be before the
+    /// app first finds out).
+    pub fn lost_at(&self) -> Option<std::time::Instant> {
+        self.lost_at.get().copied()
+    }
+
+    /// The backend the device was made from.
+    pub fn backend(&self) -> wgpu::Backend {
+        self.adapter.get_info().backend
+    }
+
+    /// Whether the device is lost and this is the first time that is asked (by any of its clones):
+    /// so each loss is counted once, whoever finds it.
+    pub fn take_loss(&self) -> bool {
+        self.is_lost() && !self.loss_taken.swap(true, Ordering::Relaxed)
+    }
+
     /// Runs `work`, waits for what it sent the GPU, and says whether any of it went wrong: a
     /// texture or buffer there was no memory for (made all the same, but holding nothing), work
     /// that used one (left undone: a copy into it copies nothing), the device lost meanwhile, or
@@ -635,6 +1093,9 @@ impl Gpu {
             return Err(GpuError::Lost);
         }
         if let Some(e) = memory {
+            if let Some(tell) = OUT_OF_MEMORY_TOLD.get() {
+                tell();
+            }
             return Err(GpuError::OutOfMemory(e.to_string()));
         }
         if let Some(e) = invalid {
@@ -661,9 +1122,9 @@ impl Gpu {
     /// compiled form kept by an earlier run, where there is one (see [`keep_pipelines_in`]).
     pub(crate) fn canvas_pipelines(&self) -> Arc<canvas::Pipelines> {
         Arc::clone(self.canvas_pipelines.get_or_init(|| {
-            let kept = self
-                .kept
-                .get_or_init(|| kept::folder().and_then(|dir| kept::Kept::open(&self.device, &self.adapter, &dir)));
+            let kept = self.kept.get_or_init(|| {
+                kept::folder().and_then(|(dir, build)| kept::Kept::open(&self.device, &self.adapter, &dir, &build))
+            });
             let abilities = canvas::Abilities::of(self);
             let pipelines = canvas::Pipelines::new(&self.device, abilities, kept.as_ref().map(|k| k.cache.clone()));
             if let Some(kept) = kept {
@@ -680,6 +1141,30 @@ impl Gpu {
         if let Some(Some(kept)) = self.kept.get() {
             kept.save();
         }
+    }
+
+    /// The device was lost: if its pipelines were made from what an earlier run kept, that is
+    /// refused for the rest of this build of the app (see `kept.rs`), and true. False where they
+    /// were compiled afresh, or nothing is kept.
+    pub fn refuse_kept_pipelines(&self) -> bool {
+        match self.kept.get() {
+            Some(Some(kept)) if kept.loaded() => kept.refuse(),
+            _ => false,
+        }
+    }
+
+    /// Canvases made on this device from now on (`on`) are refused by it, as a driver that can't
+    /// make them refuses them: an error comes in their making (their composite is asked to be wider
+    /// than the GPU's textures go). For testing what the app does when a canvas can't be made on
+    /// one backend.
+    #[doc(hidden)]
+    pub fn refuse_canvases(&self, on: bool) {
+        self.refuses.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether it refuses canvases (see [`Gpu::refuse_canvases`]).
+    pub(crate) fn refuses_canvases(&self) -> bool {
+        self.refuses.load(Ordering::Relaxed)
     }
 
     /// GPU validation errors so far (each one is logged); tests expect none.
@@ -703,10 +1188,16 @@ impl Gpu {
         if self.is_gl() { gl_array_layers(n) } else { n.max(1) }
     }
 
-    /// Whether the GPU is a weak one (see [`weak_gpu`]).
+    /// Whether the GPU is a weak one (see [`weak`]).
     pub fn is_weak(&self) -> bool {
+        WEAK.load(Ordering::Relaxed) || weak(&self.adapter.get_info())
+    }
+
+    /// The memory of its own the GPU has (a graphics card's), bytes, as the system told it (see
+    /// [`know_gpu_memory`]); none where it didn't.
+    pub fn dedicated_memory(&self) -> Option<u64> {
         let info = self.adapter.get_info();
-        WEAK.load(Ordering::Relaxed) || weak_gpu(&info.name, info.device_type)
+        gpu_memory(info.vendor, info.device)
     }
 
     /// Whether the GPU's memory is the computer's own: an integrated GPU's (a laptop's Intel or
@@ -719,6 +1210,37 @@ impl Gpu {
     /// Whether the device is OpenGL (ES)'s.
     pub fn is_gl(&self) -> bool {
         self.adapter.get_info().backend == wgpu::Backend::Gl
+    }
+
+    /// Where the rule passes write a part here (see [`RuleOut`]): storage textures on OpenGL (ES)
+    /// with room for two in a stage, else a buffer; or as a test asks.
+    pub fn rule_out(&self) -> RuleOut {
+        match self.rule_out.load(Ordering::Relaxed) {
+            1 => RuleOut::Buffer,
+            2 => RuleOut::Images,
+            _ if self.is_gl() && self.device.limits().max_storage_textures_per_shader_stage >= 2 => RuleOut::Images,
+            _ => RuleOut::Buffer,
+        }
+    }
+
+    /// Makes the rule passes write a part where `out` says (None: as the device does), on this
+    /// device and its clones: its canvases' pipelines made from now on (the first canvas makes
+    /// them) write there. For tests: either way on any GPU.
+    #[doc(hidden)]
+    pub fn emulate_rule_out(&self, out: Option<RuleOut>) {
+        self.rule_out.store(out.map_or(0, |o| o as u8), Ordering::Relaxed);
+    }
+
+    /// Whether paint laid in place, wet or dry, can go down a run of stamps at a time, a dispatch
+    /// for each run (see `Canvas::lay_wet`): not on an Adreno's OpenGL ES, where the run pass laid
+    /// paint a few levels off, the same each time, and in other places as the run's box moved (a
+    /// Legion, 2026-11: four wet tests failed so, two others with a tighter box; all six passed a
+    /// stamp a dispatch), and dry paint (Uniform Blending) came out otherwise by how its input fell
+    /// into frames, as the frames cut its runs (7141 pixels apart, a sample a frame against four).
+    /// There each stamp is a dispatch of its own.
+    pub fn lays_runs_in_place(&self) -> bool {
+        let info = self.adapter.get_info();
+        !(info.backend == wgpu::Backend::Gl && info.name.to_ascii_lowercase().contains("adreno"))
     }
 
     /// Whether the GPU draws into half floats, blended and filtered: strokes build up in them, and
@@ -775,14 +1297,313 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
+    /// A wait on a GPU that never finishes (a hung driver: every slice runs out of time) gives up
+    /// after its most, saying why, rather than wait for good (an export's card stayed up, its
+    /// Cancel doing nothing); within a slice of the most. One that finishes after a few slices is
+    /// waited for as before.
+    #[test]
+    fn a_wait_on_a_gpu_that_never_finishes_gives_up() {
+        let most = std::time::Duration::from_millis(120);
+        let slice = std::time::Duration::from_millis(10);
+        let started = std::time::Instant::now();
+        let given_up = super::waited_in_slices(most, || {
+            std::thread::sleep(slice);
+            Ok(Err(wgpu::PollError::Timeout))
+        });
+        let waited = started.elapsed();
+        println!("given up after {} ms (most {} ms)", waited.as_millis(), most.as_millis());
+        match given_up {
+            Err(super::GpuError::Failed(why)) => assert!(why.contains("didn't finish"), "{why}"),
+            other => panic!("not given up on: {other:?}"),
+        }
+        assert!(waited >= most, "{waited:?}");
+        assert!(waited < most + std::time::Duration::from_millis(500), "{waited:?}");
+        // a wait that ends on its third slice
+        let mut slices = 0;
+        let ended = super::waited_in_slices(most, || {
+            slices += 1;
+            if slices < 3 { Ok(Err(wgpu::PollError::Timeout)) } else { Ok(Ok(wgpu::PollStatus::QueueEmpty)) }
+        });
+        assert!(matches!(ended, Ok(wgpu::PollStatus::QueueEmpty)), "{ended:?}");
+        assert_eq!(slices, 3);
+    }
+
     /// A GPU or driver too old for the rest still draws: without OpenGL behind them the app can't
-    /// open at all.
+    /// open at all. (First, on Android, for a GPU whose Vulkan driver is known to crash.)
     #[test]
     #[cfg(any(target_os = "linux", windows, target_os = "android"))]
     fn opengl_is_the_last_backend_tried() {
         if std::env::var_os("WGPU_BACKEND").is_none() {
-            assert_eq!(super::Gpu::backends().last(), Some(&wgpu::Backends::GL));
+            let backends = super::Gpu::backends();
+            let first =
+                cfg!(target_os = "android") && super::vulkan_gpus().iter().any(|g| super::crashes_on_vulkan(&g.name));
+            assert_eq!(if first { backends.first() } else { backends.last() }, Some(&wgpu::Backends::GL));
         }
+    }
+
+    /// Old PowerVR Rogue GPUs start on OpenGL ES: their Vulkan driver crashed the app in the
+    /// queue's submit ("PowerVR Rogue GE8300", Vulkan driver 1.15, five starts in a row). Others,
+    /// newer PowerVRs among them, start on Vulkan.
+    #[test]
+    fn old_powervr_rogue_gpus_start_on_opengl_es() {
+        use super::android_backends;
+        use wgpu::Backends;
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        for rogue in [
+            "PowerVR Rogue GE8300",
+            "PowerVR Rogue GE8320",
+            "PowerVR Rogue GE8322",
+            "PowerVR Rogue GE8100",
+            "PowerVR Rogue GM9446",
+            "PowerVR Rogue G6200",
+        ] {
+            assert_eq!(android_backends(&names(&[rogue])), [Backends::GL, Backends::VULKAN], "{rogue}");
+        }
+        for other in [
+            "PowerVR B-Series BXM-8-256",
+            "Adreno (TM) 750",
+            "Adreno (TM) 610",
+            "Mali-G57 MC2",
+            "Mali-G52 MC2",
+            "Samsung Xclipse 940",
+        ] {
+            assert_eq!(android_backends(&names(&[other])), [Backends::VULKAN, Backends::GL], "{other}");
+        }
+        // Vulkan seeing no GPU at all: Vulkan first still (it fails soft, and OpenGL ES follows)
+        assert_eq!(android_backends(&[]), [Backends::VULKAN, Backends::GL]);
+    }
+
+    /// The Mali drivers that lose the app's Vulkan device as a canvas opens, by the GPU and driver
+    /// each tester's log names (Vulkan's own words for them): release r38p1 on a Mali-G68 (Galaxy
+    /// Tab S9 FE, Tab S10 Lite) and a Mali-G52 (Galaxy A12, A13), whichever build of it. Not the
+    /// releases that draw on Vulkan (a MatePad's r18p0, r32p1, r44p1, r49p1, r54p3), nor r38p0
+    /// (none seen), another GPU, or OpenGL ES's words for the same driver read as Vulkan's.
+    #[test]
+    fn mali_drivers_known_to_lose_the_vulkan_device_are_told_by_their_release() {
+        use super::{loses_vulkan_devices, mali_release};
+        let lost = [
+            ("Mali-G68", "v1.r38p1-01eac0-mbs2v41_0.0b37450fbb12e582df79a7906d0ad856"),
+            ("Mali-G52", "v1.r38p1-01bet0-mbs2v41_0.6d20ec041e51b2f2d25dfc265586ebe8"),
+            // (the same driver's text with the GPU's name before it, as wgpu may give it)
+            ("Mali-G68", "Mali-G68 v1.r38p1-01eac0-mbs2v41_0.0b37450fbb12e582df79a7906d0ad856"),
+            ("Mali-G72", "v1.r38p1-01eac0"),
+        ];
+        for (name, driver) in lost {
+            assert!(loses_vulkan_devices(name, driver), "{name} {driver}");
+        }
+        let drawn = [
+            ("Mali-G52", "v1.r18p0-01rel0.ba548f403b67fe8cf761fb65dbed7cc1"),
+            ("Mali-G57 MC2", "v1.r32p1-01eac0.0a0b917d9265b4c01be9925306306139"),
+            ("Mali-G615 MC2", "v1.r44p1-01eac0.ed1fb6cfc1040479b92ddf50a952e57c"),
+            ("Mali-G720-Immortalis MC12", "v1.r44p1-01eac0.97cfdb5d49b593ea0a6dc1bdbc33dec8"),
+            ("Mali-G52 MC2", "v1.r49p1-03bet0.3a1759ee1cb57182986f58db4ad336c2"),
+            ("Mali-G715", "v1.r54p3-00eac0.3b2383583c05a191e2a44038212e020d"),
+            ("Mali-G68", "v1.r38p0-01eac0"),
+            ("Mali-G68", "v1.r38p2-01eac0"),
+            ("Adreno (TM) 750", "512.744.0"),
+            ("PowerVR Rogue GE8320", "1.15@5880279"),
+            ("Samsung Xclipse 940", "v1.r38p1"),
+            ("Mali-G68", ""),
+        ];
+        for (name, driver) in drawn {
+            assert!(!loses_vulkan_devices(name, driver), "{name} {driver}");
+        }
+        assert_eq!(mali_release("OpenGL ES 3.2 v1.r38p1-01eac0-mbs2v41_0.0b37"), Some((38, 1)));
+        assert_eq!(mali_release("v1.r54p3-00eac0.3b23"), Some((54, 3)));
+        // (no release where the r begins another word, or isn't followed by its numbers)
+        assert_eq!(mali_release("driver r"), None);
+        assert_eq!(mali_release("for38p1"), None);
+        assert_eq!(mali_release("v1.rp1"), None);
+        assert_eq!(mali_release("v1.r38"), None);
+        // on the PC nothing is known to lose its device (only Android asks)
+        if !cfg!(target_os = "android") {
+            assert_eq!(super::vulkan_known_to_lose(), None);
+        }
+    }
+
+    /// Held by the tests that silence the panics they catch while they do (the panic hook is the
+    /// whole program's).
+    static SILENT_PANICS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A look at whether all the work sent is done while another thread sends work (texture clears
+    /// back to back): as the window's frames took it, a wait of no time for all the work sent, it
+    /// could find the work just sent not yet tracked, and wgpu then panicked in its poll ("If the
+    /// queue is empty, the current submission index ... should be at least the wait submission
+    /// index"), on the render thread stopping the renderer: the app said the device can't draw the
+    /// canvas (#412). [`super::Gpu::idle`] looks by a poll that waits for nothing, which never
+    /// panics so. Printed: how many of 50000 looks panicked each way (up to 93 of the old, 0 of the
+    /// new, on an NVIDIA laptop GPU).
+    #[test]
+    fn a_look_at_the_gpu_while_another_thread_sends_work_never_panics() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Ok(gpu) = super::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        // (each a texture cleared, so that the GPU is a little behind)
+        let sender = std::thread::spawn({
+            let (device, queue, stop) = (gpu.device.clone(), gpu.queue.clone(), stop.clone());
+            move || {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("cleared"),
+                    size: wgpu::Extent3d { width: 1024, height: 1024, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&Default::default());
+                while !stop.load(Ordering::Relaxed) {
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("cleared"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    }));
+                    queue.submit([encoder.finish()]);
+                }
+            }
+        });
+        let old = || wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::ZERO) };
+        // (the panics caught here aren't printed; nor, meanwhile, those of the test beside it)
+        let _alone = SILENT_PANICS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let (mut panicked, mut now, mut idle) = (0, 0, 0);
+        for _ in 0..50_000 {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.device.poll(old()))).is_err() {
+                panicked += 1;
+            }
+            let look = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.device.poll(wgpu::PollType::Poll)));
+            if look.is_err() {
+                now += 1;
+            }
+            if gpu.idle() {
+                idle += 1;
+            }
+        }
+        std::panic::set_hook(hook);
+        stop.store(true, Ordering::Relaxed);
+        sender.join().unwrap();
+        println!(
+            "of 50000 looks while another thread sent work, a wait of no time panicked {panicked} times, a poll \
+             waiting for nothing {now} times (idle at {idle})"
+        );
+        assert_eq!(now, 0, "a poll waiting for nothing panicked");
+        assert!(!gpu.is_lost());
+        super::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(gpu.idle(), "idle once the work is done");
+    }
+
+    /// Whether a render's work is done, looked at while another thread sends work (texture clears
+    /// back to back), as the canvas looks at it to pace its strokes: by a wait of no time for its
+    /// submission, wgpu panicked now and then (caught, taken for the device lost, and dropping what
+    /// that poll was to call back); by [`super::Gpu::finished`], never, and it is done once the
+    /// work is. Printed: how many of 20000 looks panicked each way.
+    #[test]
+    fn a_look_at_whether_work_sent_is_done_never_panics_as_another_thread_sends_work() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Ok(gpu) = super::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let sender = std::thread::spawn({
+            let (device, queue, stop) = (gpu.device.clone(), gpu.queue.clone(), stop.clone());
+            move || {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("cleared"),
+                    size: wgpu::Extent3d { width: 1024, height: 1024, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&Default::default());
+                while !stop.load(Ordering::Relaxed) {
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("cleared"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    }));
+                    queue.submit([encoder.finish()]);
+                }
+            }
+        });
+        // (the panics caught here aren't printed; nor, meanwhile, those of the test beside it)
+        let _alone = SILENT_PANICS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let (mut old, mut new, mut done) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let index = gpu.queue.submit(std::iter::empty());
+            let sent = gpu.sent();
+            let now = wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(std::time::Duration::ZERO) };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.device.poll(now))).is_err() {
+                old += 1;
+            }
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.finished(&sent))) {
+                Ok(true) => done += 1,
+                Ok(false) => {}
+                Err(_) => new += 1,
+            }
+        }
+        std::panic::set_hook(hook);
+        stop.store(true, Ordering::Relaxed);
+        sender.join().unwrap();
+        println!(
+            "of 20000 looks at work sent while another thread sent more, a wait of no time panicked {old} times, a look \
+             at whether it is done {new} times (done at {done})"
+        );
+        assert_eq!(new, 0, "a look at whether work sent is done panicked");
+        let sent = gpu.sent();
+        super::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(gpu.finished(&sent), "not done once all the work is");
+        assert!(!gpu.is_lost());
+    }
+
+    /// Where Vulkan's driver crashes, OpenGL ES with some of the canvases' pipelines failing is
+    /// kept, never given up for Vulkan (the tester's GE8300 went back to Vulkan over three smudge
+    /// pipelines and crashed); anywhere else, or lost, or on another backend, it gives way.
+    #[test]
+    fn opengl_es_with_failing_pipelines_is_kept_where_vulkan_crashes() {
+        use super::takes_opengl_with_errors;
+        use wgpu::Backend::{Dx12, Gl, Vulkan};
+        assert!(takes_opengl_with_errors(Gl, false, true));
+        assert!(!takes_opengl_with_errors(Gl, false, false));
+        assert!(!takes_opengl_with_errors(Gl, true, true));
+        assert!(!takes_opengl_with_errors(Vulkan, false, true));
+        assert!(!takes_opengl_with_errors(Dx12, false, true));
+        // the app's record saying so is enough (no GPU on the known list on the PC)
+        super::vulkan_crashed(true);
+        assert!(super::opengl_kept());
+        super::vulkan_crashed(false);
+        assert_eq!(
+            super::opengl_kept(),
+            cfg!(target_os = "android") && super::vulkan_gpus().iter().any(|g| super::crashes_on_vulkan(&g.name))
+        );
     }
 
     /// Every wait on the GPU outside the tests goes through [`super::poll`], which fails soft where
@@ -813,12 +1634,28 @@ mod tests {
     }
 
     /// A poll panicking, as wgpu's does on a device lost or out of memory, is the device lost; one
-    /// that fails or runs out of time is an error; neither goes on as a panic.
+    /// that fails or runs out of time is an error; neither goes on as a panic. While the poll runs
+    /// (as a panic hook runs, before the unwinding) the thread says its panic is caught, so the
+    /// app's log tells it as no crash; after, and on other threads, it doesn't.
     #[test]
     fn a_poll_that_panics_or_fails_is_an_error() {
-        use super::{GpuError, polled};
+        use super::{GpuError, panic_caught_here, polled};
         assert!(matches!(polled(|| Ok(wgpu::PollStatus::QueueEmpty)), Ok(wgpu::PollStatus::QueueEmpty)));
-        assert!(matches!(polled(|| panic!("Error in Device::poll: Parent device is lost")), Err(GpuError::Lost)));
+        let said = std::cell::Cell::new(false);
+        let lost = polled(|| {
+            said.set(panic_caught_here());
+            panic!("Error in Device::poll: Parent device is lost")
+        });
+        assert!(matches!(lost, Err(GpuError::Lost)));
+        assert!(said.get(), "caught, said so as it panicked");
+        assert!(!panic_caught_here(), "said no more after");
+        let nested = super::caught(|| {
+            let _ = super::caught(|| ());
+            panic_caught_here()
+        });
+        assert!(matches!(nested, Ok(true)), "still caught after an inner call");
+        let other = super::caught(|| std::thread::spawn(panic_caught_here).join().unwrap_or(true));
+        assert!(matches!(other, Ok(false)), "another thread's calls aren't caught by this one's");
         assert!(matches!(polled(|| Err(wgpu::PollError::Timeout)), Err(GpuError::Failed(_))));
         assert!(matches!(polled(|| Err(wgpu::PollError::WrongSubmissionIndex(2, 1))), Err(GpuError::Failed(_))));
         // a device destroyed: waited on, it is lost, then refused at once
@@ -880,6 +1717,24 @@ mod tests {
         }
         assert!(!weak_gpu("NVIDIA GeForce RTX 5060 Laptop GPU", DiscreteGpu));
         assert!(weak_gpu("Microsoft Basic Render Driver", Cpu));
+    }
+
+    /// An old or entry-level graphics card drawn with (nothing better beside it, or picked in the
+    /// settings) is a weak GPU too: the frosted glass is blurred from a smaller picture there.
+    /// Others aren't, and an integrated GPU is told by its name alone.
+    #[test]
+    fn an_entry_level_card_is_a_weak_gpu() {
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+        let gpu = |name: &str, device_type| wgpu::AdapterInfo {
+            name: name.to_owned(),
+            ..wgpu::AdapterInfo::new(device_type, wgpu::Backend::Vulkan)
+        };
+        assert!(super::weak(&gpu("GeForce GT 710", DiscreteGpu)));
+        assert!(super::weak(&gpu("AMD Radeon R7 240", DiscreteGpu)));
+        assert!(!super::weak(&gpu("NVIDIA GeForce GTX 1650", DiscreteGpu)));
+        assert!(!super::weak(&gpu("NVIDIA GeForce RTX 5060 Laptop GPU", DiscreteGpu)));
+        assert!(!super::weak(&gpu("Intel(R) UHD Graphics 630", IntegratedGpu)));
+        assert!(super::weak(&gpu("Mali-T830 MP1", IntegratedGpu)));
     }
 
     #[test]
@@ -956,6 +1811,109 @@ mod tests {
         // nothing left: the wait didn't end with a slice
         let left = gpu.device.poll(wgpu::PollType::Poll).unwrap();
         assert!(left.is_queue_empty(), "{left:?} after the wait");
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    /// A wait with a limit of its own goes in slices too (none longer than [`WAIT_SLICE`]), and
+    /// runs out of time at its limit as one wait did: within a slice of it.
+    #[test]
+    fn a_wait_with_a_limit_goes_in_slices_and_ends_at_its_limit() {
+        use std::time::{Duration, Instant};
+        let limit = Duration::from_millis(180);
+        let mut slices = Vec::new();
+        let started = Instant::now();
+        let ran_out = super::polled_within(limit, |slice| {
+            slices.push(slice);
+            std::thread::sleep(slice);
+            Ok(Err(wgpu::PollError::Timeout))
+        });
+        let waited = started.elapsed();
+        assert!(matches!(ran_out, Err(GpuError::Failed(ref why)) if why.contains("too long")), "{ran_out:?}");
+        assert!(slices.len() >= 4 && slices.iter().all(|s| *s <= WAIT_SLICE), "{slices:?}");
+        assert!(waited >= limit && waited < limit + WAIT_SLICE + Duration::from_millis(100), "{waited:?}");
+        // one that ends on its second slice
+        let mut n = 0;
+        let ended = super::polled_within(limit, |_| {
+            n += 1;
+            if n < 2 { Ok(Err(wgpu::PollError::Timeout)) } else { Ok(Ok(wgpu::PollStatus::QueueEmpty)) }
+        });
+        assert!(matches!(ended, Ok(wgpu::PollStatus::QueueEmpty)) && n == 2, "{ended:?} after {n}");
+    }
+
+    /// #448: while one thread waits on long work with a limit of its own (as a brush's sample
+    /// stroke waits for each of its pieces, up to five seconds), another that takes the device to
+    /// itself (the window's frame as it is shown; here a buffer destroyed, which takes it the same
+    /// way) gets in between the wait's slices: within two slices, where waited for as one poll (as
+    /// it was) it waited for the work to be done. Printed: the work's time and the call's longest,
+    /// both ways. `LONG_WAIT_COPIES` (600) says how much work the GPU is given.
+    #[test]
+    fn a_limited_wait_on_the_gpu_lets_the_window_s_frames_in() {
+        use std::time::{Duration, Instant};
+        let Ok(gpu) = Gpu::headless() else { return };
+        let copies: usize = std::env::var("LONG_WAIT_COPIES").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+        let size = wgpu::Extent3d { width: 4096, height: 4096, depth_or_array_layers: 1 };
+        let texture = |label| {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let (a, b) = (texture("a"), texture("b"));
+        // the work, waited for on a thread of its own (`one_poll`: as one poll, as before), and
+        // the longest a call taking the device meanwhile took, and the work's time
+        let run = |one_poll: bool| {
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            for _ in 0..copies {
+                encoder.copy_texture_to_texture(a.as_image_copy(), b.as_image_copy(), size);
+                encoder.copy_texture_to_texture(b.as_image_copy(), a.as_image_copy(), size);
+            }
+            let index = gpu.queue.submit([encoder.finish()]);
+            let sent = Instant::now();
+            let waiting = {
+                let device = gpu.device.clone();
+                std::thread::spawn(move || {
+                    let wait =
+                        wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(5)) };
+                    if one_poll { device.poll(wait).is_ok() } else { poll(&device, wait).is_ok() }
+                })
+            };
+            std::thread::sleep(Duration::from_millis(5));
+            let mut taking = Duration::ZERO;
+            while !waiting.is_finished() {
+                let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("meanwhile"),
+                    size: 256,
+                    usage: wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let started = Instant::now();
+                buffer.destroy();
+                taking = taking.max(started.elapsed());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let worked = sent.elapsed();
+            assert!(waiting.join().unwrap(), "the wait ended with the work done");
+            (taking, worked)
+        };
+        let (before, before_worked) = run(true);
+        let (taking, worked) = run(false);
+        println!(
+            "{}: waited for as one poll, a call taking the device waited {} ms at most (the work took {} ms); in \
+             slices, {} ms (the work {} ms)",
+            gpu.adapter.get_info().name,
+            before.as_millis(),
+            before_worked.as_millis(),
+            taking.as_millis(),
+            worked.as_millis()
+        );
+        let most = WAIT_SLICE * 2 + Duration::from_millis(20);
+        assert!(taking <= most, "a call taking the device waited {taking:?} (the work took {worked:?})");
         assert_eq!(gpu.errors(), 0);
     }
 

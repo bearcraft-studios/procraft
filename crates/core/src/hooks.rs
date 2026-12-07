@@ -20,6 +20,19 @@ pub(crate) const SLIDER_FROSTED: i32 = 1;
 pub(crate) const COLOUR_STEPS: i32 = 0;
 pub(crate) const COLOUR_BEFORE: i32 = 1;
 
+/// What the panel layout's hook asks (interface 20): how near the floating panels snap, whether they
+/// fold to a tab, whether those docked make room in the drawing area, and whether the interface's
+/// bars may be moved.
+pub(crate) const LAYOUT_SNAP: i32 = 0;
+pub(crate) const LAYOUT_FOLD: i32 = 1;
+pub(crate) const LAYOUT_ROOM: i32 = 2;
+pub(crate) const LAYOUT_EDIT: i32 = 3;
+/// The panel layout hook's part 4: whether the Tool Belt shows (see [`crate::PanelLayout::belt_shown`]).
+pub(crate) const LAYOUT_BELT: i32 = 4;
+/// The panel layout hook's part 5: Collapse to edge (see [`crate::BarLayout::collapsed`] and
+/// [`crate::PanelLayout::piece_collapsed`]).
+pub(crate) const LAYOUT_COLLAPSE: i32 = 5;
+
 /// The role of the colour hook's that is the area round the canvas (interface 11).
 pub(crate) const SURROUND_ROLE: i32 = 1;
 
@@ -38,6 +51,14 @@ pub(crate) fn at_work(running: &Shared) -> MutexGuard<'_, Running> {
 struct OnHook {
     id: String,
     running: Shared,
+    /// Of a plugin of features (interface 16), a copy of its code for each feature that is on: the
+    /// feature this one is for (its switch's place among the controls), and every feature's switch,
+    /// which this copy is told as off but for its own, so it answers as the plugin it was.
+    feature: Option<usize>,
+    features: Arc<[usize]>,
+    /// The id the marks it keeps with layers go by: its own, or that of a plugin it took the place
+    /// of whose marks it keeps (interface 16).
+    marks: String,
     /// The hooks it is on, as bits (see [`Hook::bit`]).
     hooks: u64,
     /// The keys of its rows in the brush studio, in their order.
@@ -63,8 +84,23 @@ struct OnHook {
     making: Vec<(String, u64, Arc<crate::plugin_brushes::Making>)>,
 }
 
+/// Which copy of a plugin's code goes on the hooks: the plugin's id, the feature it is for (of a
+/// plugin of features, interface 16, its switch's place among the controls) with every feature's
+/// switch, and the id its layers' marks go by.
+pub(crate) struct OnCopy {
+    pub(crate) id: String,
+    pub(crate) feature: Option<usize>,
+    pub(crate) features: Arc<[usize]>,
+    pub(crate) marks: String,
+}
+
 /// The most brushes whose looks couldn't be made are remembered, the latest kept.
 const MOST_NO_LOOKS: usize = 1024;
+
+/// A plugin's hook is timed once in this many asks (see [`Hooks::through_by_id`]), and how many
+/// there have been.
+const HOOK_SAMPLED: u64 = 64;
+static SAMPLED: AtomicU64 = AtomicU64::new(0);
 
 /// Starts a copy of a plugin's code of its own, as it is on now, with that much memory at most.
 pub(crate) type Copier = Arc<dyn Fn(usize) -> Result<Running, Stop> + Send + Sync>;
@@ -101,6 +137,13 @@ pub(crate) struct Hooks {
     canvases: Mutex<Vec<(String, std::sync::Weak<crate::PluginCanvas>)>>,
     /// Counts the plugins coming on and off and their controls changing.
     generation: std::sync::atomic::AtomicU64,
+    /// The version 2 plugins running (`plugin_host.rs`), each on a thread of its own.
+    v2: Mutex<Vec<Arc<crate::plugin_host::HostShared>>>,
+    /// The events any of them subscribed to, as bits: all a change with none listening pays for.
+    v2_events: AtomicU64,
+    /// Whether any of them holds a value of the app's (`app.hold`, [`crate::app_values`]): all a
+    /// feature asking pays for while none does.
+    v2_holds: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Hooks {
@@ -129,7 +172,18 @@ impl Hooks {
         self.changed();
     }
 
-    fn has(&self, hook: Hook) -> bool {
+    /// The plugin whose copy of its code is at `at` comes off, every copy, having stopped: where
+    /// what came after `at` is now.
+    fn stop_at(&self, working: &mut Working, at: usize, stop: Stop) -> usize {
+        let Some(id) = working.on.get(at).map(|p| p.id.clone()) else { return at };
+        let before = working.on.iter().take(at).filter(|p| p.id == id).count();
+        working.on.retain(|p| p.id != id);
+        self.note_stop(working, id, stop);
+        at - before
+    }
+
+    /// Whether a version 1 plugin (or a door) is on `hook`.
+    pub(crate) fn has(&self, hook: Hook) -> bool {
         self.hooked.load(Ordering::Relaxed) & hook.bit() != 0
     }
 
@@ -170,16 +224,21 @@ impl Hooks {
                 i += 1;
                 continue;
             }
+            // how long it took, told if slow: one call in [`HOOK_SAMPLED`] timed (a hook slow at
+            // all is slow on most of its calls), so most read no clock: some are asked for each
+            // sample of a stroke, or many times as the interface is laid out
+            let timed = SAMPLED.fetch_add(1, Ordering::Relaxed).is_multiple_of(HOOK_SAMPLED);
+            let started = timed.then(std::time::Instant::now);
             let answer = step(&plugin.id, &mut at_work(&plugin.running), at);
+            if let Some(took) = started.map(|s| s.elapsed()).filter(|t| *t >= crate::frame_costs::CALL_LEAST) {
+                crate::watch_notes::plugin_took(&plugin.id, &format!("its {hook:?} hook"), took);
+            }
             match answer {
                 Ok(to) => {
                     at = to;
                     i += 1;
                 }
-                Err(stop) => {
-                    let gone = working.on.remove(i);
-                    self.note_stop(&mut working, gone.id, stop);
-                }
+                Err(stop) => i = self.stop_at(&mut working, i, stop),
             }
         }
         self.rehook(&working);
@@ -199,15 +258,17 @@ impl Hooks {
     /// The pick hook: whether the eyedropper reads the current layer, not the canvas as it is
     /// composited. It only asks: reading either is the app's, and it is a read like any other.
     pub(crate) fn pick_layer(&self) -> bool {
-        self.has(Hook::PickLayer)
-            && self.through(Hook::PickLayer, false, |running, said| Ok(said | running.pick_layer()?))
+        (self.has(Hook::PickLayer)
+            && self.through(Hook::PickLayer, false, |running, said| Ok(said | running.pick_layer()?)))
+            || self.held_on("eyedropper.current_layer")
     }
 
     /// The fill-by-all hook: whether ColorDrop measures what it fills on the canvas as composited
     /// (every layer seen) rather than on the current layer or the reference layer. It only asks.
     pub(crate) fn fill_all_layers(&self) -> bool {
-        self.has(Hook::FillAllLayers)
-            && self.through(Hook::FillAllLayers, false, |running, said| Ok(said | running.fill_all_layers()?))
+        (self.has(Hook::FillAllLayers)
+            && self.through(Hook::FillAllLayers, false, |running, said| Ok(said | running.fill_all_layers()?)))
+            || self.held_on("colordrop.all_layers")
     }
 
     /// The colour hook: the colour (0xRRGGBB) the interface draws `role` in, if a plugin says (the
@@ -265,19 +326,24 @@ impl Hooks {
         }
     }
 
-    /// Whether a plugin is on `hook`, an event's (see [`Hooks::tell`]).
+    /// Whether a plugin is on `hook`, an event's (see [`Hooks::tell`]): a version 2 plugin
+    /// subscribed to it too.
     pub(crate) fn listens(&self, hook: Hook) -> bool {
-        self.has(hook)
+        self.has(hook) || v2_event(hook).is_some_and(|event| self.v2_listens(event))
     }
 
     /// Tells the plugins on `hook` (`stroke_kept` or `layer_added`) that it happened, on the artwork
     /// `session`: each acts as an action does, briefly. One that goes wrong comes off and says why.
+    /// The version 2 plugins subscribed to it are sent it, to take in turn.
     pub(crate) fn tell(&self, hook: Hook, session: Arc<CanvasSession>) {
         let kind = match hook {
             Hook::StrokeKept => 1,
             Hook::LayerAdded => 2,
             _ => return,
         };
+        if let Some(event) = v2_event(hook) {
+            self.post_v2(event, &serde_json::json!({}));
+        }
         if !self.has(hook) {
             return;
         }
@@ -346,15 +412,17 @@ impl Hooks {
     /// The opacity hook: whether a layer's opacity changed while it is one of several picked sets
     /// every picked layer's.
     pub(crate) fn opacity_together(&self) -> bool {
-        self.has(Hook::OpacityTogether)
-            && self.through(Hook::OpacityTogether, false, |running, said| Ok(said | running.opacity_together()?))
+        (self.has(Hook::OpacityTogether)
+            && self.through(Hook::OpacityTogether, false, |running, said| Ok(said | running.opacity_together()?)))
+            || self.held_on("layers.opacity_together")
     }
 
     /// The pin hook: whether a touch on the canvas with a panel open paints at once and leaves the
     /// panel up, rather than closing it (a tap) or fading it (a drag).
     pub(crate) fn pin_panels(&self) -> bool {
-        self.has(Hook::PinPanels)
-            && self.through(Hook::PinPanels, false, |running, said| Ok(said | running.pin_panels()?))
+        (self.has(Hook::PinPanels)
+            && self.through(Hook::PinPanels, false, |running, said| Ok(said | running.pin_panels()?)))
+            || self.held_on("panels.stay_open")
     }
 
     /// The clear hook: whether the interface keeps clear of the status bar and the screen's cutouts
@@ -367,20 +435,23 @@ impl Hooks {
     /// The undo notice hook: whether undo and redo go by without the notice naming what they took
     /// back or brought back.
     pub(crate) fn hide_undo_notice(&self) -> bool {
-        self.has(Hook::HideUndoNotice)
-            && self.through(Hook::HideUndoNotice, false, |running, said| Ok(said | running.hide_undo_notice()?))
+        (self.has(Hook::HideUndoNotice)
+            && self.through(Hook::HideUndoNotice, false, |running, said| Ok(said | running.hide_undo_notice()?)))
+            || self.held_on("notices.undo_hidden")
     }
 
     /// The radial hook: how many parts radial symmetry makes, if a plugin says (the first that
     /// does); the guide's usual eight otherwise.
     pub(crate) fn radial_segments(&self) -> Option<u32> {
-        if !self.has(Hook::RadialSegments) {
-            return None;
-        }
-        self.through(Hook::RadialSegments, None, |running, said| match said {
-            Some(n) => Ok(Some(n)),
-            None => running.radial_segments(),
-        })
+        let said = if self.has(Hook::RadialSegments) {
+            self.through(Hook::RadialSegments, None, |running, said| match said {
+                Some(n) => Ok(Some(n)),
+                None => running.radial_segments(),
+            })
+        } else {
+            None
+        };
+        said.or_else(|| self.held_whole("guide.radial_segments").and_then(|n| u32::try_from(n).ok()))
     }
 
     /// The scale hook: how big the interface shows in a window `width` × `height` points at 1. The
@@ -412,8 +483,7 @@ impl Hooks {
         match answer {
             Ok(said) => Some(said),
             Err(stop) => {
-                let gone = working.on.remove(at);
-                self.note_stop(&mut working, gone.id, stop);
+                self.stop_at(&mut working, at, stop);
                 self.rehook(&working);
                 None
             }
@@ -445,16 +515,19 @@ impl Hooks {
     pub(crate) fn give_kept(&self, id: &str, data: &[u8]) {
         {
             let mut working = self.working();
-            if let Some(at) = working.on.iter().position(|p| p.id == id) {
-                if let Some(events) = working.on.get(at).and_then(|p| p.events.as_ref()) {
+            let mut stopped = None;
+            for (at, plugin) in working.on.iter().enumerate().filter(|(_, p)| p.id == id) {
+                if let Some(events) = plugin.events.as_ref() {
                     let _ = at_work(events).give_kept(data);
                 }
-                let told = working.on.get(at).map(|p| at_work(&p.running).give_kept(data));
-                if let Some(Err(stop)) = told {
-                    let gone = working.on.remove(at);
-                    self.note_stop(&mut working, gone.id, stop);
-                    self.rehook(&working);
+                if let Err(stop) = at_work(&plugin.running).give_kept(data) {
+                    stopped = Some((at, stop));
+                    break;
                 }
+            }
+            if let Some((at, stop)) = stopped {
+                self.stop_at(&mut working, at, stop);
+                self.rehook(&working);
             }
         }
         for canvas in self.canvases_of(id) {
@@ -525,10 +598,32 @@ impl Hooks {
         self.working().on.iter().any(|p| p.id == id)
     }
 
+    #[cfg(test)]
     pub(crate) fn put_on(&self, id: String, running: Running, hooks: &[Hook]) {
+        let marks = id.clone();
+        self.put_on_copy(OnCopy { id, feature: None, features: Arc::from([]), marks }, running, hooks);
+    }
+
+    /// The copy of a plugin's code `copy` says (one feature's, interface 16) on `hooks`, in place of
+    /// the one there was. A plugin's copies go in their features' order.
+    pub(crate) fn put_on_copy(&self, copy: OnCopy, running: Running, hooks: &[Hook]) {
+        self.put_on_copy_with(copy, running, hooks, Vec::new(), None);
+    }
+
+    /// The same, with the brush engines it has and how a copy of its code starts for their
+    /// imports, there as soon as it is (a version 2 plugin's `brush_engine` door).
+    pub(crate) fn put_on_copy_with(
+        &self,
+        copy: OnCopy,
+        running: Running,
+        hooks: &[Hook],
+        brush_engines: Vec<crate::plugin_brushes::BrushEngine>,
+        copier: Option<Copier>,
+    ) {
+        let OnCopy { id, feature, features, marks } = copy;
         let mut working = self.working();
-        working.on.retain(|p| p.id != id);
-        let at = working.on.partition_point(|p| p.id < id);
+        working.on.retain(|p| p.id != id || (feature.is_some() && p.feature != feature));
+        let at = working.on.partition_point(|p| p.id < id || (p.id == id && p.feature < feature));
         let hooks = hooks.iter().fold(0, |bits, hook| bits | hook.bit());
         let running = Arc::new(Mutex::new(running));
         working.on.insert(
@@ -536,14 +631,17 @@ impl Hooks {
             OnHook {
                 id,
                 running,
+                feature,
+                features,
+                marks,
                 hooks,
                 brush_keys: Vec::new(),
                 picture: None,
                 events: None,
                 layer_kinds: Vec::new(),
-                brush_engines: Vec::new(),
+                brush_engines,
                 looks: Vec::new(),
-                copier: None,
+                copier,
                 no_looks: Vec::new(),
                 making: Vec::new(),
             },
@@ -552,17 +650,20 @@ impl Hooks {
         self.changed();
     }
 
-    /// `id`'s copy of its code for its events (see [`OnHook::events`]).
-    pub(crate) fn give_events(&self, id: &str, running: Running) {
-        if let Some(plugin) = self.working().on.iter_mut().find(|p| p.id == id) {
+    /// `id`'s copy of its code for its events (see [`OnHook::events`]): for `feature`'s, of a
+    /// plugin of features.
+    pub(crate) fn give_events(&self, id: &str, feature: Option<usize>, running: Running) {
+        if let Some(plugin) = self.working().on.iter_mut().find(|p| p.id == id && p.feature == feature) {
             plugin.events = Some(Arc::new(Mutex::new(running)));
         }
     }
 
     /// `id`'s picture's code, for the picker hook, read by `keys` (if it reads its controls) at
-    /// its controls' `values`.
+    /// its controls' `values`: of the copy of its code on the hook.
     pub(crate) fn give_picture(&self, id: &str, text: String, keys: Option<Vec<String>>, values: Vec<f32>) {
-        if let Some(plugin) = self.working().on.iter_mut().find(|p| p.id == id) {
+        let mut working = self.working();
+        let on_it = |p: &&mut OnHook| p.id == id && (p.feature.is_none() || p.hooks & Hook::Picker.bit() != 0);
+        if let Some(plugin) = working.on.iter_mut().find(on_it) {
             plugin.picture = Some(Picture { text: text.into(), keys: keys.map(Into::into), values });
         }
     }
@@ -649,8 +750,14 @@ impl Hooks {
     /// The gesture lock's hook: whether a two-finger gesture leaves part `part` of the view (by
     /// [`GESTURE_TURN`] and [`GESTURE_FIT`]) as it is, as any plugin on it says.
     pub(crate) fn gesture_lock(&self, part: i32) -> bool {
-        self.has(Hook::GestureLock)
-            && self.through(Hook::GestureLock, false, |running, said| Ok(said || running.gesture_lock(part)?))
+        let held = match part {
+            GESTURE_TURN => "gesture.keep_turn",
+            GESTURE_FIT => "gesture.keep_fit",
+            _ => "",
+        };
+        (self.has(Hook::GestureLock)
+            && self.through(Hook::GestureLock, false, |running, said| Ok(said || running.gesture_lock(part)?)))
+            || self.held_on(held)
     }
 
     /// The view look's hook: the matrix the canvas's colours go through on the screen, each
@@ -684,10 +791,11 @@ impl Hooks {
     /// The reference windows' hook: how many Reference windows may be open at once, the most any
     /// plugin on it says (1 with none).
     pub(crate) fn reference_windows(&self) -> u32 {
+        let held = self.held_whole("reference.windows").and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
         if !self.has(Hook::ReferenceWindows) {
-            return 1;
+            return held;
         }
-        self.through(Hook::ReferenceWindows, 1, |running, most| Ok(most.max(running.reference_windows()?)))
+        self.through(Hook::ReferenceWindows, held, |running, most| Ok(most.max(running.reference_windows()?)))
     }
 
     /// The pressure hook: the pressure a stroke's sample draws with, as the plugins on it say in
@@ -743,6 +851,35 @@ impl Hooks {
         })
     }
 
+    /// The panel layout's hook (interface 20): what the first plugin by id on it that answers says of
+    /// `part` ([`LAYOUT_SNAP`] and on); none for the app's own.
+    pub(crate) fn panel_layout(&self, part: i32) -> Option<f32> {
+        if !self.has(Hook::PanelLayout) {
+            return None;
+        }
+        self.through(Hook::PanelLayout, None, |running, said| match said {
+            Some(v) => Ok(Some(v)),
+            None => running.panel_layout(part),
+        })
+    }
+
+    /// The dimming hook (interface 13): how much the layers but the current one are dimmed on the
+    /// screen alone, the most any plugin on it says (0 for none).
+    pub(crate) fn view_dim_others(&self) -> f32 {
+        if !self.has(Hook::ViewDimOthers) {
+            return 0.0;
+        }
+        self.through(Hook::ViewDimOthers, 0.0_f32, |running, most| Ok(most.max(running.view_dim_others()?)))
+    }
+
+    /// The smoothing hook (interface 23): whether the canvas shows smoothed between its pixels
+    /// however far it is zoomed in, on the screen alone, as any plugin on it says.
+    pub(crate) fn view_smooth(&self) -> bool {
+        (self.has(Hook::ViewSmooth)
+            && self.through(Hook::ViewSmooth, false, |running, said| Ok(said || running.view_smooth()?)))
+            || self.held_on("view.smooth")
+    }
+
     /// The colour panel's hook (interface 12): whether a plugin on it says the panel does `part` of
     /// what it may ([`COLOUR_STEPS`], [`COLOUR_BEFORE`]).
     pub(crate) fn colour_panel(&self, part: i32) -> bool {
@@ -771,6 +908,27 @@ impl Hooks {
         whose
     }
 
+    /// The folder hooks (interface 22: [`Hook::ArtworkSaved`], [`Hook::VideoExported`],
+    /// [`Hook::GalleryOpened`]): whose `folder` control, by its place in that plugin's controls, the
+    /// first plugin by id on `hook` that names one names; none for none.
+    pub(crate) fn folder(&self, hook: Hook) -> Option<(String, u32)> {
+        if !self.has(hook) {
+            return None;
+        }
+        let mut whose = None;
+        self.through_by_id(hook, false, |id, running, found| {
+            if found {
+                return Ok(true);
+            }
+            let said = running.folder(hook)?;
+            if let Some(at) = said {
+                whose = Some((id.to_owned(), at));
+            }
+            Ok(said.is_some())
+        });
+        whose
+    }
+
     /// The layer label's hook: the colour (0xRRGGBB) the row of a layer keeping `marks` (by
     /// plugin id) shows, as the first plugin by id on it that keeps a mark there says; none for none.
     /// Each is told only its own mark.
@@ -778,7 +936,10 @@ impl Hooks {
         if marks.is_empty() || !self.has(Hook::LayerLabel) {
             return None;
         }
-        self.through_by_id(Hook::LayerLabel, None, |id, running, said| match (said, marks.get(id)) {
+        // each told the mark kept under the id its marks go by
+        let by: Vec<(String, String)> = self.working().on.iter().map(|p| (p.id.clone(), p.marks.clone())).collect();
+        let marks_of = |id: &str| by.iter().find(|(of, _)| of == id).and_then(|(_, by)| marks.get(by));
+        self.through_by_id(Hook::LayerLabel, None, |id, running, said| match (said, marks_of(id)) {
             (Some(colour), _) => Ok(Some(colour)),
             (None, Some(&mark)) if mark != 0 => running.layer_label(mark),
             _ => Ok(None),
@@ -817,10 +978,7 @@ impl Hooks {
                     }
                     i += 1;
                 }
-                Err(stop) => {
-                    let gone = working.on.remove(i);
-                    self.note_stop(&mut working, gone.id, stop);
-                }
+                Err(stop) => i = self.stop_at(&mut working, i, stop),
             }
         }
         self.rehook(&working);
@@ -1027,21 +1185,28 @@ impl Hooks {
         }
     }
 
-    /// The keys of `id`'s rows in the brush studio, in their order.
+    /// The keys of `id`'s rows in the brush studio, in their order: each copy of its code's.
     pub(crate) fn brush_keys(&self, id: &str, keys: Vec<String>) {
-        if let Some(plugin) = self.working().on.iter_mut().find(|p| p.id == id) {
-            plugin.brush_keys = keys;
+        for plugin in self.working().on.iter_mut().filter(|p| p.id == id) {
+            plugin.brush_keys.clone_from(&keys);
         }
     }
 
-    /// The file picked for `id`'s control `index` (none: let go) handed to it: a long call. One
-    /// that stops is off its hooks.
-    pub(crate) fn give_file(&self, id: &str, index: usize, bytes: Option<&[u8]>) {
-        let found = self.working().on.iter().find(|p| p.id == id).map(|p| Arc::clone(&p.running));
-        if let Some(running) = found
-            && let Err(stop) = at_work(&running).give_file(index, bytes)
-        {
-            self.stopped(id, stop);
+    /// The file picked for `id`'s control `index` (none: let go) handed to it: a long call. Of a
+    /// plugin of features (interface 16), only to the copy of `feature`'s, the one the control comes
+    /// under: what one feature's files take is never another's memory. One that stops is off its
+    /// hooks.
+    pub(crate) fn give_file(&self, id: &str, feature: Option<usize>, index: usize, bytes: Option<&[u8]>) {
+        let found: Vec<Shared> = {
+            let working = self.working();
+            let theirs = working.on.iter().filter(|p| p.id == id && (p.feature.is_none() || p.feature == feature));
+            theirs.map(|p| Arc::clone(&p.running)).collect()
+        };
+        for running in found {
+            if let Err(stop) = at_work(&running).give_file(index, bytes) {
+                self.stopped(id, stop);
+                return;
+            }
         }
     }
 
@@ -1053,26 +1218,46 @@ impl Hooks {
         self.changed();
     }
 
-    /// Tells `id`, if it is on, control `index` has `value`.
+    /// Takes the copy of `id`'s code for `feature` off (interface 16): the feature is off, and on
+    /// none of its hooks from the next sample on.
+    pub(crate) fn take_off_feature(&self, id: &str, feature: usize) {
+        let mut working = self.working();
+        working.on.retain(|p| p.id != id || p.feature != Some(feature));
+        self.rehook(&working);
+        self.changed();
+    }
+
+    /// Whether the copy of `id`'s code for `feature` is on.
+    pub(crate) fn feature_on(&self, id: &str, feature: usize) -> bool {
+        self.working().on.iter().any(|p| p.id == id && p.feature == Some(feature))
+    }
+
+    /// Tells `id`, if it is on, control `index` has `value`: each copy of its code, a copy of a
+    /// plugin of features told another feature's switch as off.
     pub(crate) fn control(&self, id: &str, index: usize, value: f32) {
         self.changed();
         {
             let mut working = self.working();
-            if let Some(at) = working.on.iter().position(|p| p.id == id) {
+            let mut stopped = None;
+            for (at, plugin) in working.on.iter_mut().enumerate().filter(|(_, p)| p.id == id) {
+                let others = plugin.features.contains(&index) && plugin.feature != Some(index);
+                let told = if others { 0.0 } else { value };
                 // what its picture is drawn with
-                if let Some(kept) = working.on.get_mut(at).and_then(|p| p.picture.as_mut()?.values.get_mut(index)) {
-                    *kept = value;
+                if let Some(kept) = plugin.picture.as_mut().and_then(|p| p.values.get_mut(index)) {
+                    *kept = told;
                 }
                 // its events' copy too
-                if let Some(events) = working.on.get(at).and_then(|p| p.events.as_ref()) {
-                    let _ = at_work(events).control(index, value);
+                if let Some(events) = plugin.events.as_ref() {
+                    let _ = at_work(events).control(index, told);
                 }
-                let told = working.on.get(at).map(|p| at_work(&p.running).control(index, value));
-                if let Some(Err(stop)) = told {
-                    let gone = working.on.remove(at);
-                    self.note_stop(&mut working, gone.id, stop);
-                    self.rehook(&working);
+                if let Err(stop) = at_work(&plugin.running).control(index, told) {
+                    stopped = Some((at, stop));
+                    break;
                 }
+            }
+            if let Some((at, stop)) = stopped {
+                self.stop_at(&mut working, at, stop);
+                self.rehook(&working);
             }
         }
         // its artworks open too, once the list is let go (a canvas telling of a stop takes it)
@@ -1102,6 +1287,179 @@ impl Hooks {
     pub(crate) fn take_stopped(&self) -> Vec<(String, Stop)> {
         std::mem::take(&mut self.working().stopped)
     }
+
+    fn v2_list(&self) -> MutexGuard<'_, Vec<Arc<crate::plugin_host::HostShared>>> {
+        self.v2.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Something about the plugins changed: what they answered before may not be what they answer now.
+    pub(crate) fn bump(&self) {
+        self.changed();
+    }
+
+    /// The plugins whose code runs, of either version, by id, each once, in id order.
+    pub(crate) fn running_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.working().on.iter().map(|p| p.id.clone()).collect();
+        ids.extend(self.v2_list().iter().map(|h| h.id.clone()));
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// The version 2 plugins running.
+    pub(crate) fn v2_hosts(&self) -> Vec<Arc<crate::plugin_host::HostShared>> {
+        self.v2_list().clone()
+    }
+
+    /// Version 2 plugin `id`, if it runs.
+    pub(crate) fn v2_host(&self, id: &str) -> Option<Arc<crate::plugin_host::HostShared>> {
+        self.v2_list().iter().find(|h| h.id == id).cloned()
+    }
+
+    /// `host` is running, in place of any it was before.
+    pub(crate) fn put_on_v2(&self, host: Arc<crate::plugin_host::HostShared>) {
+        let mut list = self.v2_list();
+        for old in list.iter().filter(|h| h.id == host.id) {
+            old.stop();
+        }
+        list.retain(|h| h.id != host.id);
+        list.push(host);
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        drop(list);
+        self.v2_rehook();
+        self.changed();
+    }
+
+    /// Version 2 plugin `id` asked to stop and taken off; whether it ran.
+    pub(crate) fn take_off_v2(&self, id: &str) -> bool {
+        let mut list = self.v2_list();
+        let before = list.len();
+        for host in list.iter().filter(|h| h.id == id) {
+            host.stop();
+        }
+        list.retain(|h| h.id != id);
+        let ran = list.len() != before;
+        drop(list);
+        self.v2_rehook();
+        self.changed();
+        ran
+    }
+
+    /// `host` ended by itself (it stopped, `stop` saying why): off, if it is still the one running.
+    pub(crate) fn v2_ended(&self, host: &Arc<crate::plugin_host::HostShared>, stop: Option<Stop>) {
+        let mut list = self.v2_list();
+        let was = list.len();
+        list.retain(|h| !Arc::ptr_eq(h, host));
+        let ran = list.len() != was;
+        drop(list);
+        self.v2_rehook();
+        if ran {
+            // what it held goes with it
+            self.changed();
+        }
+        if let (true, Some(stop)) = (ran, stop) {
+            self.note_stop(&mut self.working(), host.id.clone(), stop);
+        }
+    }
+
+    /// The events the version 2 plugins subscribed to, gathered again.
+    pub(crate) fn v2_rehook(&self) {
+        let list = self.v2_list();
+        let bits = list.iter().fold(0, |bits, h| bits | h.events());
+        let holds = list.iter().any(|h| !h.registry().held.is_empty());
+        drop(list);
+        self.v2_events.store(bits, Ordering::Relaxed);
+        self.v2_holds.store(holds, Ordering::Relaxed);
+    }
+
+    /// The value of the app's own feature `key` ([`crate::app_values`]) a version 2 plugin running
+    /// holds: the first by id that holds it. None while none does.
+    pub(crate) fn held(&self, key: &str) -> Option<serde_json::Value> {
+        if !self.v2_holds.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.v2_list().iter().find_map(|h| h.registry().held.get(key).cloned())
+    }
+
+    /// Whether a plugin holds the switch `key` on.
+    fn held_on(&self, key: &str) -> bool {
+        self.held(key).and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
+    /// The whole number a plugin holds `key` at.
+    fn held_whole(&self, key: &str) -> Option<i64> {
+        self.held(key).and_then(|v| v.as_i64())
+    }
+
+    /// Whether a version 2 plugin subscribed to `event`.
+    pub(crate) fn v2_listens(&self, event: crate::plugin_host::PluginEvent) -> bool {
+        self.v2_events.load(Ordering::Relaxed) & event.bit() != 0
+    }
+
+    /// `event` happened, with `fields`: sent to each version 2 plugin subscribed to it.
+    pub(crate) fn post_v2(&self, event: crate::plugin_host::PluginEvent, fields: &serde_json::Value) {
+        if !self.v2_listens(event) {
+            return;
+        }
+        for host in self.v2_hosts() {
+            host.post_event(event, fields);
+        }
+    }
+}
+
+/// How long each part of telling a canvas the plugins took ([`CanvasSession::use_plugins`]): kept
+/// in a test's run, for the tests of how long the interface is held to print; nothing elsewhere.
+pub(crate) struct Lap {
+    #[cfg(test)]
+    at: std::time::Instant,
+    #[cfg(test)]
+    parts: Vec<(&'static str, f64)>,
+}
+
+impl Lap {
+    fn start() -> Lap {
+        Lap {
+            #[cfg(test)]
+            at: std::time::Instant::now(),
+            #[cfg(test)]
+            parts: Vec::new(),
+        }
+    }
+
+    /// The part called `what` done.
+    fn mark(&mut self, what: &'static str) {
+        #[cfg(test)]
+        {
+            let now = std::time::Instant::now();
+            self.parts.push((what, (now - self.at).as_secs_f64() * 1000.0));
+            self.at = now;
+        }
+        #[cfg(not(test))]
+        let _ = what;
+    }
+
+    fn keep(self) {
+        #[cfg(test)]
+        {
+            *TOLD_PARTS.lock().unwrap_or_else(|e| e.into_inner()) = self.parts;
+        }
+    }
+}
+
+/// The parts of the last telling of the plugins and how long each took, milliseconds.
+#[cfg(test)]
+pub(crate) static TOLD_PARTS: Mutex<Vec<(&'static str, f64)>> = Mutex::new(Vec::new());
+
+/// The version 2 event a version 1 event hook is.
+fn v2_event(hook: Hook) -> Option<crate::plugin_host::PluginEvent> {
+    match hook {
+        Hook::StrokeKept => Some(crate::plugin_host::PluginEvent::StrokeEnd),
+        Hook::LayerAdded => Some(crate::plugin_host::PluginEvent::LayerAdd),
+        Hook::ArtworkSaved => Some(crate::plugin_host::PluginEvent::DocumentSave),
+        Hook::VideoExported => Some(crate::plugin_host::PluginEvent::ExportDone),
+        Hook::GalleryOpened => Some(crate::plugin_host::PluginEvent::GalleryOpen),
+        _ => None,
+    }
 }
 
 impl CanvasSession {
@@ -1125,19 +1483,32 @@ impl CanvasSession {
 impl CanvasSession {
     /// Strokes go through the plugins on in `plugins`, as they come and go, from here on.
     pub fn use_plugins(&self, plugins: Arc<Plugins>) {
+        let mut lap = Lap::start();
         // the controls kept with this artwork, as it keeps them, the first time it comes
         if let Some(me) = self.me.upgrade() {
             plugins.take_up_artwork(&me);
         }
         let hooks = plugins.hooks();
+        lap.mark("hooks");
+        // where the brush cursor shows goes through them too, as a stroke's samples do
+        *self.shared.cursor.hooks.lock() = Some(Arc::clone(&hooks));
+        // the filter layers they offer, their code read now rather than as it is drawn
+        let layer_filters = plugins.layer_filter_defs();
+        lap.mark("filter layers");
         // how the plugins have the window show the canvas, and the paper they give, asked now
         // rather than as it is drawn
         let look = hooks.view_look();
+        let dim = hooks.view_dim_others();
+        let smooth = hooks.view_smooth();
+        lap.mark("view");
+        let sets = plugins.brush_sets();
+        lap.mark("brush sets");
         // the colour round the canvas and the picture there, read again only as it changes
         let surround =
             hooks.interface_colour(SURROUND_ROLE).map(|rgb| [16, 8, 0].map(|s| ((rgb >> s) & 0xFF) as f32 / 255.0));
         let kept = self.shared.lock().surround_picture.clone();
         let picture = crate::surround::picture_now(plugins.surround_picture_file(), kept);
+        lap.mark("surround");
         // a paper's picture made its tile, again only as the file changes
         let kept_paper = self.shared.lock().paper_picture.clone();
         let mut paper_picture = None;
@@ -1160,12 +1531,25 @@ impl CanvasSession {
                 colour: p.colour.map(|rgb| [16, 8, 0].map(|shift| ((rgb >> shift) & 0xFF) as f32 / 255.0)),
             })
         });
+        lap.mark("paper");
+        // each save told to the folders the plugins name (interface 22)
+        *self.shared.folders.lock().unwrap_or_else(|e| e.into_inner()) = Some(plugins.folders());
         let mut st = self.shared.lock();
         st.paper_picture = paper_picture;
+        st.offer_layer_filters(layer_filters);
         st.hooks = Some(hooks);
+        st.plugin_sets = Some(sets);
         let mut changed = false;
         if st.plugin_look != look {
             st.plugin_look = look;
+            changed = true;
+        }
+        if st.plugin_dim != dim {
+            st.plugin_dim = dim;
+            changed = true;
+        }
+        if st.plugin_smooth != smooth {
+            st.plugin_smooth = smooth;
             changed = true;
         }
         if st.plugin_surround != surround {
@@ -1187,6 +1571,12 @@ impl CanvasSession {
         if changed {
             self.shared.frame(&mut st);
         }
+        drop(st);
+        lap.mark("canvas");
+        // the brushes they come with, into the library once it is open
+        self.give_plugin_sets();
+        lap.mark("library");
+        lap.keep();
     }
 
     /// The picker plugin's picture for `hue` (0..1), `side` pixels square: premultiplied RGBA rows,
@@ -1382,7 +1772,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_plugins_that_come_with_the_app_and_only_answer_answer_from_their_own_code() {
-        const ANSWERING: [&str; 4] = ["colordrop-tools", "interface", "layer-tools", "radial-segments"];
+        const ANSWERING: [&str; 5] =
+            ["colour-tools", "edit-layout", "interface-look", "layer-toolbox", "radial-segments"];
         let dir = store("answering");
         let plugins = Plugins::with_store(dir.clone());
         let hooks = plugins.hooks();
@@ -1407,20 +1798,30 @@ pub(crate) mod tests {
         for name in ANSWERING {
             assert!(plugins.set_on(id(name), true), "{name}");
         }
-        // each waits for its switch, and radial symmetry makes eight until its slider moves
+        // (radial segments is a version 2 plugin: it starts on a thread of its own)
+        crate::plugin_migrate_tests::settled(&plugins);
+        // each waits for its feature and its switch, and radial symmetry makes eight until its
+        // slider moves
+        assert_eq!(said(&hooks), ([false; 5], Some(8)));
+        for (name, feature) in
+            [("colour-tools", "colordrop"), ("interface-look", "interface"), ("layer-toolbox", "layer_tools")]
+        {
+            assert!(plugins.set_switch(format!("{}.{feature}", id(name)), true), "{feature}");
+        }
         assert_eq!(said(&hooks), ([false; 5], Some(8)));
         // (the eyedropper's kept under the setting the app had before it was a plugin)
         assert!(plugins.set_switch("eyedropper_layer".to_owned(), true));
         assert_eq!(said(&hooks), ([true, false, false, false, false], Some(8)));
         for (name, switch) in [
-            ("colordrop-tools", "all_layers"),
-            ("interface", "hide_undo"),
-            ("layer-tools", "opacity"),
-            ("interface", "pin_panels"),
+            ("colour-tools", "all_layers"),
+            ("interface-look", "hide_undo"),
+            ("layer-toolbox", "opacity"),
+            ("edit-layout", "pin_panels"),
         ] {
             assert!(plugins.set_switch(format!("{}.{switch}", id(name)), true), "{switch}");
         }
         assert!(plugins.set_slider(format!("{}.parts", id("radial-segments")), 12.0).is_some());
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(said(&hooks), ([true; 5], Some(12)));
         for name in ANSWERING {
             assert!(plugins.set_on(id(name), false), "{name}");
@@ -1692,6 +2093,84 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A paper plugin with a texture control (interface 15) whose value is the app's grain it gives
+    /// as its paper, and an action showing a panel of that control.
+    const TEXTURED: &str = r#"(module
+        (import "procraft" "show_panel" (func $show (param i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (global $texture (mut f32) (f32.const 0))
+        (data (i32.const 16) "{\"title\":\"P\",\"rows\":[{\"type\":\"control\",\"key\":\"texture\"}]}")
+        (func (export "procraft_control") (param i32 f32)
+            (if (i32.eqz (local.get 0)) (then (global.set $texture (local.get 1)))))
+        (func (export "procraft_action") (param i32) (result i32)
+            (drop (call $show (i32.const 16) (i32.const 57)))
+            (i32.const 0))
+        (func (export "procraft_panel_event") (param i32 f32) (result i32) (i32.const 0))
+        (func (export "procraft_paper") (param i32) (result i32) (i32.const 0))
+        (func (export "procraft_paper_look") (param i32) (result f32)
+            (select (f32.const 1) (f32.const 0.5) (i32.eq (local.get 0) (i32.const 1))))
+        (func (export "procraft_paper_colour") (result i32) (i32.const -1))
+        (func (export "procraft_paper_grain") (result i32) (i32.trunc_f32_s (global.get $texture))))"#;
+
+    #[test]
+    fn a_texture_control_names_the_papers_grain_and_shows_in_its_panel_as_on_its_card() {
+        use crate::plugins::PluginControl;
+        let s = CanvasSession::new(64, 64);
+        let dir = store("textures");
+        let module = wat::parse_str(TEXTURED).unwrap();
+        let plugins = Plugins::with_store(dir.clone());
+        let mut manifest = coded(ID, &module);
+        manifest["compat"]["procraft"]["interface"] = json!(15);
+        manifest["hooks"] = json!(["paper"]);
+        manifest["permissions"] = json!(["panel"]);
+        manifest["controls"] = json!([
+            { "key": "texture", "type": "texture", "label": "Texture", "own": ["first", "second"] },
+            { "key": "first", "type": "file", "label": "A picture", "accepts": "picture" },
+            { "key": "second", "type": "file", "label": "Another", "accepts": "picture" }
+        ]);
+        manifest["actions"] = json!([{ "key": "open", "label": "Paper", "place": "layers" }]);
+        assert_eq!(plugins.install(file(&manifest, &module)), None);
+        assert!(plugins.set_on(ID.to_owned(), true));
+        let key = format!("{ID}.texture");
+        let texture = || match card(&plugins).controls.first() {
+            Some(PluginControl::Texture { control }) => control.value,
+            other => panic!("{other:?}"),
+        };
+        // as it starts, none: no paper
+        assert_eq!(texture(), 0);
+        assert!(plugins.hooks().paper().is_none());
+        // the app's grains by their number in the Source Library, the plugin's pictures below 0;
+        // past either end, none
+        let most = procraft_engine::textures::GRAIN_COUNT as i32;
+        assert_eq!(plugins.set_texture(key.clone(), most), Some(most));
+        assert_eq!(plugins.set_texture(key.clone(), -2), Some(-2));
+        assert_eq!(plugins.set_texture(key.clone(), -3), Some(0));
+        assert_eq!(plugins.set_texture(key.clone(), most + 1), Some(0));
+        assert_eq!(plugins.set_texture(format!("{ID}.first"), 1), None, "a file control is no texture");
+        // grain 19 of the Source Library (the app's grain 18): the paper's tile, as it is
+        assert_eq!(plugins.set_texture(key.clone(), 19), Some(19));
+        assert_eq!(texture(), 19);
+        let (_, paper) = plugins.hooks().paper().unwrap();
+        assert_eq!(paper.tile, procraft_engine::textures::grain_at(18, crate::plugin_run::PAPER_SIDE).unwrap());
+        // its panel shows the control by its key, as its card does; a touch there is the card's
+        s.use_plugins(Arc::clone(&plugins));
+        assert!(plugins.run_action(format!("{ID}.open"), Arc::clone(&s)));
+        assert_eq!(plugins.panel().unwrap().rows, [crate::PanelRow::Control { key: key.clone() }]);
+        assert!(plugins.panel_touched(0, 3.0, Arc::clone(&s)));
+        assert_eq!(texture(), 19);
+        // a picture picked for one it offers, shrunk to a thumbnail; none picked, none
+        let first = format!("{ID}.first");
+        assert_eq!(plugins.picture_thumbnail(first.clone(), 64), None);
+        let picture: Vec<u8> = (0..300 * 200).flat_map(|i| [(i % 300) as u8, 90, 160, 255]).collect();
+        let png = crate::project::png_of(300, 200, &picture).unwrap();
+        assert!(plugins.set_picture_file(first.clone(), "weave.png".to_owned(), png));
+        let thumbnail = plugins.picture_thumbnail(first, 64).unwrap();
+        assert!(thumbnail.width == 64 && (42..=43).contains(&thumbnail.height), "{thumbnail:?}");
+        assert_eq!(thumbnail.pixels.len(), (thumbnail.width * thumbnail.height * 4) as usize);
+        assert_eq!(plugins.picture_thumbnail(format!("{ID}.second"), 64), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_plugin_reads_the_recent_colours_and_brushes_and_its_ring_opens_where_the_pen_is() {
         let s = CanvasSession::new(64, 64);
@@ -1782,6 +2261,73 @@ pub(crate) mod tests {
         Running::start(&wat::parse_str(text).unwrap(), &[]).unwrap()
     }
 
+    /// A plugin on the dimming hook answering `body` (WAT).
+    fn dimming(body: &str) -> Running {
+        let text = format!(r#"(module (func (export "procraft_view_dim_others") (result f32) {body}))"#);
+        Running::start(&wat::parse_str(text).unwrap(), &[]).unwrap()
+    }
+
+    #[test]
+    fn the_layers_are_dimmed_as_much_as_the_most_any_plugin_on_the_dimming_hook_says() {
+        let hooks = Hooks::default();
+        assert_eq!(hooks.view_dim_others(), 0.0, "none on");
+        hooks.put_on("a".to_owned(), dimming("(f32.const 0.3)"), &[Hook::ViewDimOthers]);
+        assert_eq!(hooks.view_dim_others(), 0.3);
+        hooks.put_on("b".to_owned(), dimming("(f32.const 0.7)"), &[Hook::ViewDimOthers]);
+        assert_eq!(hooks.view_dim_others(), 0.7);
+        hooks.take_off("b");
+        assert_eq!(hooks.view_dim_others(), 0.3);
+        // asked as the plugins change: quick
+        let t = Instant::now();
+        for _ in 0..10_000 {
+            std::hint::black_box(hooks.view_dim_others());
+        }
+        let each = t.elapsed() / 10_000;
+        println!("the dimming hook asked in {each:?}");
+        assert!(each < std::time::Duration::from_micros(200), "{each:?}");
+        // past 0 to 1, not a number, or a trap: it stops, and goes off its hook
+        for odd in ["(f32.const 1.5)", "(f32.const -0.1)", "(f32.div (f32.const 0) (f32.const 0))", "unreachable"] {
+            let hooks = Hooks::default();
+            hooks.put_on("odd".to_owned(), dimming(odd), &[Hook::ViewDimOthers]);
+            assert_eq!(hooks.view_dim_others(), 0.0, "{odd}");
+            assert!(!hooks.listens(Hook::ViewDimOthers), "{odd}");
+            assert_eq!(hooks.take_stopped().len(), 1, "{odd}");
+        }
+    }
+
+    /// A plugin on the smoothing hook answering `body` (WAT).
+    fn smoothing(body: &str) -> Running {
+        let text = format!(r#"(module (func (export "procraft_view_smooth") (result i32) {body}))"#);
+        Running::start(&wat::parse_str(text).unwrap(), &[]).unwrap()
+    }
+
+    #[test]
+    fn the_canvas_shows_smoothed_while_any_plugin_on_the_smoothing_hook_says_and_a_trap_stops_one() {
+        let hooks = Hooks::default();
+        assert!(!hooks.view_smooth(), "none on");
+        hooks.put_on("a".to_owned(), smoothing("(i32.const 0)"), &[Hook::ViewSmooth]);
+        assert!(!hooks.view_smooth(), "one that says no");
+        hooks.put_on("b".to_owned(), smoothing("(i32.const 7)"), &[Hook::ViewSmooth]);
+        assert!(hooks.view_smooth(), "any not 0 is yes");
+        hooks.take_off("b");
+        assert!(!hooks.view_smooth());
+        // asked as the plugins change: quick
+        hooks.put_on("b".to_owned(), smoothing("(i32.const 1)"), &[Hook::ViewSmooth]);
+        let t = Instant::now();
+        for _ in 0..10_000 {
+            assert!(std::hint::black_box(hooks.view_smooth()));
+        }
+        let each = t.elapsed() / 10_000;
+        println!("the smoothing hook asked in {each:?}");
+        assert!(each < std::time::Duration::from_micros(200), "{each:?}");
+        // a trap: it stops, and goes off its hook
+        let hooks = Hooks::default();
+        hooks.put_on("odd".to_owned(), smoothing("unreachable"), &[Hook::ViewSmooth]);
+        assert!(!hooks.view_smooth());
+        assert!(!hooks.listens(Hook::ViewSmooth));
+        assert_eq!(hooks.take_stopped().len(), 1);
+    }
+
     #[test]
     fn the_colour_panel_does_what_any_plugin_on_its_hook_says_and_nonsense_stops_one() {
         let hooks = Hooks::default();
@@ -1855,6 +2401,56 @@ pub(crate) mod tests {
             assert_eq!(hooks.slider_look(SLIDER_OPACITY), None, "{odd}");
             assert_eq!(hooks.take_stopped().len(), 1, "{odd}");
         }
+    }
+
+    fn laying_out(body: &str) -> Running {
+        let text = format!(r#"(module (func (export "procraft_panel_layout") (param i32) (result f32) {body}))"#);
+        Running::start(&wat::parse_str(text).unwrap(), &[]).unwrap()
+    }
+
+    #[test]
+    fn the_panels_are_laid_out_as_the_first_plugin_that_answers_each_part_says() {
+        let hooks = Hooks::default();
+        let parts = |hooks: &Hooks| [LAYOUT_SNAP, LAYOUT_FOLD, LAYOUT_ROOM, LAYOUT_EDIT].map(|p| hooks.panel_layout(p));
+        assert_eq!(parts(&hooks), [None; 4], "none on: as the app has it");
+        // snapping within 16, folding, no room made, nothing said of the bars
+        let says = "(if (result f32) (i32.eqz (local.get 0)) (then (f32.const 16)) (else \
+            (if (result f32) (i32.eq (local.get 0) (i32.const 1)) (then (f32.const 1)) (else \
+            (if (result f32) (i32.eq (local.get 0) (i32.const 2)) (then (f32.const 0)) (else (f32.const -1)))))))";
+        hooks.put_on("b".to_owned(), laying_out(says), &[Hook::PanelLayout]);
+        assert_eq!(parts(&hooks), [Some(16.0), Some(1.0), Some(0.0), None]);
+        // one before it by id that leaves a part leaves it to the next; one that answers says
+        hooks.put_on("a".to_owned(), laying_out("(f32.const -1)"), &[Hook::PanelLayout]);
+        assert_eq!(parts(&hooks), [Some(16.0), Some(1.0), Some(0.0), None]);
+        hooks.put_on("a".to_owned(), laying_out("(f32.const 1)"), &[Hook::PanelLayout]);
+        assert_eq!(parts(&hooks), [Some(1.0); 4]);
+        assert!(hooks.take_stopped().is_empty());
+        // asked as the plugins change and as the desktop draws: quick
+        let t = Instant::now();
+        for _ in 0..10_000 {
+            assert_eq!(hooks.panel_layout(std::hint::black_box(LAYOUT_SNAP)), Some(1.0));
+        }
+        let each = t.elapsed() / 10_000;
+        println!("the panel layout asked in {each:?}");
+        assert!(each < std::time::Duration::from_micros(100), "{each:?}");
+        // a snap past 64 points, a yes past 1, or no number, stops it
+        for (part, odd) in [
+            (LAYOUT_SNAP, "(f32.const 64.5)"),
+            (LAYOUT_FOLD, "(f32.const 1.5)"),
+            (LAYOUT_ROOM, "(f32.const nan)"),
+            (LAYOUT_SNAP, "(unreachable)"),
+        ] {
+            let hooks = Hooks::default();
+            hooks.put_on("odd".to_owned(), laying_out(odd), &[Hook::PanelLayout]);
+            assert_eq!(hooks.panel_layout(part), None, "{odd}");
+            assert_eq!(hooks.take_stopped().len(), 1, "{odd}");
+        }
+        // 64 itself is a snap, not a yes
+        let hooks = Hooks::default();
+        hooks.put_on("far".to_owned(), laying_out("(f32.const 64)"), &[Hook::PanelLayout]);
+        assert_eq!(hooks.panel_layout(LAYOUT_SNAP), Some(64.0));
+        assert_eq!(hooks.panel_layout(LAYOUT_FOLD), None);
+        assert_eq!(hooks.take_stopped().len(), 1);
     }
 
     #[test]
@@ -2035,10 +2631,11 @@ pub(crate) mod tests {
         let Some(s) = session() else { return };
         let dir = store("grid-layer");
         let plugins = Plugins::with_store(dir.clone());
-        let (_, file) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "layer-fills").unwrap();
+        let (_, file) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "layer-toolbox").unwrap();
         assert_eq!(plugins.install(file.to_vec()), None);
-        let id = "io.github.artcraftandroid.layer-fills";
+        let id = "io.github.artcraftandroid.layer-toolbox";
         assert!(plugins.set_on(id.to_owned(), true));
+        assert!(plugins.set_switch(format!("{id}.layer_fills"), true));
         // there while its switch is on
         let card = || plugins.plugins().into_iter().find(|p| p.id == id).unwrap();
         assert!(card().actions.is_empty());
@@ -2675,15 +3272,22 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
-    /// The Brush sounds plugin the app comes with, in a store of its own, not on yet.
-    fn brush_sounds(dir: &str) -> Arc<Plugins> {
+    /// Brush extras, which the app comes with, in a store of its own, `feature` on, the plugin not
+    /// on yet.
+    fn brush_extras(dir: &str, feature: &str) -> Arc<Plugins> {
         let plugins = Plugins::with_store(dir.to_owned());
-        let (_, bytes) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "brush-sounds").unwrap();
+        let (_, bytes) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "brush-extras").unwrap();
         assert_eq!(plugins.install(bytes.to_vec()), None);
+        assert!(plugins.set_switch(format!("{SOUNDS}.{feature}"), true));
         plugins
     }
 
-    const SOUNDS: &str = "io.github.artcraftandroid.brush-sounds";
+    /// Brush extras with Brush sounds on, as [`brush_extras`] has it.
+    fn brush_sounds(dir: &str) -> Arc<Plugins> {
+        brush_extras(dir, "brush_sounds")
+    }
+
+    const SOUNDS: &str = "io.github.artcraftandroid.brush-extras";
 
     fn rms(v: &[f32]) -> f32 {
         (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt()
@@ -2724,6 +3328,97 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #411: a frame holding the canvas a long while (a big fill's on a large canvas took a tenth of
+    /// a second and more) never holds up the stroke's sound: each 10 ms block its thread asks for
+    /// comes at once, going on as it was (the airbrush's steady hiss as loud), where it had waited
+    /// for the frame, and the apps, 30 ms ahead, ran dry and crackled. Printed: the longest a block
+    /// took with the canvas free and while a frame held it 120 ms, and how long the sound waited
+    /// for that frame as it was. Bound: no block took over 10 ms more than the slowest free one, nor
+    /// 60 ms; every block's hiss within half and twice as loud as the free ones'; heard from the
+    /// canvas again once it is free (the stroke ended: quiet).
+    #[test]
+    fn a_frame_holding_the_canvas_never_holds_up_the_stroke_s_sound() {
+        use std::time::Duration;
+        let Some(s) = session() else { return };
+        let dir = store("sound-held");
+        let plugins = brush_sounds(&dir);
+        assert!(plugins.set_on(SOUNDS.to_owned(), true));
+        s.use_plugins(Arc::clone(&plugins));
+        // every brush the airbrush, which hisses while pressed, moving or not
+        assert!(plugins.set_slider(format!("{SOUNDS}.sound"), 5.0).is_some());
+        s.stroke_begin(PointerKind::Finger, vec![sample(100.0, 100.0, 0.0)]);
+        s.stroke_add(vec![sample(101.0, 100.0, 4.0)]);
+        // (the first readies the plugin's sounds)
+        let _ = s.stroke_sound(9_600, 48_000);
+        let block = |s: &CanvasSession| {
+            let t = Instant::now();
+            let made = s.stroke_sound(480, 48_000);
+            (t.elapsed(), rms(&made))
+        };
+        // (the hiss settled first: how loud the last 15 of 30 are)
+        let (mut free, mut free_loud) = (Duration::ZERO, Vec::new());
+        for i in 0..30 {
+            let (took, loud) = block(&s);
+            free = free.max(took);
+            if i >= 15 {
+                free_loud.push(loud);
+            }
+        }
+        // a frame holding the canvas 120 ms; as it was, the sound's thread took the canvas as it
+        // asked, waiting for the frame
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let frame = std::thread::spawn({
+            let s = Arc::clone(&s);
+            move || {
+                let guard = s.shared.lock();
+                let _ = held_tx.send(());
+                std::thread::sleep(Duration::from_millis(120));
+                drop(guard);
+            }
+        });
+        let _ = held_rx.recv();
+        let as_it_was = std::thread::spawn({
+            let s = Arc::clone(&s);
+            move || {
+                let t = Instant::now();
+                drop(s.shared.lock());
+                t.elapsed()
+            }
+        });
+        let begun = Instant::now();
+        let (mut held, mut held_loud) = (Duration::ZERO, Vec::new());
+        while begun.elapsed() < Duration::from_millis(100) {
+            let (took, loud) = block(&s);
+            held = held.max(took);
+            held_loud.push(loud);
+        }
+        assert!(frame.join().is_ok());
+        let waited = as_it_was.join().unwrap();
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+        let (quietest, loudest) = held_loud.iter().fold((f32::MAX, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        println!(
+            "10 ms of sound: at most {:.2} ms to make with the canvas free, {:.2} ms over {} blocks while a frame held it \
+             (as it was: waited {:.0} ms for the frame); hiss {:.4} free, {quietest:.4}..{loudest:.4} held",
+            ms(free),
+            ms(held),
+            held_loud.len(),
+            ms(waited),
+            mean(&free_loud),
+        );
+        assert!(waited >= Duration::from_millis(80), "as it was, the sound waited {:.0} ms", ms(waited));
+        assert!(held <= free + Duration::from_millis(10), "{:.2} ms held against {:.2} ms free", ms(held), ms(free));
+        assert!(held < Duration::from_millis(60), "{:.2} ms", ms(held));
+        let loud = mean(&free_loud);
+        assert!(loud > 0.005, "the airbrush hisses: {loud}");
+        assert!(quietest >= loud * 0.5 && loudest <= loud * 2.0, "{quietest}..{loudest} against {loud}");
+        // the canvas free again, the sound goes by it: the stroke ended, quiet
+        s.stroke_end(vec![]);
+        let _ = s.stroke_sound(9_600, 48_000);
+        assert!(rms(&s.stroke_sound(2_400, 48_000)) < 0.002);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_recording_picked_is_kept_with_its_plugin_and_played_by_it() {
         let Some(s) = session() else { return };
@@ -2749,8 +3444,8 @@ pub(crate) mod tests {
         let crossings = heard.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
         assert!((800..960).contains(&crossings), "the tone: {crossings}");
         s.stroke_end(vec![]);
-        // kept with the plugin, read back as it was, not among the settings
-        let again = Plugins::with_store(dir.clone());
+        // kept with the plugin, read back as it was (its feature on as kept), not among the settings
+        let again = restarted(&dir, &plugins);
         let chosen = again.plugins().into_iter().flat_map(|p| p.controls).find_map(|c| match c {
             crate::plugins::PluginControl::File { control } if control.key == key => control.chosen,
             _ => None,
@@ -2786,10 +3481,8 @@ pub(crate) mod tests {
     #[test]
     fn quickshape_curves_stay_on_for_dense_and_wavy_strokes() {
         let dir = store("curves-dense-samples");
-        let plugins = Plugins::with_store(dir.clone());
-        let (_, bundled) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "quickshape-curves").unwrap();
-        assert_eq!(plugins.install(bundled.to_vec()), None);
-        const ID: &str = "io.github.artcraftandroid.quickshape-curves";
+        let plugins = brush_extras(&dir, "quickshape_curves");
+        const ID: &str = SOUNDS;
         assert!(plugins.set_on(ID.to_owned(), true));
         let hooks = plugins.hooks();
         // a curve that ran out of its budget would switch the plugin off, and every held stroke
@@ -2824,15 +3517,65 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A loop bending in and out (a heart, a cloud) snaps to the plugin's closed curve; chosen as a
+    /// circle straight from it, it is the circle its stroke is round, as chosen from the ellipse
+    /// first. It was a small flat ellipse, and only a turn through Ellipse gave the circle (#480).
+    #[test]
+    fn a_curve_chosen_as_a_circle_is_the_loop_s_circle() {
+        use crate::QuickShapeKind;
+        let Some(s) = session() else { return };
+        let dir = store("curves-circle");
+        let plugins = brush_extras(&dir, "quickshape_curves");
+        s.use_plugins(Arc::clone(&plugins));
+        assert!(plugins.set_on(SOUNDS.to_owned(), true));
+        // round (120 across) with five bumps in and out, held at its end
+        let looped = |s: &CanvasSession, t0: f64| {
+            let n = 120;
+            let samples: Vec<PenSample> = (0..=n)
+                .map(|i| {
+                    let t = i as f32 / n as f32 * std::f32::consts::TAU;
+                    let r = 60.0 + 15.0 * (5.0 * t).sin();
+                    sample(100.0 + r * t.cos(), 100.0 + r * t.sin(), t0 + f64::from(i) * 8.0)
+                })
+                .collect();
+            s.stroke_begin(PointerKind::Finger, samples[..1].to_vec());
+            s.stroke_add(samples[1..].to_vec());
+            s.quickshape_hold()
+        };
+        // a circle's centre and radius from its handles (the ends of its axes, screen points)
+        let round = |handles: &[f32]| -> (f32, f32, f32) {
+            let points: Vec<(f32, f32)> = handles.chunks(2).map(|p| (p[0], p[1])).collect();
+            let n = points.len() as f32;
+            let (cx, cy) = points.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0 / n, y + p.1 / n));
+            let r = points.iter().map(|p| (p.0 - cx).hypot(p.1 - cy)).sum::<f32>() / n;
+            (cx, cy, r)
+        };
+        let shape = looped(&s, 0.0).expect("it snaps");
+        assert_eq!(shape.kind, QuickShapeKind::Curve, "{shape:?}");
+        assert!(shape.choices.contains(&QuickShapeKind::Circle), "{:?}", shape.choices);
+        let direct = s.quickshape_choose(QuickShapeKind::Circle).expect("a circle");
+        assert_eq!(direct.kind, QuickShapeKind::Circle);
+        let (cx, cy, r) = round(&direct.handles);
+        assert!((cx - 100.0).abs() < 4.0 && (cy - 100.0).abs() < 4.0, "centre ({cx}, {cy})");
+        assert!((r - 60.0).abs() < 8.0, "radius {r}");
+        // the same circle as by way of the ellipse
+        s.quickshape_choose(QuickShapeKind::Curve);
+        s.quickshape_choose(QuickShapeKind::Ellipse);
+        let by_ellipse = s.quickshape_choose(QuickShapeKind::Circle).expect("a circle");
+        let (ex, ey, er) = round(&by_ellipse.handles);
+        assert!((ex - cx).abs() < 0.5 && (ey - cy).abs() < 0.5 && (er - r).abs() < 0.5, "{er} vs {r}");
+        s.quickshape_done();
+        s.stroke_end(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_stroke_bending_twice_snaps_to_a_curve_while_a_plugin_says_so() {
         use crate::{QuickShapeAnchor, QuickShapeKind};
         let Some(s) = session() else { return };
         let dir = store("curves");
-        let plugins = Plugins::with_store(dir.clone());
-        let (_, bytes) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "quickshape-curves").unwrap();
-        assert_eq!(plugins.install(bytes.to_vec()), None);
-        const ID: &str = "io.github.artcraftandroid.quickshape-curves";
+        let plugins = brush_extras(&dir, "quickshape_curves");
+        const ID: &str = SOUNDS;
         s.use_plugins(Arc::clone(&plugins));
         // a zigzag: across, back and across again, as a hand draws one
         let zigzag = |s: &CanvasSession, t0: f64| {
@@ -2877,14 +3620,51 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #411: small loops drawn by hand, run on past their start (crossing inside it, or landing
+    /// with a tick) or stopped short, stay QuickShape's ellipses with QuickShape curves on: where a
+    /// loop's ends meet is no bend turning back (it was, and the loop became a curve with a notch).
+    #[test]
+    fn hand_drawn_loops_stay_ellipses_with_quickshape_curves_on() {
+        use crate::QuickShapeKind;
+        use crate::quickshape_tests::Hand;
+        let Some(s) = session() else { return };
+        let dir = store("curves-hand-loops");
+        let plugins = brush_extras(&dir, "quickshape_curves");
+        s.use_plugins(Arc::clone(&plugins));
+        assert!(plugins.set_on(SOUNDS.to_owned(), true));
+        let mut t0 = 0.0;
+        for (turns, tick, end_in) in [
+            (1.04, 0.0, 6.0),
+            (1.1, 5.0, 4.0),
+            (1.0, 4.0, 0.0),
+            (1.12, 0.0, 6.0),
+            (1.5, 0.0, 0.0),
+            (2.5, 0.0, 0.0),
+            (0.8, 0.0, 0.0),
+        ] {
+            for seed in [2, 5] {
+                let hand = Hand { centre: (100.0, 100.0), turns, tick, end_in, seed, ..Hand::small(turns) };
+                let samples: Vec<PenSample> =
+                    hand.samples(0.0).into_iter().map(|p| PenSample { time_ms: p.time_ms + t0, ..p }).collect();
+                t0 += 5000.0;
+                s.stroke_begin(PointerKind::Finger, samples[..1].to_vec());
+                s.stroke_add(samples[1..].to_vec());
+                let shape = s.quickshape_hold().expect("it snaps");
+                assert_eq!(shape.kind, QuickShapeKind::Ellipse, "{turns} round, tick {tick}, {end_in} in, seed {seed}");
+                s.quickshape_done();
+                s.stroke_end(vec![]);
+            }
+        }
+        assert!(plugins.plugins().iter().find(|p| p.id == SOUNDS).is_some_and(|p| p.on && p.problem.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_loop_bending_in_and_out_snaps_to_a_closed_curve_while_a_plugin_says_so() {
         use crate::QuickShapeKind;
         let Some(s) = session() else { return };
         let dir = store("closed-curves");
-        let plugins = Plugins::with_store(dir.clone());
-        let (_, bytes) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "quickshape-curves").unwrap();
-        assert_eq!(plugins.install(bytes.to_vec()), None);
+        let plugins = brush_extras(&dir, "quickshape_curves");
         s.use_plugins(Arc::clone(&plugins));
         // a cloud: once round, bulging out and dipping in five times, ending where it began
         let cloud = |s: &CanvasSession, t0: f64| {
@@ -2903,7 +3683,7 @@ pub(crate) mod tests {
         assert_eq!(cloud(&s, 0.0).expect("it snaps").kind, QuickShapeKind::Ellipse);
         s.quickshape_done();
         s.stroke_end(vec![]);
-        assert!(plugins.set_on("io.github.artcraftandroid.quickshape-curves".to_owned(), true));
+        assert!(plugins.set_on(SOUNDS.to_owned(), true));
         let shape = cloud(&s, 2000.0).expect("it snaps");
         assert_eq!(shape.kind, QuickShapeKind::Curve, "{shape:?}");
         assert!(shape.choices.contains(&QuickShapeKind::Ellipse));
@@ -3468,10 +4248,16 @@ pub(crate) mod tests {
     fn a_long_call_holds_up_no_other_hook() {
         // a plugin on the fill hook at work, and another on the position hook goes on answering
         let hooks = Arc::new(Hooks::default());
-        let body = "(local $i i32) (local.set $i (i32.const 30000000))
+        // long enough to be at work 20 ms on, on either engine (compiled, the loop runs many times
+        // quicker than interpreted)
+        let compiled = craft_plugin_host::runtime::preferred() == craft_plugin_host::runtime::EngineKind::Compiler;
+        let turns = if compiled { 900_000_000 } else { 30_000_000 };
+        let body = format!(
+            "(local $i i32) (local.set $i (i32.const {turns}))
             (loop (local.set $i (i32.sub (local.get $i) (i32.const 1))) (br_if 0 (local.get $i)))
-            (i32.const 0)";
-        let slow = fill_module(FILL_AT, body, "");
+            (i32.const 0)"
+        );
+        let slow = fill_module(FILL_AT, &body, "");
         hooks.put_on("fill".to_owned(), Running::start(&slow, &[]).unwrap(), &[Hook::FillMask]);
         let mut moves = Running::start(&offset(), &[]).unwrap();
         moves.control(0, 1.0).unwrap();
@@ -4146,7 +4932,7 @@ pub(crate) mod tests {
 
     #[test]
     fn finger_pressure_thins_a_fast_finger_and_tapers_it_and_leaves_pens_and_its_absence_as_they_were() {
-        const FINGER: &str = "io.github.artcraftandroid.finger-pressure";
+        const FINGER: &str = "io.github.artcraftandroid.brush-extras";
         let drawn = |plugins: Option<&Arc<Plugins>>, pointer: PointerKind, step: f32| {
             let s = pressing_session(0.35)?;
             if let Some(plugins) = plugins {
@@ -4159,9 +4945,11 @@ pub(crate) mod tests {
         let pen = drawn(None, PointerKind::Stylus, 12.0).unwrap();
         let dir = store("finger-pressure-strokes");
         let plugins = Plugins::with_bundled(dir.clone());
-        // as it comes (off), nothing differs at all
+        // as it comes (off), nothing differs at all, nor on with Finger pressure off
         assert!(drawn(Some(&plugins), PointerKind::Finger, 12.0).unwrap() == finger);
         assert!(plugins.set_on(FINGER.to_owned(), true));
+        assert!(drawn(Some(&plugins), PointerKind::Finger, 12.0).unwrap() == finger);
+        assert!(plugins.set_switch(format!("{FINGER}.finger_pressure"), true));
         // on: a pen's stroke is as it was
         assert!(drawn(Some(&plugins), PointerKind::Stylus, 12.0).unwrap() == pen);
         // a finger going 3,000 points a second presses lighter, so it is thinner
@@ -4393,6 +5181,343 @@ pub(crate) mod tests {
         assert_eq!(next.hooks().position(100.0, 100.0), (100.0, 100.0));
         assert!(next.remove(found.id).is_some());
         assert!(next.plugins().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- plugins made of features (interface 16)
+
+    const FEATURED: &str = "org.example.featured";
+
+    /// A plugin of two features: Offset (the position hook: x moved by its slider, plus 100 for each
+    /// of Press's switch it is told, y by the length of the file it was handed) and Press (the
+    /// pressure hook: its level, or 0.5 once handed a file, plus a quarter of Offset's switch it is
+    /// told; `press` its body's end, to make it go wrong). `grow` pages more memory each sample.
+    fn featured_module(press: &str, grow: u32) -> Vec<u8> {
+        let text = format!(
+            r#"(module
+            (memory (export "memory") 1)
+            (global $c0 (mut f32) (f32.const 0)) (global $c1 (mut f32) (f32.const 0))
+            (global $c2 (mut f32) (f32.const 0)) (global $c3 (mut f32) (f32.const 0))
+            (global $file (mut f32) (f32.const 0))
+            (func (export "procraft_control") (param $i i32) (param $v f32)
+                (if (i32.eq (local.get $i) (i32.const 0)) (then (global.set $c0 (local.get $v))))
+                (if (i32.eq (local.get $i) (i32.const 1)) (then (global.set $c1 (local.get $v))))
+                (if (i32.eq (local.get $i) (i32.const 2)) (then (global.set $c2 (local.get $v))))
+                (if (i32.eq (local.get $i) (i32.const 3)) (then (global.set $c3 (local.get $v)))))
+            (func (export "procraft_file_buffer") (param i32 i32) (result i32) (i32.const 0))
+            (func (export "procraft_file") (param $i i32) (param $len i32)
+                (global.set $file (f32.convert_i32_s (local.get $len))))
+            (func (export "procraft_position") (param $x f32) (param $y f32) (result i64)
+                (local $nx f32) (local $ny f32)
+                (drop (memory.grow (i32.const {grow})))
+                (local.set $nx (local.get $x)) (local.set $ny (local.get $y))
+                (if (f32.ge (global.get $c0) (f32.const 0.5)) (then
+                    (local.set $nx (f32.add (local.get $x)
+                        (f32.add (global.get $c1) (f32.mul (global.get $c2) (f32.const 100)))))
+                    (local.set $ny (f32.add (local.get $y) (global.get $file)))))
+                (i64.or (i64.extend_i32_u (i32.reinterpret_f32 (local.get $nx)))
+                    (i64.shl (i64.extend_i32_u (i32.reinterpret_f32 (local.get $ny))) (i64.const 32))))
+            (func (export "procraft_stroke_sound")
+                (param i32 i32 f32 f32 f32 i32 f32 f32 f32) (result i32) (i32.const 0))
+            (func (export "procraft_pressure") (param i32 i32 f32 f32 f32 f32) (result f32)
+                (if (result f32) (f32.ge (global.get $c2) (f32.const 0.5))
+                    (then (f32.add
+                        (select (f32.const 0.5) (global.get $c3) (f32.gt (global.get $file) (f32.const 0)))
+                        (f32.mul (global.get $c0) (f32.const 0.25))) {press})
+                    (else (f32.const -1))))
+            (func (export "procraft_pressure_taper") (param i32 i32) (result f32) (f32.const 0)))"#
+        );
+        wat::parse_str(text).unwrap()
+    }
+
+    /// Its manifest: Offset answering `offset_hooks`, Press the pressure hook with a file under it.
+    fn featured_manifest(module: &[u8], offset_hooks: Value) -> Value {
+        let mut manifest = coded(FEATURED, module);
+        manifest["compat"]["procraft"]["interface"] = json!(16);
+        let mut hooks = vec![json!("position"), json!("pressure")];
+        if offset_hooks.as_array().is_some_and(|h| h.contains(&json!("stroke_sound"))) {
+            hooks.push(json!("stroke_sound"));
+        }
+        manifest["hooks"] = json!(hooks);
+        manifest["controls"] = json!([
+            { "key": "offset", "type": "feature", "label": "Offset", "description": "Moves samples.", "hooks": offset_hooks },
+            { "key": "x", "type": "slider", "label": "X", "least": -50, "most": 50, "starts": 0, "under": "offset" },
+            { "key": "press", "type": "feature", "label": "Press", "description": "Presses.", "hooks": ["pressure"] },
+            { "key": "level", "type": "slider", "label": "Level", "least": 0, "most": 0.5, "step": 0.1, "starts": 0.2, "under": "press" },
+            { "key": "sound", "type": "file", "label": "Sound", "accepts": "sound", "under": "press" },
+        ]);
+        manifest
+    }
+
+    fn featured_plugins(dir: &str, module: &[u8], offset_hooks: Value) -> Arc<Plugins> {
+        let plugins = Plugins::with_store(dir.to_owned());
+        assert_eq!(plugins.install(file(&featured_manifest(module, offset_hooks), module)), None);
+        plugins
+    }
+
+    fn pressed(hooks: &Hooks) -> Option<f32> {
+        let asked =
+            crate::plugin_run::PressureAsked { pointer: 0, first: true, x: 1.0, y: 1.0, ms: 0.0, pressure: 0.6 };
+        hooks.pressure(asked)
+    }
+
+    /// The features of `id` with a copy of its code on the hooks, by their switches' places.
+    fn copies(hooks: &Hooks, id: &str) -> Vec<Option<usize>> {
+        hooks.working().on.iter().filter(|p| p.id == id).map(|p| p.feature).collect()
+    }
+
+    #[test]
+    fn each_feature_on_runs_in_a_copy_of_its_own_on_its_own_hooks_as_the_plugin_it_was() {
+        let dir = store("features");
+        let module = featured_module("", 0);
+        let plugins = featured_plugins(&dir, &module, json!(["position"]));
+        let hooks = plugins.hooks();
+        // on, with no feature on: on no hook at all
+        assert!(plugins.set_on(FEATURED.to_owned(), true));
+        assert_eq!((hooks.position(10.0, 10.0), pressed(&hooks)), ((10.0, 10.0), None));
+        assert_eq!(hooks.hooked.load(Ordering::Relaxed), 0);
+        assert!(copies(&hooks, FEATURED).is_empty());
+        // Offset on: on the position hook alone
+        assert!(plugins.set_switch(format!("{FEATURED}.offset"), true));
+        assert_eq!(plugins.set_slider(format!("{FEATURED}.x"), 5.0), Some(5.0));
+        assert_eq!((hooks.position(10.0, 10.0), pressed(&hooks)), ((15.0, 10.0), None));
+        assert_eq!(hooks.hooked.load(Ordering::Relaxed), Hook::Position.bit());
+        // Press on too: a copy of its own; each told the other's switch as off, so neither answers
+        // for the other (Offset not 100 further, Press not a quarter higher)
+        assert!(plugins.set_switch(format!("{FEATURED}.press"), true));
+        assert_eq!(copies(&hooks, FEATURED), [Some(0), Some(2)]);
+        assert_eq!(hooks.position(10.0, 10.0), (15.0, 10.0));
+        assert!((pressed(&hooks).unwrap() - 0.2).abs() < 1e-6);
+        assert_eq!(plugins.set_slider(format!("{FEATURED}.level"), 0.4), Some(0.4));
+        assert!((pressed(&hooks).unwrap() - 0.4).abs() < 1e-6);
+        // the card: each feature a heading, what comes under it while it is on
+        let shown = card(&plugins);
+        let features: Vec<(&str, &str, usize)> = shown
+            .features
+            .iter()
+            .map(|f| (f.control.label.as_str(), f.description.as_str(), f.controls.len()))
+            .collect();
+        assert_eq!(features, [("Offset", "Moves samples.", 1), ("Press", "Presses.", 2)]);
+        // Offset off: its copy goes, Press's stays
+        assert!(plugins.set_switch(format!("{FEATURED}.offset"), false));
+        assert_eq!(copies(&hooks, FEATURED), [Some(2)]);
+        assert_eq!(hooks.position(10.0, 10.0), (10.0, 10.0));
+        assert!(pressed(&hooks).is_some());
+        assert_eq!(card(&plugins).features.first().map(|f| f.controls.len()), Some(0));
+        // through a restart, as kept
+        let next = restarted(&dir, &plugins);
+        let next_hooks = next.hooks();
+        assert_eq!(copies(&next_hooks, FEATURED), [Some(2)]);
+        assert!((pressed(&next_hooks).unwrap() - 0.4).abs() < 1e-6);
+        // the plugin off: every copy goes
+        assert!(plugins.set_on(FEATURED.to_owned(), false));
+        assert!(copies(&hooks, FEATURED).is_empty());
+        assert_eq!(hooks.hooked.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_picked_under_a_feature_goes_to_its_copy_alone() {
+        let dir = store("features-files");
+        let module = featured_module("", 0);
+        let plugins = featured_plugins(&dir, &module, json!(["position"]));
+        let hooks = plugins.hooks();
+        assert!(plugins.set_on(FEATURED.to_owned(), true));
+        assert!(plugins.set_switch(format!("{FEATURED}.offset"), true));
+        assert!(plugins.set_switch(format!("{FEATURED}.press"), true));
+        let wav = crate::sound_file::write_wav(&[0.25; 800], 8000);
+        assert!(plugins.set_sound_file(format!("{FEATURED}.sound"), "Tick".to_owned(), wav));
+        // Press was handed it (0.5 from then on), Offset not (its y as it was)
+        assert!((pressed(&hooks).unwrap() - 0.5).abs() < 1e-6);
+        assert_eq!(hooks.position(10.0, 10.0), (10.0, 10.0));
+        // and as Press comes on again, or on a start
+        assert!(plugins.set_switch(format!("{FEATURED}.press"), false));
+        assert!(plugins.set_switch(format!("{FEATURED}.press"), true));
+        assert!((pressed(&hooks).unwrap() - 0.5).abs() < 1e-6);
+        let next = restarted(&dir, &plugins);
+        assert!((pressed(&next.hooks()).unwrap() - 0.5).abs() < 1e-6);
+        assert_eq!(next.hooks().position(10.0, 10.0), (10.0, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_feature_s_copy_has_the_memory_its_own_hooks_give() {
+        // each sample asks for 1 MiB more: the position hook's 16 MiB is spent by the sixteenth,
+        // while the sound hook's 128 MB takes forty
+        for (hooks_of_offset, lasts) in [(json!(["position"]), false), (json!(["position", "stroke_sound"]), true)] {
+            let dir = store("features-memory");
+            let module = featured_module("", 16);
+            let plugins = featured_plugins(&dir, &module, hooks_of_offset.clone());
+            let hooks = plugins.hooks();
+            assert!(plugins.set_on(FEATURED.to_owned(), true));
+            assert!(plugins.set_switch(format!("{FEATURED}.offset"), true));
+            for _ in 0..40 {
+                hooks.position(1.0, 1.0);
+            }
+            assert_eq!(card(&plugins).on, lasts, "{hooks_of_offset}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn one_feature_s_copy_going_wrong_switches_the_whole_plugin_off() {
+        let dir = store("features-stop");
+        let module = featured_module("(unreachable)", 0);
+        let plugins = featured_plugins(&dir, &module, json!(["position"]));
+        let hooks = plugins.hooks();
+        assert!(plugins.set_on(FEATURED.to_owned(), true));
+        assert!(plugins.set_switch(format!("{FEATURED}.offset"), true));
+        assert!(plugins.set_switch(format!("{FEATURED}.press"), true));
+        assert_eq!(copies(&hooks, FEATURED).len(), 2);
+        assert_eq!(pressed(&hooks), None);
+        assert!(copies(&hooks, FEATURED).is_empty(), "Offset's copy went too");
+        assert_eq!(hooks.position(10.0, 10.0), (10.0, 10.0));
+        let card = card(&plugins);
+        assert!(!card.on && card.problem.as_deref() == Some("Switched off: it crashed."), "{card:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What Brush extras' per-sample hooks cost a sample, Finger pressure's and Touch position
+    /// offset's on, alone and with Brush sounds making its sound on a thread of its own meanwhile:
+    /// printed, each the best of three runs. With `PROCRAFT_OLD_PLUGINS` naming a folder holding the
+    /// files of the plugins they were made of (`finger-pressure`, `touch-offset` and `brush-sounds`,
+    /// `.procraft-plugin` each), those are timed the same way in the same run, and the merged one may
+    /// cost a sample a tenth more at most (and a microsecond, for noise). Run alone:
+    /// `cargo test -p procraft-core sample_hooks_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn sample_hooks_cost() {
+        const SAMPLES: u32 = 50_000;
+        // a sample through the pressure hook then the position hook, as a stroke's goes
+        let cost = |hooks: &Hooks| {
+            let best = (0..3).map(|_| {
+                let t = Instant::now();
+                let mut sum = 0.0;
+                for i in 0..SAMPLES {
+                    let ms = i as f32 * 4.0;
+                    let x = std::hint::black_box(ms * 1.5 % 2000.0);
+                    let asked = crate::plugin_run::PressureAsked {
+                        pointer: 0,
+                        first: i % 500 == 0,
+                        x,
+                        y: 300.0,
+                        ms,
+                        pressure: 0.5,
+                    };
+                    sum += hooks.pressure(asked).unwrap_or(0.0);
+                    sum += hooks.position(x, 300.0).0;
+                }
+                std::hint::black_box(sum);
+                t.elapsed().as_secs_f64() * 1e6 / f64::from(SAMPLES)
+            });
+            best.fold(f64::MAX, f64::min)
+        };
+        // the same while a thread asks for the stroke's sound as fast as it can
+        let sounding = |hooks: &Arc<Hooks>| {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread = {
+                let (hooks, stop) = (Arc::clone(hooks), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let motion = crate::stroke_sound::SoundMotion {
+                        speed: 1.0,
+                        pressure: 1.0,
+                        since_ms: 0.0,
+                        state: 1,
+                        hover: (0.0, 0.0),
+                        height: 1000.0,
+                    };
+                    let brush = crate::stroke_sound::SoundBrush {
+                        name: "Pencil".to_owned(),
+                        set: "Sketching".to_owned(),
+                        controls: vec![0.0],
+                        key: 1,
+                    };
+                    let mut made = 0_u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        made += hooks.stroke_sound(256, 48_000, &motion, &brush).map_or(0, |s| s.len() as u64);
+                    }
+                    made
+                })
+            };
+            let each = cost(hooks);
+            stop.store(true, Ordering::Relaxed);
+            let made = thread.join().unwrap();
+            assert!(made > 0, "the sound was made meanwhile");
+            each
+        };
+        let dir = store("sample-cost");
+        let plugins = Plugins::with_bundled(dir.clone());
+        let hooks = plugins.hooks();
+        let none = cost(&hooks);
+        const EXTRAS: &str = "io.github.artcraftandroid.brush-extras";
+        assert!(plugins.set_on(EXTRAS.to_owned(), true));
+        for feature in ["finger_pressure", "touch_offset"] {
+            assert!(plugins.set_switch(format!("{EXTRAS}.{feature}"), true));
+        }
+        assert!(plugins.set_slider(format!("{EXTRAS}.x"), 3.0).is_some());
+        let merged = cost(&hooks);
+        assert!(plugins.set_switch(format!("{EXTRAS}.brush_sounds"), true));
+        let merged_sounding = sounding(&hooks);
+        println!("a sample through the pressure and position hooks: {none:.3} µs with none on");
+        println!("Brush extras: {merged:.3} µs; {merged_sounding:.3} µs while Brush sounds makes its sound");
+        let _ = std::fs::remove_dir_all(&dir);
+        // the plugins it was made of, the same way, in the same run
+        let Ok(folder) = std::env::var("PROCRAFT_OLD_PLUGINS") else { return };
+        let dir = store("sample-cost-old");
+        let plugins = Plugins::with_store(dir.clone());
+        let hooks = plugins.hooks();
+        let old =
+            |name: &str| std::fs::read(std::path::Path::new(&folder).join(format!("{name}.procraft-plugin"))).unwrap();
+        for name in ["finger-pressure", "touch-offset", "brush-sounds"] {
+            assert_eq!(plugins.install(old(name)), None, "{name}");
+        }
+        for name in ["finger-pressure", "touch-offset"] {
+            assert!(plugins.set_on(format!("io.github.artcraftandroid.{name}"), true));
+        }
+        assert!(plugins.set_slider("io.github.artcraftandroid.touch-offset.x".to_owned(), 3.0).is_some());
+        let parts = cost(&hooks);
+        assert!(plugins.set_on("io.github.artcraftandroid.brush-sounds".to_owned(), true));
+        let parts_sounding = sounding(&hooks);
+        println!(
+            "the plugins it was made of: {parts:.3} µs; {parts_sounding:.3} µs while Brush sounds makes its sound"
+        );
+        assert!(merged <= parts * 1.1 + 1.0, "{merged} against {parts}");
+        assert!(merged_sounding <= parts_sounding * 1.1 + 1.0, "{merged_sounding} against {parts_sounding}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_brush_cursor_stands_where_a_stroke_s_first_stamp_lands_as_a_plugin_moves_it() {
+        let dir = store("cursor-lands");
+        let plugins = with_offset(&dir);
+        assert!(plugins.set_on(ID.to_owned(), true));
+        assert_eq!(plugins.set_slider(format!("{ID}.x"), 12.0), Some(12.0));
+        assert_eq!(plugins.set_slider(format!("{ID}.y"), -7.0), Some(-7.0));
+        let Some(s) = session() else { return };
+        // with no plugins on the session, where the pointer is
+        assert_eq!(s.cursor_point(80.0, 90.0), [80.0, 90.0]);
+        s.use_plugins(Arc::clone(&plugins));
+        let cursor = s.cursor_point(80.0, 90.0);
+        assert_eq!(cursor, [92.0, 83.0]);
+        // a tap there lays one stamp: its middle, by its pixels, is where the cursor stands
+        s.stroke_begin(PointerKind::Stylus, vec![sample(80.0, 90.0, 0.0)]);
+        s.stroke_end(vec![]);
+        let rgba = picture(&s);
+        let (mut weight, mut across, mut down) = (0.0, 0.0, 0.0);
+        for (i, pixel) in rgba.chunks(4).enumerate() {
+            let a = pixel.get(3).copied().map_or(0.0, f64::from);
+            weight += a;
+            across += a * ((i % 200) as f64 + 0.5);
+            down += a * ((i / 200) as f64 + 0.5);
+        }
+        assert!(weight > 0.0, "the tap painted");
+        let middle = (across / weight, down / weight);
+        let off = ((middle.0 - f64::from(cursor[0])).abs(), (middle.1 - f64::from(cursor[1])).abs());
+        println!("the cursor at {cursor:?}, the stamp's middle at {middle:?}: {off:?} apart");
+        assert!(off.0 < 0.5 && off.1 < 0.5, "{off:?}");
+        // off, where the pointer is again
+        assert!(plugins.set_on(ID.to_owned(), false));
+        assert_eq!(s.cursor_point(80.0, 90.0), [80.0, 90.0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

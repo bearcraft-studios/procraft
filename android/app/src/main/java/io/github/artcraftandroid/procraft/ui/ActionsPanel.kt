@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -143,6 +142,8 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
     val scope = rememberCoroutineScope()
     var dialog by remember { mutableStateOf<Pair<String, String>?>(null) }
     var exportingVideo by remember { mutableStateOf(false) }
+    // the plugin whose Remove was tapped on the Plugins page, while it is asked about
+    var removingPlugin by remember { mutableStateOf<PluginInfo?>(null) }
     fun shareVideo(seconds: Int?) {
         exportingVideo = false
         if (vm.timeLapseFrames() == 0) {
@@ -154,7 +155,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         // made outside the panel, which may be closed meanwhile: the share comes all the same
         // (cancelled or failed, there is nothing to share; a failure is told)
         vm.viewModelScope.launch {
-            vm.exportTimeLapse(seconds)?.let { runCatching { shareFile(context, it, "video/mp4") } }
+            vm.exportTimeLapse(seconds)?.let { video -> offerToShare(vm, context, listOf(video), "video/mp4") }
         }
     }
     var page by remember { mutableStateOf(ActionsPage.TABS) }
@@ -176,24 +177,24 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
     fun share(kind: CanvasViewModel.Export, pdfQuality: Int = 100) {
         vm.viewModelScope.launch {
             val files = vm.export(kind, pdfQuality)
-            if (files.isNotEmpty()) runCatching { shareFiles(context, files, kind.mime) }
+            if (files.isNotEmpty()) offerToShare(vm, context, files, kind.mime)
         }
     }
     // the layered package, named with ours or the other app's extension
     fun sharePackage(extension: String) {
         vm.viewModelScope.launch {
-            vm.exportPackageFile(extension)?.let { runCatching { shareFile(context, it, "application/octet-stream") } }
+            vm.exportPackageFile(extension)?.let { offerToShare(vm, context, listOf(it), "application/octet-stream") }
         }
     }
     fun share(jpeg: Boolean) {
         vm.viewModelScope.launch {
-            vm.exportImage(jpeg)?.let { runCatching { shareFile(context, it, if (jpeg) "image/jpeg" else "image/png") } }
+            vm.exportImage(jpeg)?.let { offerToShare(vm, context, listOf(it), if (jpeg) "image/jpeg" else "image/png") }
         }
     }
     // a file a plugin makes of the artwork's layers of a kind it adds
     fun share(e: io.github.artcraftandroid.procraft.core.PluginExport) {
         vm.viewModelScope.launch {
-            vm.exportPlugin(e)?.let { runCatching { shareFile(context, it, e.mime) } }
+            vm.exportPlugin(e)?.let { offerToShare(vm, context, listOf(it), e.mime) }
         }
     }
     // whether the picture being picked or taken goes on a private layer
@@ -349,13 +350,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                 },
                 Act("Share log") {
                     // made outside the panel, which may be closed meanwhile
-                    vm.viewModelScope.launch {
-                        val log = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            io.github.artcraftandroid.procraft.AppLog.toShare(context)
-                        }
-                        if (log == null) dialog = "Share log" to "The log couldn't be made ready to share."
-                        else runCatching { shareFile(context, log, "text/plain") }
-                    }
+                    shareLog(context, vm.viewModelScope) { dialog = "Share log" to LOG_NOT_READY }
                 },
             ),
         )
@@ -376,7 +371,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                     return@Column
                 }
                 if (shown == ActionsPage.PLUGINS) {
-                    PluginsPage(vm) { page = ActionsPage.TABS }
+                    PluginsPage(vm, onRemove = { removingPlugin = it }) { page = ActionsPage.TABS }
                     return@Column
                 }
                 if (shown == ActionsPage.PEN_BUTTONS) {
@@ -416,7 +411,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                     }
                 }
                 Column(
-                    Modifier.heightIn(max = 760.dp).verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 11.dp)
+                    Modifier.heightIn(max = 760.dp).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 11.dp)
                         .graphicsLayer { alpha = rowsShown.value },
                 ) {
                     groups.forEachIndexed { g, all ->
@@ -475,6 +470,22 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         icon = PcIcons.AlertQuestion,
         cancel = "Don't Purge",
     )
+    // asked from the Plugins page, over the whole screen as the panel's other alerts are (one placed
+    // in the page's scrolled cards was centred on its card, partly off the screen: on some devices
+    // it never showed, and the next tap cancelled it unseen)
+    RestrictedOffAlert(vm)
+    Alert(
+        removingPlugin,
+        title = { "Remove this plugin?" },
+        message = { "“${it.name}” goes, and its settings with it." },
+        action = "Remove",
+        icon = PcIcons.Trash,
+        onCancel = { removingPlugin = null },
+        onAction = {
+            removingPlugin = null
+            vm.removePlugin(it)
+        },
+    )
     PdfQualityAlert(pdfAsking != null, onCancel = { pdfAsking = null }) { quality ->
         pdfAsking?.let { share(it, quality.jpeg) }
         pdfAsking = null
@@ -483,7 +494,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         AlertDialog(
             onDismissRequest = { dialog = null },
             title = { Text(title) },
-            text = { Text(text, modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) },
+            text = { Text(text, modifier = Modifier.heightIn(max = 420.dp).kineticVerticalScroll(rememberScrollState())) },
             confirmButton = { TextButton(onClick = { dialog = null }) { Text("Done") } },
         )
     }
@@ -648,7 +659,7 @@ private fun PenButtonsPage(vm: CanvasViewModel, onBack: () -> Unit) {
     val at = if (second) 1 else 0
     val set = vm.penButtonActions.getOrNull(at)
     val chosen = pluginSet(at)?.let { choices.size + pluginActions.indexOf(it) } ?: choices.indexOf(set).coerceAtLeast(0)
-    Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 13.dp)) {
+    Column(Modifier.heightIn(max = 520.dp).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 13.dp)) {
         ChoiceGroup(choices.map(::penButtonLabel) + pluginActions.map { it.label }, chosen) {
             val plugin = pluginActions.getOrNull(it - choices.size)
             if (plugin != null) vm.setPenButtonPlugin(second, plugin.key) else vm.setPenButtonAction(second, choices.getOrNull(it))
@@ -663,7 +674,7 @@ private fun PenButtonsPage(vm: CanvasViewModel, onBack: () -> Unit) {
  * it was; let go over another card, it takes that one's place. Remove asks first.
  */
 @Composable
-private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
+private fun PluginsPage(vm: CanvasViewModel, onRemove: (PluginInfo) -> Unit, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
     androidx.compose.runtime.LaunchedEffect(Unit) { vm.readPlugins() }
     val importer = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
@@ -679,8 +690,6 @@ private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
         }
     }
     val shown = vm.pluginList
-    // the plugin whose Remove was tapped, while it is asked about
-    var removing by remember { mutableStateOf<PluginInfo?>(null) }
     // a card held and dragged: whose, where the finger is and where on the card it took hold
     var dragged by remember { mutableStateOf<String?>(null) }
     var dragAt by remember { mutableStateOf(Offset.Zero) }
@@ -700,9 +709,10 @@ private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
     val dropNow by rememberUpdatedState(::drop)
     Box(Modifier.onGloballyPositioned { listBounds = it.boundsInWindow() }) {
         Column(
-            Modifier.verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 13.dp),
+            Modifier.kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 13.dp),
             verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(20.dp),
         ) {
+            RestrictedModeCard(vm)
             if (shown.isEmpty()) Text("Nothing imported yet. Import a .procraft-plugin file to add one.", color = Pc.ActionsRow, fontSize = 15.sp, modifier = Modifier.padding(16.dp))
             for (plugin in shown) androidx.compose.runtime.key(plugin.id) {
                 val id = plugin.id
@@ -747,7 +757,7 @@ private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
                             }
                         }
                     },
-                    onRemove = { removing = plugin },
+                    onRemove = { onRemove(plugin) },
                 )
             }
         }
@@ -766,17 +776,38 @@ private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
             }
         }
     }
+}
+
+/** Restricted mode at the top of the Plugins page: while it's on, plugins from outside the app don't run. Turning it off asks first. */
+@Composable
+private fun RestrictedModeCard(vm: CanvasViewModel) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
+        Row(
+            Modifier.fillMaxWidth().clickable { vm.changePluginsRestricted(!vm.pluginsRestricted) }.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Restricted mode", color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
+            Switch(vm.pluginsRestricted, true)
+        }
+        Text(
+            if (vm.pluginsRestricted) "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else." else "Plugins from anywhere else can run. They can do anything ProCraft can do.",
+            color = Pc.ActionsRow,
+            fontSize = 14.sp,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+        )
+    }
+}
+
+/** Restricted mode being turned off ([CanvasViewModel.askingRestrictedOff]): what plugins from outside may do, asked first. */
+@Composable
+private fun RestrictedOffAlert(vm: CanvasViewModel) {
     Alert(
-        removing,
-        title = { "Remove this plugin?" },
-        message = { "“${it.name}” goes, and its settings with it." },
-        action = "Remove",
-        icon = PcIcons.Trash,
-        onCancel = { removing = null },
-        onAction = {
-            removing = null
-            vm.removePlugin(it)
-        },
+        if (vm.askingRestrictedOff) Unit else null,
+        title = { "Turn off Restricted mode?" },
+        message = { vm.plugins.fullAccessWarning() },
+        action = "Turn Off",
+        onCancel = vm::cancelRestrictedOff,
+        onAction = { vm.changePluginsRestricted(false, sure = true) },
     )
 }
 
@@ -800,7 +831,27 @@ private fun PluginHead(plugin: PluginInfo, modifier: Modifier = Modifier, lifted
 private fun PluginCard(plugin: PluginInfo, vm: CanvasViewModel, modifier: Modifier, head: Modifier, onRemove: () -> Unit) {
     Column(modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
         PluginHead(plugin, modifier = head)
-        if (plugin.on && plugin.problem == null) {
+        if (plugin.on && plugin.problem == null && plugin.features.isNotEmpty()) {
+            // its own, under none of its features (a folder of the whole plugin's)
+            for (control in plugin.top) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                PluginControlRow(control, vm)
+            }
+            // made of features: each a heading with its switch, what comes under it while it is on
+            for (feature in plugin.features) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                PluginFeatureHead(feature, vm)
+                if (!feature.control.on) continue
+                for (control in feature.controls) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                    PluginControlRow(control, vm)
+                }
+                for (action in feature.actions) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                    PluginActionRow(action.label) { vm.runPluginAction(action.key) }
+                }
+            }
+        } else if (plugin.on && plugin.problem == null) {
             for (control in plugin.controls) {
                 Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
                 PluginControlRow(control, vm)
@@ -819,6 +870,22 @@ private fun PluginCard(plugin: PluginInfo, vm: CanvasViewModel, modifier: Modifi
     }
 }
 
+/** One of a plugin's features as its card shows it: its name and words, and the switch that turns it on. */
+@Composable
+private fun PluginFeatureHead(feature: io.github.artcraftandroid.procraft.core.PluginFeature, vm: CanvasViewModel) {
+    val switch = feature.control
+    Row(
+        Modifier.fillMaxWidth().clickable { vm.setPluginSwitch(switch.key, !switch.on) }.padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(switch.label, color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            if (feature.description.isNotEmpty()) Text(feature.description, color = Pc.ActionsRow, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+        }
+        Switch(switch.on, true)
+    }
+}
+
 /** A plugin's control as its card shows it, whatever it is: a switch, a slider, a setting named at every step, a file. */
 @Composable
 private fun PluginControlRow(control: PluginControl, vm: CanvasViewModel) {
@@ -830,6 +897,8 @@ private fun PluginControlRow(control: PluginControl, vm: CanvasViewModel) {
             else PluginChoiceRow(control.control, choices, vm::setPluginSlider)
         }
         is PluginControl.File -> PluginFileRow(control.control, vm)
+        is PluginControl.Texture -> PluginTextureRow(control.control, vm)
+        is PluginControl.Folder -> PluginFolderRow(control.control, vm)
     }
 }
 
@@ -842,7 +911,9 @@ private fun PluginCanvasRows(vm: CanvasViewModel) {
     val list = vm.pluginList
     val controls = remember(list) { vm.plugins.controlsIn(io.github.artcraftandroid.procraft.core.PluginPlace.CANVAS) }
     val actions = remember(list) { vm.plugins.actionsIn(io.github.artcraftandroid.procraft.core.PluginPlace.CANVAS) }
-    if (controls.isEmpty() && actions.isEmpty()) return
+    // Edit Layout, while a plugin lets the bars move
+    val edits = vm.layoutLook.edit
+    if (controls.isEmpty() && actions.isEmpty() && !edits) return
     Spacer(Modifier.height(20.dp))
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
         controls.forEachIndexed { i, control ->
@@ -852,6 +923,10 @@ private fun PluginCanvasRows(vm: CanvasViewModel) {
         actions.forEachIndexed { i, action ->
             if (i > 0 || controls.isNotEmpty()) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
             PluginActionRow(action.label) { vm.runPluginAction(action.key) }
+        }
+        if (edits) {
+            if (controls.isNotEmpty() || actions.isNotEmpty()) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+            PluginActionRow("Edit Layout") { vm.startEditLayout() }
         }
     }
 }
@@ -869,7 +944,7 @@ fun PluginPanelView(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             Text(panel.title, color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
             Text("Done", color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable { vm.closePluginPanel() })
         }
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 10.dp)) {
+        Column(Modifier.kineticVerticalScroll(rememberScrollState()).padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 10.dp)) {
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(Pc.ActionsGroup)) {
                 panel.rows.forEachIndexed { i, row ->
                     if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
@@ -882,6 +957,9 @@ fun PluginPanelView(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                         is PanelRow.Colours -> PanelColoursRow(row) { vm.touchPluginPanel(i, it.toFloat()) }
                         is PanelRow.Keys -> PanelKeysRow(row) { vm.touchPluginPanel(i, 1f) }
                         is PanelRow.Brushes -> PanelBrushesRow(vm, row) { vm.touchPluginPanel(i, it.toFloat()) }
+                        // one of its texture controls, as its card shows it (others show nothing)
+                        is PanelRow.Control -> vm.pluginList.flatMap { it.controls }.filterIsInstance<PluginControl.Texture>()
+                            .firstOrNull { it.control.key == row.key }?.let { PluginTextureRow(it.control, vm) }
                     }
                 }
             }
@@ -964,14 +1042,33 @@ private fun PanelBrushesRow(vm: CanvasViewModel, row: PanelRow.Brushes, onPick: 
 /** A row of keys on a plugin's panel: its label, the keys at its end as a file control's name is; tapped as a button is. */
 @Composable
 private fun PanelKeysRow(row: PanelRow.Keys, onClick: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().height(44.dp).clickable(onClick = onClick).padding(horizontal = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(row.label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-        Box(Modifier.weight(1f))
-        Text(row.keys, color = Pc.SlideValue, fontSize = 15.sp, maxLines = 1, modifier = Modifier.padding(start = 12.dp))
+    androidx.compose.ui.layout.Layout(
+        content = {
+            Text(row.label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            Text(row.keys, color = Pc.SlideValue, fontSize = 15.sp, maxLines = 1)
+        },
+        modifier = Modifier.fillMaxWidth().height(44.dp).clickable(onClick = onClick).padding(horizontal = 16.dp),
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val keys = measurables[1].measure(loose)
+        val (labelMost, keysAt) = keysRowPlaces(constraints.maxWidth, keys.width, 12.dp.roundToPx())
+        val label = measurables[0].measure(loose.copy(maxWidth = labelMost))
+        val height = constraints.maxHeight
+        layout(constraints.maxWidth, height) {
+            label.placeRelative(0, (height - label.height) / 2)
+            keys.placeRelative(keysAt, (height - keys.height) / 2)
+        }
     }
+}
+
+/**
+ * Where a row of keys [width] px wide puts its parts: the keys ([keys] px) end where it ends, and
+ * its label has all the room before them but [gap] (none if the keys take it all), cut short only
+ * past that. The label's most width, and where the keys begin.
+ */
+internal fun keysRowPlaces(width: Int, keys: Int, gap: Int): Pair<Int, Int> {
+    val keysAt = (width - keys).coerceAtLeast(0)
+    return (keysAt - gap).coerceAtLeast(0) to keysAt
 }
 
 /** One of a plugin's actions on its card: its words in blue, run when tapped. */
@@ -1001,6 +1098,28 @@ private fun PluginFileRow(file: PluginFile, vm: CanvasViewModel) {
             Text("Clear", color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable { vm.clearPluginFile(file.key) }.padding(start = 12.dp))
         } else {
             Text("Import", color = Pc.Accent, fontSize = 17.sp, maxLines = 1)
+        }
+    }
+}
+
+/** A folder picked for a plugin: its label, then Choose, or the folder's name and Clear; a tap opens the system's folder picker. */
+@Composable
+private fun PluginFolderRow(folder: io.github.artcraftandroid.procraft.core.PluginFolder, vm: CanvasViewModel) {
+    val picker = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { tree ->
+        tree?.let { vm.pickPluginFolder(folder.key, it) }
+    }
+    Row(
+        Modifier.fillMaxWidth().height(44.dp).clickable { runCatching { picker.launch(null) } }.padding(start = 16.dp, end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(folder.label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1)
+        Box(Modifier.weight(1f))
+        val chosen = folder.chosen
+        if (chosen != null) {
+            Text(chosen, color = Pc.SlideValue, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.padding(start = 12.dp).weight(1f, fill = false))
+            Text("Clear", color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable { vm.clearPluginFile(folder.key) }.padding(start = 12.dp))
+        } else {
+            Text("Choose", color = Pc.Accent, fontSize = 17.sp, maxLines = 1)
         }
     }
 }
@@ -1068,6 +1187,16 @@ fun PluginOfferAlert(vm: CanvasViewModel) {
         alone = true,
     )
     Alert(
+        vm.safeModeOffer,
+        title = { "Start with plugins off?" },
+        message = { it.message },
+        action = "Turn Them Off",
+        cancel = "Keep Them On",
+        onCancel = { vm.answerSafeMode(false) },
+        onAction = { vm.answerSafeMode(true) },
+        destructive = false,
+    )
+    Alert(
         vm.pluginOffer,
         title = { it.name },
         message = { it.message },
@@ -1106,7 +1235,7 @@ fun WrongBuildAlert(vm: CanvasViewModel) {
 }
 
 /** Where each release's files are. */
-private const val RELEASES_PAGE = "https://github.com/artcraft-android/procraft/releases/latest"
+private const val RELEASES_PAGE = "https://github.com/bearcraft-studios/procraft/releases/latest"
 
 /** Choices as rows of a rounded group, the chosen one a full blue row. */
 @Composable
@@ -1148,7 +1277,7 @@ private fun PressurePage(vm: CanvasViewModel, onBack: () -> Unit) {
         }
         Text("Pressure & Smoothing", color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
     }
-    Column(Modifier.heightIn(max = 760.dp).verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 13.dp)) {
+    Column(Modifier.heightIn(max = 760.dp).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 13.dp)) {
         Group(
             listOf(
                 Slide("Stabilization", percent(vm.inputStabilization), vm.inputStabilization, 64.dp) { vm.changeInput(stabilization = it) },
@@ -1352,12 +1481,42 @@ private fun licences(context: Context): String {
         "The app keeps Lucide icons (lucide.dev), by Lucide Icons and Contributors.\n\n${asset("icons/LICENSE-lucide.txt")}"
 }
 
+/**
+ * [shareFiles] for an export just made: a share sheet that can't be shown (the system refusing so
+ * many files, say) is said in the log and told, never dropped without a word (the export seemed to
+ * end in nothing).
+ */
+internal fun offerToShare(vm: CanvasViewModel, context: Context, files: List<File>, mime: String) {
+    runCatching { shareFiles(context, files, mime) }.onFailure {
+        io.github.artcraftandroid.procraft.AppLog.e("ProCraft", "offering ${files.size} exported files ($mime, ${files.sumOf { f -> f.length() }} bytes) to share", it)
+        vm.showNotice(SHARE_NOT_OFFERED, warning = true)
+    }
+}
+
+/** What is said when an export was made but the share sheet couldn't be shown. */
+internal const val SHARE_NOT_OFFERED = "The file was exported, but it couldn't be offered to other apps."
+
 /** Offers [files] to other apps through the share sheet. */
 internal fun shareFiles(context: Context, files: List<File>, mime: String) {
     if (files.size == 1) return shareFile(context, files[0], mime)
     val uris = ArrayList(files.map { FileProvider.getUriForFile(context, context.packageName + ".files", it) })
     val send = Intent(Intent.ACTION_SEND_MULTIPLE).setType(mime).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     context.startActivity(shareSheet(context, send, files, mime))
+}
+
+/** What is said when the log couldn't be made ready to share (the storage full, say). */
+internal const val LOG_NOT_READY = "The log couldn't be made ready to share."
+
+/**
+ * The app's log made ready to share (off the main thread, in [scope]) and offered through the share
+ * sheet: Help's Share log, the gallery's question about an artwork that closed the app, and the
+ * app's own settings page. [failed] hears when it couldn't be made ready.
+ */
+internal fun shareLog(context: Context, scope: kotlinx.coroutines.CoroutineScope, failed: () -> Unit) {
+    scope.launch {
+        val log = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { io.github.artcraftandroid.procraft.AppLog.toShare(context) }
+        if (log == null) failed() else runCatching { shareFile(context, log, "text/plain") }
+    }
 }
 
 /** Offers [file] to other apps through the share sheet. */

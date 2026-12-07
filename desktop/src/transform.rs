@@ -27,8 +27,9 @@ pub(crate) const DASH: u32 = 0xE6000000;
 pub(crate) const DASH_GAP: u32 = 0xE6FFFFFF;
 const NODE_SHADOW: u32 = 0x1F000000;
 const MESH_LINE: u32 = 0xFF8B8B8B;
-/// The lines a moved box snapped onto, across the canvas (dark and light interface).
-const SNAP_GUIDE: Themed = Themed(0xFFFF9F0A, 0xFFFF9500);
+/// The lines a moved box (or the crop's frame) snapped onto, across the canvas (dark and light
+/// interface).
+pub(crate) const SNAP_GUIDE: Themed = Themed(0xFFFF9F0A, 0xFFFF9500);
 /// A held node is drawn this much larger; a let-go rotate or box-turning node springs back over
 /// this long.
 const HELD_SCALE: f32 = 1.5;
@@ -567,7 +568,8 @@ fn toolbar_rect(ctx: &egui::Context, count: usize, roomy: f32, icon: f32) -> (Re
         pos2(screen.center().x - fit.width / 2.0, screen.bottom() - TOOLBAR_BOTTOM - TOOLBAR_HEIGHT),
         vec2(fit.width, TOOLBAR_HEIGHT),
     );
-    (bar, fit)
+    // (floating, where the layout has it: its buttons and the popovers pointing at them with it)
+    (crate::panel::bottom_rect(ctx, bar), fit)
 }
 
 /// Where a popover over button `index` of a toolbar of `count` (`roomy` wide with room) points:

@@ -52,7 +52,7 @@ contributor. `LucideIcons` keeps the Lucide set beside them.
 | Smudge | a hand pointing down to the left (lork's drawing) |
 | Erase | an eraser block with a band at its lower end (lork's drawing, its end drawn whole) |
 | Layers | two rounded sheets, the back one up to the right (lork's drawing, set further apart) |
-| Undo / Redo | a curved arrow turning back / forward |
+| Undo / Redo | a U-turn arrow: a line along the bottom turning up round a half circle and back to a head pointing back / forward (Josh's drawing; Redo is Undo mirrored) |
 
 ## The Actions panel's tabs
 

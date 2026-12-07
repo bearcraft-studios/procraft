@@ -21,6 +21,12 @@ use crate::gradients::Gradients;
 /// Painted on, bloom starts smaller and burns more.
 const PENCIL_BLOOM_SIZE: f32 = 0.335;
 const PENCIL_BLOOM_BURN: f32 = 0.57;
+/// Painted on (Pencil), the colour adjustments start where their first strokes show: the hue a
+/// fifth of the way round back (30%), the midtones' balance a quarter towards cyan and magenta and
+/// a quarter towards blue, the curve lifted through two points (as the tester's pictures show).
+const PENCIL_HSB: [f32; 3] = [0.3, 0.5, 0.5];
+const PENCIL_MIDTONES: [f32; 3] = [0.25, 0.25, 0.75];
+const PENCIL_CURVE: [(f32, f32); 4] = [(0.0, 0.0), (0.28, 0.45), (0.75, 0.9), (1.0, 1.0)];
 /// How close (0..1) a curve's point may come to its neighbours.
 const CURVE_GAP: f32 = 0.01;
 /// The clone source's ring (points from its centre), and how far off it a touch still takes it.
@@ -44,9 +50,12 @@ fn glitch_defaults() -> [Vec<f32>; 4] {
     [vec![1.0, 0.09, 1.0], vec![0.2, 0.3, 1.0], vec![0.8, 0.19, 1.0], vec![0.98, -0.5, 0.85, 0.5]]
 }
 
-fn straight() -> Vec<(f32, f32)> {
+pub(crate) fn straight() -> Vec<(f32, f32)> {
     vec![(0.0, 0.0), (1.0, 1.0)]
 }
+
+/// How many curves are kept: all, red, green, blue, and alpha (a filter layer's alone).
+pub(crate) const CURVES: usize = 5;
 
 /// What an open adjustment shows: its values as its bar and panels show them.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -67,6 +76,10 @@ pub struct AdjustShown {
     /// x, y pairs (0..1).
     pub curve_channel: u32,
     pub curves: Vec<Vec<f32>>,
+    /// How many of the curves its panel offers: 4 (all, red, green, blue), or 5 with alpha last,
+    /// for a filter layer's curves (interface 18).
+    #[uniffi(default = 4)]
+    pub curve_channels: u32,
     /// The gradient mapped by (its place in the library).
     pub gradient: u32,
     pub noise_kind: NoiseKind,
@@ -110,7 +123,8 @@ pub(crate) struct Adjusting {
     balance_tone: usize,
     balance: [f32; 9],
     curve_channel: usize,
-    curves: [Vec<(f32, f32)>; 4],
+    curves: [Vec<(f32, f32)>; CURVES],
+    curve_channels: usize,
     gradient: usize,
     gradients: Option<Arc<Gradients>>,
     noise_kind: NoiseKind,
@@ -173,7 +187,8 @@ impl Default for Adjusting {
             balance_tone: 1,
             balance: [0.5; 9],
             curve_channel: 0,
-            curves: [straight(), straight(), straight(), straight()],
+            curves: std::array::from_fn(|_| straight()),
+            curve_channels: 4,
             gradient: 0,
             gradients: None,
             noise_kind: NoiseKind::Clouds,
@@ -207,9 +222,20 @@ impl Default for Adjusting {
 }
 
 impl Adjusting {
+    /// None open and every value as a new artwork has them, but with the gradients the app gave
+    /// (theirs, not the artwork's): for an artwork opened again in place (see `lost.rs`).
+    pub(crate) fn keeping_library(&self) -> Adjusting {
+        Adjusting { gradients: self.gradients.clone(), ..Adjusting::default() }
+    }
+
     /// The adjustment open, and whether it is painted on (Pencil).
     pub(crate) fn open(&self) -> Option<(Adjustment, bool)> {
         self.open.map(|a| (a, self.pencil))
+    }
+
+    /// Whether Preview is held on the adjustment open: the layer shows as it was.
+    pub(crate) fn previewing(&self) -> bool {
+        self.open.is_some() && self.preview
     }
 
     /// One open as if begun (for the touches' tests, which have no canvas to begin it on).
@@ -281,6 +307,33 @@ impl Adjusting {
         self.open == Some(Adjustment::ChromaticAberration) && self.chroma_kind == ChromaticKind::Displace
     }
 
+    /// Curves open on a filter layer (interface 18): its five curves as it keeps them, alpha too.
+    pub(crate) fn open_layer_curves(&mut self, curves: [Vec<(f32, f32)>; CURVES]) {
+        self.open = Some(Adjustment::Curves);
+        self.curves = curves;
+        self.curve_channel = 0;
+        self.curve_channels = CURVES;
+        self.amount = 0.0;
+        self.pencil = false;
+        self.preview = false;
+        self.touched = false;
+    }
+
+    /// Gradient Map open on a filter layer (interface 18), library gradient `gradient` chosen.
+    pub(crate) fn open_layer_gradient(&mut self, gradient: usize) {
+        self.open = Some(Adjustment::GradientMap);
+        self.gradient = gradient;
+        self.amount = 1.0;
+        self.pencil = false;
+        self.preview = false;
+        self.touched = false;
+    }
+
+    /// The gradients of the library, if it is given.
+    pub(crate) fn gradient_list(&self) -> Vec<crate::gradients::GradientInfo> {
+        self.gradients.as_ref().map(|g| g.list()).unwrap_or_default()
+    }
+
     /// A plugin's filter is open, as if just begun.
     pub(crate) fn open_plugin(&mut self) {
         self.open = Some(Adjustment::Plugin);
@@ -327,6 +380,7 @@ impl Adjusting {
             balance: self.balance.to_vec(),
             curve_channel: self.curve_channel as u32,
             curves: self.curves.iter().map(|c| c.iter().flat_map(|&(x, y)| [x, y]).collect()).collect(),
+            curve_channels: self.curve_channels as u32,
             gradient: self.gradient as u32,
             noise_kind: self.noise_kind,
             noise: self.noise.to_vec(),
@@ -371,7 +425,7 @@ enum Redraw {
     Swipe(SwipeAdjustment, f32),
     Hsb([f32; 3]),
     Balance([f32; 9]),
-    Curves([Vec<f32>; 4]),
+    Curves([Vec<f32>; CURVES]),
     Gradient(Vec<f32>, f32),
     Noise(NoiseKind, f32, [f32; 3], bool, bool),
     Bloom(f32, [f32; 3]),
@@ -488,6 +542,15 @@ impl CanvasSession {
     }
 
     fn redraw_adjustment(&self, redraw: Redraw) {
+        // a filter layer's editor sets the layer, not pixels
+        let set = match &redraw {
+            Redraw::Curves(curves) => self.set_layer_curves(curves),
+            Redraw::Gradient(stops, _) => self.set_layer_gradient(stops),
+            _ => false,
+        };
+        if set {
+            return;
+        }
         match redraw {
             Redraw::None => {}
             Redraw::Swipe(kind, amount) => self.adjust_swipe(kind, amount),
@@ -497,7 +560,7 @@ impl CanvasSession {
                 let tone = |k: usize| v.get(k * 3..k * 3 + 3).map(<[f32]>::to_vec).unwrap_or_default();
                 self.adjust_color_balance(tone(0), tone(1), tone(2));
             }
-            Redraw::Curves([all, red, green, blue]) => self.adjust_curves(all, red, green, blue),
+            Redraw::Curves([all, red, green, blue, _]) => self.adjust_curves(all, red, green, blue),
             Redraw::Gradient(stops, amount) => self.adjust_gradient_map(stops, amount),
             Redraw::Noise(kind, amount, [scale, octaves, turbulence], multi, added) => {
                 self.adjust_noise(kind, amount, scale, octaves, turbulence, multi, added);
@@ -538,12 +601,26 @@ impl CanvasSession {
     /// can't be adjusted. The amount starts at none (a gradient map's at all of it), HSB, colour
     /// balance and curves as they were; the other adjustments keep their settings.
     pub fn adjustment_start(&self, adjustment: Adjustment) -> bool {
+        let opened = self.adjustment_start_now(adjustment);
+        let mut name = crate::trail::Name::NONE;
+        let _ = std::fmt::Write::write_fmt(&mut name, format_args!("{adjustment:?}"));
+        crate::trail::note_named(crate::trail::Act::AdjustmentBegan, name, [i64::from(opened), 0, 0]);
+        opened
+    }
+
+    /// [`CanvasSession::adjustment_start`], before the trail notes it.
+    fn adjustment_start_now(&self, adjustment: Adjustment) -> bool {
+        self.frames_laid_first();
         // Liquify leaves an alpha locked layer alone; the others take one layer
         use crate::layers::Blocked;
         if matches!(self.why_not_adjusted(adjustment), Some(Blocked::AlphaLocked | Blocked::Group | Blocked::Several)) {
             return false;
         }
         self.adjustment_end(true);
+        // a filter layer's editor, again as it began (Reset, Undo, Apply)
+        if matches!(adjustment, Adjustment::Curves | Adjustment::GradientMap) && self.filter_layer_editor_again() {
+            return true;
+        }
         let begun = match adjustment {
             Adjustment::Liquify => self.liquify_begin(),
             Adjustment::Clone => self.clone_begin(),
@@ -567,7 +644,8 @@ impl CanvasSession {
             a.preview = false;
             a.hsb = [0.5; 3];
             a.balance = [0.5; 9];
-            a.curves = [straight(), straight(), straight(), straight()];
+            a.curves = std::array::from_fn(|_| straight());
+            a.curve_channels = 4;
             a.chroma_offset = (0.0, 0.0);
             a.liquified = false;
             a.touched = false;
@@ -595,6 +673,10 @@ impl CanvasSession {
     /// Ends the open adjustment: `commit` keeps it as one undo step, otherwise the layer goes back.
     /// Returns whether one was open.
     pub fn adjustment_end(&self, commit: bool) -> bool {
+        self.frames_laid_first();
+        if commit {
+            self.adjustment_preview(false);
+        }
         let open = self.adjusting(|a, _| {
             a.preview = false;
             a.pencil = false;
@@ -602,6 +684,7 @@ impl CanvasSession {
             a.open.take().is_some()
         });
         if open {
+            crate::trail::note(crate::trail::Act::AdjustmentEnded, [i64::from(commit), 0, 0]);
             self.adjust_end(commit);
             let mut st = self.shared.lock();
             st.scene_selection_back();
@@ -650,9 +733,9 @@ impl CanvasSession {
         });
     }
 
-    /// Curves' channel shown: 0 all, 1 red, 2 green, 3 blue.
+    /// Curves' channel shown: 0 all, 1 red, 2 green, 3 blue (4 alpha, on a filter layer).
     pub fn adjustment_curve_channel(&self, channel: u32) {
-        self.adjusting(|a, _| a.curve_channel = (channel as usize).min(3));
+        self.adjusting(|a, _| a.curve_channel = (channel as usize).min(a.curve_channels.max(1) - 1));
     }
 
     /// Adds a point to the channel shown; returns its index.
@@ -782,9 +865,14 @@ impl CanvasSession {
 
     /// The layer shown as it was before the adjustment, or as adjusted.
     pub fn adjustment_preview(&self, original: bool) {
-        if self.adjusting(|a, _| a.open.map(|_| a.preview = original)).is_some() {
-            self.adjust_preview(original);
+        {
+            let mut st = self.shared.lock();
+            if st.filters.layer.is_some() || st.adjust.open.is_none() || st.adjust.preview == original {
+                return;
+            }
+            st.adjust.preview = original;
         }
+        self.adjust_preview(original);
     }
 
     /// Every value back to where the adjustment started.
@@ -841,6 +929,26 @@ impl CanvasSession {
         }
         self.adjust_pencil();
         self.adjusting(|a, _| a.pencil = true);
+        // the colour adjustments start where their first strokes show, as the others start at an
+        // amount of their own
+        match open {
+            Adjustment::Hsb => self.change_adjustment(|a, _| a.hsb = PENCIL_HSB),
+            Adjustment::ColorBalance => self.change_adjustment(|a, _| {
+                a.balance = [0.5; 9];
+                if let Some(midtones) = a.balance.get_mut(3..6) {
+                    midtones.copy_from_slice(&PENCIL_MIDTONES);
+                }
+                a.balance_tone = 1;
+            }),
+            Adjustment::Curves => self.change_adjustment(|a, _| {
+                a.curves = std::array::from_fn(|_| straight());
+                if let Some(all) = a.curves.first_mut() {
+                    *all = PENCIL_CURVE.to_vec();
+                }
+                a.curve_channel = 0;
+            }),
+            _ => {}
+        }
         let Some(amount) = adjustment_pencil_amount(open) else { return };
         if open == Adjustment::Bloom {
             self.adjusting(|a, _| {
@@ -930,6 +1038,18 @@ impl CanvasSession {
         self.liquify_held(x, y, from, to, brush)
     }
 
+    /// The pen's barrel rolled `turn` radians with the liquify brush at window point (`x`, `y`):
+    /// a twirl turns with it.
+    pub fn adjustment_liquify_rolled(&self, x: f32, y: f32, turn: f32) {
+        let brush = self.adjusting(|a, _| a.liquify_brush());
+        if self.liquify_rolled(x, y, turn, brush) {
+            self.adjusting(|a, _| {
+                a.liquified = true;
+                a.touched = true;
+            });
+        }
+    }
+
     /// The liquify brush lifts: true if it, or what it threw off, goes on.
     pub fn adjustment_liquify_lift(&self) -> bool {
         let (brush, momentum) = self.adjusting(|a, _| (a.liquify_brush(), a.liquify_momentum()));
@@ -965,16 +1085,7 @@ impl CanvasSession {
     /// Cloning, a stroke reached window point `at` (`start`: it begins there): the source follows
     /// the brush, as far from it as the first stroke after it moved put it.
     pub(crate) fn clone_stroke_at(&self, at: (f32, f32), start: bool) {
-        let mut st = self.shared.lock();
-        let Some(puck) = st.adjust.puck else { return };
-        let Some(at) = st.window_to_canvas(at.0, at.1) else { return };
-        let a = &mut st.adjust;
-        if start {
-            a.puck_before.push(puck);
-            a.puck_after.clear();
-        }
-        let offset = *a.puck_offset.get_or_insert(puck - at);
-        a.puck = Some(at + offset);
+        self.shared.lock().clone_stroke_held(at, start);
     }
 
     /// Cloning, where the source is in the window.
@@ -1022,6 +1133,19 @@ impl CanvasSession {
 }
 
 impl crate::State {
+    /// [`CanvasSession::clone_stroke_at`], the canvas held.
+    pub(crate) fn clone_stroke_held(&mut self, at: (f32, f32), start: bool) {
+        let Some(puck) = self.adjust.puck else { return };
+        let Some(at) = self.window_to_canvas(at.0, at.1) else { return };
+        let a = &mut self.adjust;
+        if start {
+            a.puck_before.push(puck);
+            a.puck_after.clear();
+        }
+        let offset = *a.puck_offset.get_or_insert(puck - at);
+        a.puck = Some(at + offset);
+    }
+
     /// The canvas angle (radians) of the way that points at `angle` in the window.
     fn canvas_angle(&self, angle: f32) -> f32 {
         let way = Vec2::new(angle.cos(), angle.sin());

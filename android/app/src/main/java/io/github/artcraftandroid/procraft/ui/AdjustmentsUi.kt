@@ -2,7 +2,6 @@ package io.github.artcraftandroid.procraft.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -24,7 +23,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -122,7 +120,7 @@ fun AdjustmentsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modif
             }
         }
         Column(
-            Modifier.verticalScroll(rememberScrollState()).padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 10.dp),
+            Modifier.kineticVerticalScroll(rememberScrollState()).padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (showFilters) {
@@ -531,7 +529,8 @@ fun CurvesPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             }
         }
         Column(Modifier.width(111.dp).fillMaxHeight().clip(RoundedCornerShape(13.dp)), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            listOf("Gamma", "Red", "Green", "Blue").forEachIndexed { i, name ->
+            // a filter layer's curves have alpha too
+            listOf("Gamma", "Red", "Green", "Blue", "Alpha").take(vm.curveChannels.coerceIn(1, 5)).forEachIndexed { i, name ->
                 val chosen = vm.curveChannel == i
                 Box(Modifier.fillMaxWidth().weight(1f).background(if (chosen) Pc.Accent else PanelButton).tap { vm.chooseCurveChannel(i) }, contentAlignment = Alignment.Center) {
                     Text(name, color = if (chosen) Color.White else PanelButtonText, fontSize = 16.sp, maxLines = 1)
@@ -581,7 +580,7 @@ private fun GradientCards(vm: CanvasViewModel) {
     var held by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Int?>(null) }
     Row(
         Modifier.fillMaxWidth().padding(top = 11.dp).height(81.dp).clip(RoundedCornerShape(12.dp)).background(GradientBand)
-            .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
+            .kineticHorizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
@@ -780,18 +779,38 @@ fun AdjustmentMenu(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     val items = listOf(
         Triple(PcIcons.Apply, "Apply", Offset(0f, -1f)) to { vm.applyAdjustment() },
         Triple(PcIcons.PieUndo, "Undo", Offset(-1f, 0f)) to { vm.undoAdjustment() },
-        Triple(PcIcons.Preview, "Preview", Offset(0f, 0f)) to { vm.togglePreview() },
+        Triple(PcIcons.Preview, "Preview", Offset(0f, 0f)) to null,
         Triple(PcIcons.CancelAdjust, "Cancel", Offset(1f, 0f)) to { vm.cancelAdjustment() },
         Triple(PcIcons.PieReset, "Reset", Offset(0f, 1f)) to { vm.resetAdjustment() },
     )
     for ((item, action) in items) {
         val (icon, label, place) = item
+        val gesture = if (action == null) {
+            Modifier.pointerInput(vm) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    down.consume()
+                    vm.previewAdjustment(true)
+                    try {
+                        while (true) {
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            change.consume()
+                            if (!change.pressed) break
+                        }
+                    } finally {
+                        vm.previewAdjustment(false)
+                    }
+                }
+            }
+        } else {
+            Modifier.tap {
+                vm.adjustMenuAt = null
+                action()
+            }
+        }
         Box(
             Modifier.offset(centre.x - 40.dp + step * place.x, centre.y - 40.dp + step * place.y).size(80.dp)
-                .clip(RoundedCornerShape(22.dp)).background(MenuButton).tap {
-                    vm.adjustMenuAt = null
-                    action()
-                },
+                .clip(RoundedCornerShape(22.dp)).background(MenuButton).then(gesture),
         ) {
             // the icon (a 50 frame) 30 across, centred 33 down; the name from 45 down
             Icon(icon, contentDescription = null, tint = MenuButtonText, modifier = Modifier.align(Alignment.TopCenter).padding(top = 18.dp).requiredSize(30.dp))
@@ -1393,7 +1412,7 @@ fun PluginFilterPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                         Box(Modifier.tap { vm.setPluginFilterSwitch(control.control.key, !control.control.on) }) { Switch(control.control.on, enabled = true) }
                     }
                     // (a filter has none)
-                    is PluginControl.File -> {}
+                    is PluginControl.File, is PluginControl.Texture, is PluginControl.Folder -> {}
                 }
             }
         }

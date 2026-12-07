@@ -17,6 +17,8 @@ pub struct Activity {
     pub retries: u64,
     /// Times the autosave looked for changes to save.
     pub autosave_looks: u64,
+    /// Frames that waited for the GPU to get through the frame before (see `frame_loop.rs`).
+    pub coalesced: u64,
 }
 
 impl Activity {
@@ -27,6 +29,7 @@ impl Activity {
             wakeups: self.wakeups.saturating_sub(before.wakeups),
             retries: self.retries.saturating_sub(before.retries),
             autosave_looks: self.autosave_looks.saturating_sub(before.autosave_looks),
+            coalesced: self.coalesced.saturating_sub(before.coalesced),
         }
     }
 }
@@ -38,6 +41,7 @@ pub(crate) struct Counts {
     pub(crate) wakeups: AtomicU64,
     pub(crate) retries: AtomicU64,
     pub(crate) autosave_looks: AtomicU64,
+    pub(crate) coalesced: AtomicU64,
 }
 
 impl Counts {
@@ -51,7 +55,37 @@ impl Counts {
             wakeups: self.wakeups.load(Ordering::Relaxed),
             retries: self.retries.load(Ordering::Relaxed),
             autosave_looks: self.autosave_looks.load(Ordering::Relaxed),
+            coalesced: self.coalesced.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// Sessions alive now (see [`live_sessions`]).
+static LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// How many sessions are alive: made and not yet let go, counting what their own threads still
+/// hold of them (the autosave, a fill, the render thread). With no artwork open and none being
+/// made, exported or previewed, none: the apps check it once a canvas is left, as a session kept
+/// alive keeps all its state (its brushes, its document) for as long as the app runs.
+#[uniffi::export]
+pub fn live_sessions() -> u64 {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// One session alive while this is: kept in the session's shared state, so it counts until the
+/// last of whatever holds that state lets go.
+pub(crate) struct Alive(());
+
+impl Alive {
+    pub(crate) fn new() -> Alive {
+        LIVE.fetch_add(1, Ordering::Relaxed);
+        Alive(())
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

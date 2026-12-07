@@ -11,7 +11,11 @@
 //! files is left out of every line (see [`redact`]).
 //!
 //! Help's Share log hands both logs on as one text file, with the GPU start record the device
-//! module keeps (see [`write_log_to_share`]).
+//! module keeps (see [`write_log_to_share`]), the last actions taken written in first (see
+//! `trail.rs`); so does the gallery's question about an artwork whose
+//! opening closed the app. Each log begins with its run's process, so that the log of a run that
+//! closed while it opened an artwork is kept apart as well (see [`keep_log_of_ended_runs`]): the
+//! starts after it would otherwise push it out before it is shared.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -19,9 +23,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
-/// The log, and the run before's, in the app's own folder.
-const LOG: &str = "procraft.log";
-const PREVIOUS_LOG: &str = "procraft-previous.log";
+/// The log, and the run before's, in the app's own folder (the desktop app's own log has the same
+/// names).
+pub(crate) const LOG: &str = "procraft.log";
+pub(crate) const PREVIOUS_LOG: &str = "procraft-previous.log";
+/// The log of a run that closed while it opened an artwork, kept while the open marks name it.
+pub(crate) const CRASHED_LOG: &str = "procraft-crashed.log";
 
 /// How large a log grows, bytes.
 const MOST: usize = 1 << 20;
@@ -89,10 +96,19 @@ pub fn start_log_file(dir: String, header: String) {
         kept.is_some()
     };
     if begun {
+        write(&process_line(std::process::id()));
         write(&header);
     } else {
         log::warn!("the log's file couldn't be made");
     }
+}
+
+/// The commit the app was built from (nine hex digits, "+" after them for changes not committed;
+/// "unknown" where it isn't known), for the log's first line: every test build of a version says
+/// that version alone.
+#[uniffi::export]
+pub fn build_commit() -> String {
+    env!("PROCRAFT_COMMIT").to_owned()
 }
 
 /// A line of the interface's log (`tag`: the part of the app it comes from), into the file only:
@@ -109,7 +125,7 @@ pub fn log_line(level: LogLevel, tag: String, message: String) {
 #[uniffi::export]
 pub fn trace_text(trace: Vec<u8>) -> String {
     let text = match std::str::from_utf8(&trace) {
-        Ok(text) if text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')) => text.to_owned(),
+        Ok(text) if is_text(text) => text.to_owned(),
         _ => {
             tombstone::read(&trace).unwrap_or_else(|| format!("(a trace of {} bytes the app can't read)", trace.len()))
         }
@@ -117,17 +133,147 @@ pub fn trace_text(trace: Vec<u8>) -> String {
     trimmed(&text, TRACE_MOST)
 }
 
+/// Whether a trace is text (a frozen app's, an older system's crash), not a record in binary form.
+fn is_text(text: &str) -> bool {
+    text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+}
+
+/// A frame of the thread that crashed: the file its code is in, and the function, where the system
+/// could name it (without its offset; empty where it couldn't).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CrashedFrame {
+    pub(crate) file: String,
+    pub(crate) function: String,
+}
+
+/// The frames of the thread that crashed, innermost first, from the system's trace of a crash in
+/// native code (its record in binary form, or as text: the first backtrace's), as much of it as
+/// was read; none if it names none.
+pub(crate) fn crashed_frames(trace: &[u8]) -> Vec<CrashedFrame> {
+    let text = match std::str::from_utf8(trace) {
+        Ok(text) => Some(text),
+        // cut short inside a character
+        Err(e) if e.error_len().is_none() => trace.get(..e.valid_up_to()).and_then(|t| std::str::from_utf8(t).ok()),
+        Err(_) => None,
+    };
+    match text {
+        Some(text) if is_text(text) => text
+            .lines()
+            .map(str::trim_start)
+            .skip_while(|line| !line.starts_with("#00 pc "))
+            .take_while(|line| line.starts_with('#') && line.split_whitespace().nth(1) == Some("pc"))
+            .filter_map(text_frame)
+            .collect(),
+        _ => tombstone::crashed_frames(trace),
+    }
+}
+
+/// A frame as a text backtrace tells it: "#00 pc <address>  <file> (<function>+<offset>)
+/// (BuildId: <id>)", the function and the build's id there only where known, and an
+/// "(offset 0x…)" after a file inside the app's package.
+fn text_frame(line: &str) -> Option<CrashedFrame> {
+    let file = line.split_whitespace().nth(3)?;
+    let rest = line.get(line.find(file)? + file.len()..).unwrap_or_default();
+    // the bracketed groups after the file, nested brackets (a function's parameters) and all
+    let (mut groups, mut depth, mut start) = (Vec::new(), 0usize, 0);
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' => {
+                if depth == 0 {
+                    start = i + 1;
+                }
+                depth += 1;
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    groups.extend(rest.get(start..i));
+                }
+            }
+            _ => {}
+        }
+    }
+    let function = groups.into_iter().find(|g| !g.starts_with("BuildId:") && !g.starts_with("offset ")).unwrap_or("");
+    Some(CrashedFrame { file: file.to_owned(), function: without_offset(function).to_owned() })
+}
+
+/// A frame's function without the offset into it ("+<decimal>") the system puts after it.
+fn without_offset(function: &str) -> &str {
+    match function.rsplit_once('+') {
+        Some((name, offset)) if !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => function,
+    }
+}
+
 /// Writes the log to share into the file `to`: what the GPU start record says and the GPU each run
 /// drew with, then this run's log and the run before's, all from `dir` (the app's files folder);
 /// whether it was written.
 #[uniffi::export]
 pub fn write_log_to_share(dir: String, to: String) -> bool {
+    // what waits to be told goes in first: the last actions, the odd strokes, the drawing's pace
+    crate::log_notes::tell_what_waits("as the log is shared");
     let text = shared_log(Path::new(&dir));
     let to = Path::new(&to);
     if let Some(folder) = to.parent() {
         let _ = fs::create_dir_all(folder);
     }
-    fs::write(to, text).map_err(|e| log::warn!("the log to share: {e}")).is_ok()
+    crate::storage::write(to, text).map_err(|e| log::warn!("the log to share: {e}")).is_ok()
+}
+
+/// The line a log begins with: the run (process) it is of. (The desktop app's log has one where
+/// each run's part begins: a start it makes itself goes on in the same log.)
+pub fn process_line(run: u32) -> String {
+    format!("process {run}\n")
+}
+
+/// The run a log is of, by its first line; none for a log from before logs said.
+fn process_of(log: &[u8]) -> Option<u32> {
+    let first = log.split(|&b| b == b'\n').next()?;
+    process_in(std::str::from_utf8(first).ok()?)
+}
+
+/// The run (process) `line` names, if it is the line a run's part of a log begins with.
+pub(crate) fn process_in(line: &str) -> Option<u32> {
+    line.trim().strip_prefix("process ")?.parse().ok()
+}
+
+/// The runs a log is of, by the lines their parts begin with.
+pub(crate) fn processes_of(log: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    log.split(|&b| b == b'\n').filter_map(|line| process_in(std::str::from_utf8(line).ok()?))
+}
+
+/// Keeps the run before's log apart as [`CRASHED_LOG`] when that run closed while it opened an
+/// artwork (`ended`: the runs that did, as the open marks say), so that it is still there to share
+/// after later starts; one kept for a run the marks no longer name (its artwork opened since) goes.
+pub(crate) fn keep_log_of_ended_runs(ended: &[u32]) {
+    // (the lock let go first: a line logged meanwhile takes it)
+    let dir = kept().as_ref().and_then(|f| f.path.parent().map(Path::to_path_buf));
+    if let Some(dir) = dir {
+        keep_ended_in(&dir, ended);
+    }
+}
+
+/// [`keep_log_of_ended_runs`] for the logs in `dir`, any of whose runs may be one that closed.
+pub(crate) fn keep_ended_in(dir: &Path, ended: &[u32]) {
+    let crashed = dir.join(CRASHED_LOG);
+    if let Ok(before) = fs::read(dir.join(PREVIOUS_LOG))
+        && processes_of(&before).any(|run| ended.contains(&run))
+    {
+        let written = crate::project::write_atomically(&crashed, |p| {
+            crate::storage::write(p, &before).map_err(|e| crate::project::file_error("keeping the log", e))
+        });
+        if let Err(e) = written {
+            log::warn!("{e}");
+        }
+        return;
+    }
+    let not_named = |log: &[u8]| {
+        let mut runs = processes_of(log).peekable();
+        runs.peek().is_some() && !runs.any(|run| ended.contains(&run))
+    };
+    if fs::read(&crashed).is_ok_and(|log| not_named(&log)) {
+        let _ = fs::remove_file(&crashed);
+    }
 }
 
 /// The log to share, from `dir` (see [`write_log_to_share`]), with what could name the person left
@@ -136,22 +282,28 @@ fn shared_log(dir: &Path) -> String {
     use std::fmt::Write as _;
     let read = |name: &str| fs::read(dir.join(name)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     let (now, before) = (read(LOG), read(PREVIOUS_LOG));
+    // a run that closed while it opened an artwork, unless that is the run before
+    let run_before = before.as_deref().and_then(|b| process_of(b.as_bytes()));
+    let crashed = read(CRASHED_LOG).filter(|c| process_of(c.as_bytes()) != run_before);
     let record = read(crate::device::RECORD).map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
     let mut out = String::from("ProCraft's log\n\n");
-    // "<backend> trying|made|drew", and on a second line the build it was kept for
+    // "<backend> trying|made|drew", on a second line the build it was kept for, and after it what
+    // the GPU's drivers' crashes came to and the pipeline a try is making
     let record = match record {
         Some(r) => {
             let mut lines = r.lines();
             let first = lines.next().unwrap_or_default().trim().to_owned();
             let build = lines.next().map(str::trim).filter(|b| !b.is_empty());
+            let rest: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
             let shown = match first.split_whitespace().next().and_then(|b| b.parse::<usize>().ok()) {
                 Some(backend) => format!("{first} (backend {backend} is {})", procraft_gpu::Gpu::backend_name(backend)),
                 None => first,
             };
-            match build {
+            let shown = match build {
                 Some(build) => format!("{shown}, kept for the build {build}"),
                 None => shown,
-            }
+            };
+            if rest.is_empty() { shown } else { format!("{shown}; {}", rest.join("; ")) }
         }
         None => "none".to_owned(),
     };
@@ -165,6 +317,13 @@ fn shared_log(dir: &Path) -> String {
             out.push('\n');
         }
     }
+    if let Some(log) = crashed {
+        let _ =
+            write!(out, "\n===== An earlier run, which closed while it opened an artwork ({CRASHED_LOG}) =====\n{log}");
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
     redact(&out, &app_folders(dir))
 }
 
@@ -173,30 +332,41 @@ fn gpu_line(log: &str) -> Option<&str> {
     log.lines().rev().find_map(|line| line.find("] GPU: ").and_then(|at| line.get(at + 7..)))
 }
 
-/// The core's log to Android's (through `android`) and into the file, from `info` up.
-#[cfg(target_os = "android")]
-pub(crate) fn install(android: android_logger::AndroidLogger) {
-    struct Both(android_logger::AndroidLogger);
-
-    impl log::Log for Both {
-        fn enabled(&self, metadata: &log::Metadata) -> bool {
-            metadata.level() <= log::Level::Info
-        }
-
-        fn log(&self, record: &log::Record) {
-            if !self.enabled(record.metadata()) {
-                return;
-            }
-            log::Log::log(&self.0, record);
-            write(&line(record.level(), record.target(), &record.args().to_string()));
-        }
-
-        fn flush(&self) {}
-    }
-
-    if log::set_logger(Box::leak(Box::new(Both(android)))).is_ok() {
+/// The core's log into the file, from `info` up, and to the platform's own log (`system`: Android's)
+/// where it has one the core writes to.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) fn install(system: Option<Box<dyn log::Log>>) {
+    if log::set_logger(Box::leak(Box::new(Both(system)))).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
     }
+}
+
+/// The core's log into the file, and to the platform's own log if it has one.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+struct Both(Option<Box<dyn log::Log>>);
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+impl log::Log for Both {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        if let Some(system) = &self.0 {
+            system.log(record);
+        }
+        write(&line(record.level(), record.target(), &record.args().to_string()));
+    }
+
+    fn flush(&self) {}
+}
+
+/// How long after the log began it is now (ms), as its lines say it.
+pub(crate) fn log_ms() -> u64 {
+    u64::try_from(BEGAN.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// A line of the log: how long after it began, how serious, where from, and what.
@@ -634,6 +804,31 @@ mod tombstone {
         lines
     }
 
+    /// A thread from the record's map of them: each under its number, as a pair of fields.
+    fn thread_entry(bytes: &[u8]) -> Option<Thread> {
+        Fields(bytes).find_map(|(n, v)| match (n, v) {
+            (2, Value::Bytes(b)) => Some(thread(b)),
+            _ => None,
+        })
+    }
+
+    /// The crashed thread's frames, innermost first (see [`super::crashed_frames`]).
+    pub(super) fn crashed_frames(bytes: &[u8]) -> Vec<super::CrashedFrame> {
+        let mut crashed = None;
+        let mut threads = Vec::new();
+        for (n, value) in Fields(bytes) {
+            match (n, value) {
+                (6, Value::Number(v)) => crashed = Some(v),
+                (16, Value::Bytes(b)) => threads.extend(thread_entry(b)),
+                _ => {}
+            }
+        }
+        let thread = threads.into_iter().find(|t| Some(t.id) == crashed);
+        thread
+            .map(|t| t.frames.into_iter().map(|f| super::CrashedFrame { file: f.file, function: f.function }).collect())
+            .unwrap_or_default()
+    }
+
     /// The record `bytes` as text: none if it isn't one (no signal and no threads in it).
     pub(super) fn read(bytes: &[u8]) -> Option<String> {
         let (mut crashed, mut uptime, mut said) = (None, None, None);
@@ -648,11 +843,7 @@ mod tombstone {
                     (1, Value::Bytes(b)) => Some(text(b)),
                     _ => None,
                 })),
-                // each thread under its number, as a pair of fields
-                (16, Value::Bytes(b)) => threads.extend(Fields(b).find_map(|(n, v)| match (n, v) {
-                    (2, Value::Bytes(b)) => Some(thread(b)),
-                    _ => None,
-                })),
+                (16, Value::Bytes(b)) => threads.extend(thread_entry(b)),
                 (18, Value::Bytes(b)) => logs.extend(log_lines(b)),
                 (20, Value::Number(v)) => uptime = Some(v),
                 _ => {}
@@ -740,6 +931,65 @@ mod tests {
         LogFile::begin(&dir).unwrap();
         assert_eq!(fs::read_to_string(dir.join(PREVIOUS_LOG)).unwrap(), "the second run\n");
         assert_eq!(fs::read_to_string(dir.join(LOG)).unwrap(), "");
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    /// The log of a run that closed while it opened an artwork outlasts the starts after it, until
+    /// that artwork opens: shared with this run's and the run before's, as itself, once.
+    #[test]
+    fn the_log_of_a_run_that_closed_opening_an_artwork_outlasts_the_starts_after_it() {
+        let dir = folder("crashed");
+        let run = |pid: u32, said: &str| {
+            let mut log = LogFile::begin(&dir).unwrap();
+            log.write(&process_line(pid));
+            log.write(said);
+        };
+        // run 7 closes while it opens an artwork (its mark stays); run 8 starts
+        run(7, "opening the artwork that closes the app\n");
+        run(8, "the gallery, once\n");
+        keep_ended_in(&dir, &[7]);
+        let kept = fs::read(dir.join(CRASHED_LOG)).unwrap();
+        assert_eq!(process_of(&kept), Some(7));
+        assert_eq!(kept, fs::read(dir.join(PREVIOUS_LOG)).unwrap());
+        // the run before is it: shared once, not twice
+        let shared = shared_log(&dir);
+        assert_eq!(shared.matches("opening the artwork that closes the app").count(), 1, "{shared}");
+        // run 9 starts: run 7's log is no longer the run before's, and is still shared
+        run(9, "the gallery again\n");
+        keep_ended_in(&dir, &[7]);
+        let shared = shared_log(&dir);
+        assert_eq!(process_of(&fs::read(dir.join(PREVIOUS_LOG)).unwrap()), Some(8));
+        assert!(shared.contains("===== An earlier run, which closed while it opened an artwork"), "{shared}");
+        assert_eq!(shared.matches("opening the artwork that closes the app").count(), 1, "{shared}");
+        assert!(shared.contains("the gallery, once") && shared.contains("the gallery again"));
+        // its artwork opened since (no mark names run 7): it goes
+        run(10, "opened it anyway\n");
+        keep_ended_in(&dir, &[]);
+        assert!(!dir.join(CRASHED_LOG).exists());
+        assert!(!shared_log(&dir).contains("opening the artwork that closes the app"));
+        // a log from before logs said their run is never taken for one that closed
+        fs::write(dir.join(PREVIOUS_LOG), "no process line\n").unwrap();
+        keep_ended_in(&dir, &[7]);
+        assert!(!dir.join(CRASHED_LOG).exists());
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    /// The desktop's log goes on in the same file after a start the app made itself, each run's
+    /// part beginning with its process: kept apart as well when a later run in it closed.
+    #[test]
+    fn a_log_whose_later_run_closed_opening_an_artwork_is_kept_too() {
+        let dir = folder("crashed-again");
+        fs::write(dir.join(PREVIOUS_LOG), "process 7\nthe first start\nprocess 8\nopening the artwork\n").unwrap();
+        keep_ended_in(&dir, &[8]);
+        assert_eq!(fs::read(dir.join(CRASHED_LOG)).unwrap(), fs::read(dir.join(PREVIOUS_LOG)).unwrap());
+        assert_eq!(processes_of(&fs::read(dir.join(CRASHED_LOG)).unwrap()).collect::<Vec<_>>(), [7, 8]);
+        // a start later, no longer the run before's but still named: kept
+        fs::write(dir.join(PREVIOUS_LOG), "process 9\n").unwrap();
+        keep_ended_in(&dir, &[8]);
+        assert!(dir.join(CRASHED_LOG).exists());
+        // its artwork opened since: it goes
+        keep_ended_in(&dir, &[]);
+        assert!(!dir.join(CRASHED_LOG).exists());
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
@@ -864,6 +1114,38 @@ mod tests {
     }
 
     #[test]
+    fn the_core_s_log_goes_on_to_the_platform_s_from_info_up() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counted(Arc<AtomicUsize>);
+        impl log::Log for Counted {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, _: &log::Record) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn flush(&self) {}
+        }
+        let heard = Arc::new(AtomicUsize::new(0));
+        let both = Both(Some(Box::new(Counted(Arc::clone(&heard)))));
+        for level in [log::Level::Error, log::Level::Warn, log::Level::Info, log::Level::Debug, log::Level::Trace] {
+            log::Log::log(
+                &both,
+                &log::Record::builder().level(level).target("procraft").args(format_args!("a line")).build(),
+            );
+        }
+        // error, warn and info reach it; debug and trace don't
+        assert_eq!(heard.load(Ordering::SeqCst), 3);
+        assert!(!log::Log::enabled(&both, &log::Metadata::builder().level(log::Level::Debug).build()));
+        // without a platform's log (the iPad's), lines go to the file alone, and nothing fails
+        log::Log::log(
+            &Both(None),
+            &log::Record::builder().level(log::Level::Warn).args(format_args!("a line")).build(),
+        );
+    }
+
+    #[test]
     fn a_line_says_how_long_after_the_start_how_serious_and_where_from() {
         let l = line(log::Level::Warn, "ProCraft", "importing a PSD");
         assert!(l.starts_with('['), "{l}");
@@ -981,6 +1263,73 @@ mod tests {
         }
         assert!(!text.contains("memory map"), "{text}");
         assert!(!text.contains("#04"), "{text}");
+    }
+
+    /// The crashed thread's frames (their files, and their functions where named), innermost
+    /// first, from the record in binary form (the crashed thread's, wherever it is among the
+    /// others), from one cut short after its threads, and from text (the first backtrace's, as the
+    /// log tells it).
+    #[test]
+    fn a_native_crash_s_frames_are_told_by_their_files_and_functions() {
+        let frames = [
+            ("/vendor/lib64/hw/vulkan.mt6761.so", ""),
+            (
+                "/system/lib64/libvulkan.so",
+                "vulkan::driver::QueueSubmit(VkQueue_T*, unsigned int, VkSubmitInfo const*, VkFence_T*)",
+            ),
+            ("/data/app/~~a==/io.github.artcraftandroid.procraft-b==/base.apk", ""),
+        ];
+        let want: Vec<CrashedFrame> = frames
+            .iter()
+            .map(|(file, function)| CrashedFrame { file: (*file).to_owned(), function: (*function).to_owned() })
+            .collect();
+        let mut t = number(1, 31694);
+        t.extend(bytes(2, b"procraft-render"));
+        for (i, (file, function)) in frames.iter().enumerate() {
+            let mut f = number(1, 0x6d2f8 + i as u64);
+            if !function.is_empty() {
+                f.extend(bytes(4, function.as_bytes()));
+                f.extend(number(5, 64));
+            }
+            f.extend(bytes(6, file.as_bytes()));
+            f.extend(bytes(8, b"49c34caf"));
+            t.extend(bytes(4, &f));
+        }
+        let mut entry = number(1, 31694);
+        entry.extend(bytes(2, &t));
+        let mut record = number(6, 31694);
+        record.extend(thread(31304, "ndroid.procraft", 4));
+        record.extend(bytes(16, &entry));
+        record.extend(thread(31305, "Signal Catcher", 2));
+        record.extend(bytes(17, &[0x7f; 64]));
+        assert_eq!(crashed_frames(&record), want);
+        assert_eq!(crashed_frames(&record[..record.len() - 20]), want);
+        let text = trace_text(record);
+        assert_eq!(crashed_frames(text.as_bytes()), want);
+        // text cut short inside a character
+        let mut cut = format!("{text}\u{e9}").into_bytes();
+        cut.pop();
+        assert_eq!(crashed_frames(&cut), want);
+        // a system's own text tombstone: its backtrace, a file in the app's package with its
+        // offset, a function with an operator in its name
+        let tombstone = "pid: 1, tid: 2, name: procraft-render  >>> io.github.artcraftandroid.procraft <<<\n\
+                         backtrace:\n      #00 pc 0000000000001234  /vendor/lib64/egl/libGLESv2_mtk.so (BuildId: 0a)\n      \
+                         #01 pc 0000000000005678  /system/lib64/libGLESv2.so (glDrawArrays+28)\n      \
+                         #02 pc 0000000000009abc  /data/app/x/base.apk!libprocraft_core.so (offset 0x1000) \
+                         (std::ops::Add::operator+(int)+8) (BuildId: 0c)\n\nmemory near x0:\n";
+        let told: Vec<(String, String)> =
+            crashed_frames(tombstone.as_bytes()).into_iter().map(|f| (f.file, f.function)).collect();
+        assert_eq!(
+            told,
+            [
+                ("/vendor/lib64/egl/libGLESv2_mtk.so".to_owned(), String::new()),
+                ("/system/lib64/libGLESv2.so".to_owned(), "glDrawArrays".to_owned()),
+                ("/data/app/x/base.apk!libprocraft_core.so".to_owned(), "std::ops::Add::operator+(int)".to_owned()),
+            ]
+        );
+        // no thread that crashed, or neither form
+        assert!(crashed_frames(&thread(4000, "main", 3)).is_empty());
+        assert!(crashed_frames(&[8, 1, 0xff]).is_empty());
     }
 
     #[test]

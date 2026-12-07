@@ -6,13 +6,17 @@
 With no name it packs them all. What goes in is what the manifest's `holds` says: for `hooks`, the
 folder's crate built to WebAssembly (rustup target add wasm32-unknown-unknown), and for code on the
 `picker` hook its picture.wgsl too; for `filter`, its text: filter.wgsl, or the filters/<key>.wgsl of each
-filter its `filters` list names. A file is a zip of the craft-extension.json, with those listed by size and SHA-256 as the app
+filter its `filters` list names; for `brushes`, its brushes.brushset. A file is a zip of the craft-extension.json, with those listed by size and SHA-256 as the app
 asks, and them (plugin.wasm, filter.wgsl or both). They land in target/plugins unless --out says
 where. A file packed again from the same folder comes out the same, byte for byte.
 
---bundle packs them all into crates/core/bundled-plugins, the plugins that come inside the app, and
-writes sources.txt there: a digest of each folder as it was packed, which the core's tests check
-against plugins/. Run it whenever anything under plugins/ changes, and commit what it writes.
+--bundle packs them all (but those NOT_BUNDLED names) into crates/core/bundled-plugins, the plugins
+that come inside the app, and writes sources.txt there: a digest of each folder as it was packed,
+which the core's tests check against plugins/. Run it whenever anything under plugins/ changes, and
+commit what it writes.
+
+A folder with a manifest.json is a version 2 plugin (docs/plugins/v2.md): it is packed as
+tools/pack_plugin_v2.py packs one, and its digest takes in the SDK it is built with.
 """
 
 import argparse
@@ -29,12 +33,20 @@ TARGET = 'wasm32-unknown-unknown'
 MODULE = 'plugin.wasm'
 FILTER = 'filter.wgsl'
 PICTURE = 'picture.wgsl'
+BRUSH_SET = 'brushes.brushset'
 FILTERS = 'filters'
 MANIFEST = 'craft-extension.json'
+MANIFEST_V2 = 'manifest.json'
+SDK = os.path.join(ROOT, 'sdk', 'procraft-plugin')
 TARGET_DIR = os.path.join(ROOT, 'target', 'plugins')
 BUNDLED = os.path.join(ROOT, 'crates', 'core', 'bundled-plugins')
 SOURCES = 'sources.txt'
 EXTENSION = '.procraft-plugin'
+# a plugin made for more than one app (its manifest's `apps`): the neutral format
+NEUTRAL = '.craft-plugin'
+# The folders under plugins/ the app doesn't come with: plugins for the other apps (the brush
+# engine reads files ProCraft reads itself). The core's bundled test keeps the same list.
+NOT_BUNDLED = ('brush-engine',)
 
 
 def std_source(folder):
@@ -101,15 +113,37 @@ def source_digest(name):
     with it (a change to the kit is a change to it). The core's tests work it out the same way."""
     folder = os.path.join(PLUGINS, name)
     mine = digest(folder)
+    if is_v2(name):
+        return hashlib.sha256(f'{mine}{digest(SDK)}'.encode()).hexdigest()
     cargo = os.path.join(folder, 'Cargo.toml')
     if os.path.isfile(cargo) and 'path = "../kit"' in open(cargo, encoding='utf-8').read():
         return hashlib.sha256(f'{mine}{digest(os.path.join(PLUGINS, "kit"))}'.encode()).hexdigest()
     return mine
 
 
+def is_v2(name):
+    """Whether plugins/`name` is a version 2 plugin: a manifest.json and no craft-extension.json."""
+    folder = os.path.join(PLUGINS, name)
+    return os.path.isfile(os.path.join(folder, MANIFEST_V2)) and not os.path.isfile(os.path.join(folder, MANIFEST))
+
+
+def extension(name):
+    """What `name`'s file is called: .craft-plugin for a version 2 plugin naming more than one app."""
+    if is_v2(name):
+        with open(os.path.join(PLUGINS, name, MANIFEST_V2), encoding='utf-8') as f:
+            if len(json.load(f).get('apps', {})) > 1:
+                return NEUTRAL
+    return EXTENSION
+
+
 def pack(name, out):
     """The file `name`, of what its folder's manifest says it holds."""
     folder = os.path.join(PLUGINS, name)
+    if is_v2(name):
+        import pack_plugin_v2  # (it reads this file's helpers)
+        place = os.path.abspath(out) if out else TARGET_DIR
+        pack_plugin_v2.pack(folder, os.path.join(place, f'{name}{extension(name)}'))
+        return
     with open(os.path.join(folder, MANIFEST), encoding='utf-8') as f:
         manifest = json.load(f)
     files = {}
@@ -125,6 +159,10 @@ def pack(name, out):
     if 'picker' in manifest.get('hooks', []):
         with open(os.path.join(folder, PICTURE), 'rb') as f:
             files[PICTURE] = f.read()
+    # and a set of brushes, its set file
+    if 'brushes' in manifest['holds']:
+        with open(os.path.join(folder, BRUSH_SET), 'rb') as f:
+            files[BRUSH_SET] = f.read()
     manifest['files'] = [
         {'path': path, 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)} for path, data in files.items()
     ]
@@ -142,7 +180,7 @@ def bundle(names):
     """Every plugin packed into the core's folder, what was there before gone, and their digests."""
     os.makedirs(BUNDLED, exist_ok=True)
     for old in os.listdir(BUNDLED):
-        if old.endswith(EXTENSION) or old == SOURCES:
+        if old.endswith(EXTENSION) or old.endswith(NEUTRAL) or old == SOURCES:
             os.remove(os.path.join(BUNDLED, old))
     for name in names:
         pack(name, BUNDLED)
@@ -156,11 +194,13 @@ def main():
     parser.add_argument('--out', help='the folder the files go in')
     parser.add_argument('--bundle', action='store_true', help='all of them, into the core, to come inside the app')
     args = parser.parse_args()
-    names = sorted(n for n in os.listdir(PLUGINS) if os.path.isfile(os.path.join(PLUGINS, n, MANIFEST)))
+    names = sorted(
+        n for n in os.listdir(PLUGINS) if os.path.isfile(os.path.join(PLUGINS, n, MANIFEST)) or is_v2(n)
+    )
     if args.bundle:
         if args.name or args.out:
             parser.error('--bundle packs them all, into crates/core/bundled-plugins')
-        bundle(names)
+        bundle([n for n in names if n not in NOT_BUNDLED])
         return
     if args.name and args.name not in names:
         parser.error(f'no plugins/{args.name}')

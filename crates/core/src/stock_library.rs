@@ -48,7 +48,7 @@ pub(crate) struct StockBrush {
 
 impl StockBrush {
     /// The brush as a brush file holding it would give it.
-    fn file(&self) -> BrushFile {
+    pub(crate) fn file(&self) -> BrushFile {
         let points = |p: &[[f32; 2]]| p.iter().map(|&[x, y]| Vec2::new(x, y)).collect::<Vec<_>>();
         let look = |s: Option<StandIn>| s.map_or(Texture::None, Texture::Drawn);
         // every control in the shared order, at the brush's own value or the shared one
@@ -74,6 +74,8 @@ impl StockBrush {
             opacity_curve: self.opacity_curve.map(points),
             pressure_curves: self.curves.iter().map(|&(kind, p)| (kind, points(p))).collect(),
             shape: look(self.shape),
+            // one kept with no grain, or with the blank one, draws with the blank grain, white all
+            // over, under its grain blend mode (see `brush_files::grain_for`)
             grain: look(self.grain),
             metallic: look(self.metallic),
             roughness: look(self.roughness),
@@ -156,9 +158,60 @@ mod tests {
             for b in std::iter::once(brush).chain(brush.secondary.as_deref()) {
                 assert!(b.thumbnail.is_none() && b.author.is_none() && b.engine.is_none(), "{}", b.name);
                 assert_eq!(b.stock, Default::default(), "{}", b.name);
-                assert!(b.grain_file.is_none() && b.shape_file.is_none(), "{}", b.name);
+                assert!(b.shape_file.is_none(), "{}", b.name);
+                if let Some(file) = &b.grain_file {
+                    let source = b.grain.source.as_ref().unwrap();
+                    assert_eq!(crate::stock_images::width_of(source), Some(file.width), "{}", b.name);
+                    assert!(file.full.is_none(), "{}", b.name);
+                }
             }
         }
+    }
+
+    /// The stock brushes (and seconds) kept with the blank grain, or with none at all, draw with the
+    /// blank grain, white all over, as a brush file with either is read; those whose grain was an
+    /// unknown one stood in as none when written use its recreated image if one ships now.
+    #[test]
+    fn stock_brushes_on_the_blank_grain_or_none_draw_with_a_white_one() {
+        use procraft_engine::brush::Brush;
+        use procraft_engine::brushfile::Pick;
+        let white = |b: &Brush| {
+            b.grain.image.is_none() && b.grain.source.as_ref().is_some_and(|s| s.pixels.iter().all(|&v| v == 255))
+        };
+        let blank_key = procraft_engine::textures::stock_key(crate::stand_ins::BLANK_GRAIN);
+        let sets = shipped();
+        let made = sets[LEGACY_SETS..].iter().flat_map(|s| &s.brushes);
+        let kept = crate::stock_brushes::SETS.iter().flat_map(|s| s.brushes);
+        let (mut blank, mut missing, mut none, mut own) = (0, 0, 0, 0);
+        for (brush, kept) in made.zip(kept) {
+            assert_eq!(brush.name, kept.name);
+            let pairs = std::iter::once((brush, kept)).chain(brush.secondary.as_deref().zip(kept.second));
+            for (b, k) in pairs {
+                match k.grain {
+                    None => {
+                        assert!(white(b), "{}", b.name);
+                        missing += 1;
+                    }
+                    Some(g) if g.key == blank_key => {
+                        assert_eq!(g.pick, Pick::Blank, "{}", b.name);
+                        assert!(white(b), "{}", b.name);
+                        blank += 1;
+                    }
+                    Some(g) if g.pick == Pick::Ours(None) => {
+                        assert!(b.grain.image.is_none(), "{}", b.name);
+                        assert_eq!(b.grain.source, crate::stock_images::source(g.key, g.inverted), "{}", b.name);
+                        none += 1;
+                    }
+                    Some(_) => {
+                        let stand_in = b.grain.source.as_ref().is_some_and(|s| s.stand_in_for != Some(blank_key));
+                        assert!(b.grain.image.is_some() || stand_in, "{}", b.name);
+                        own += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!((blank, missing, none), (64, 30, 14), "{own} with a grain of their own");
+        assert!(own > 400, "{own} with a grain of their own");
     }
 
     #[test]
@@ -301,6 +354,7 @@ mod tests {
         let pick = match s.pick {
             Pick::Round(h) => format!("Round({h:?})"),
             Pick::Blank => "Blank".to_owned(),
+            Pick::Point => "Point".to_owned(),
             Pick::Ours(None) => "Ours(None)".to_owned(),
             Pick::Ours(Some(i)) => format!("Ours(Some({i}))"),
             Pick::Halftone([(a, b), (c, d)]) => format!("Halftone([({a:?}, {b:?}), ({c:?}, {d:?})])"),

@@ -4,6 +4,7 @@
 //! face), the design sliders and the attributes. As the Android app's (ui/TextUi.kt); the core
 //! lays the text out and draws it.
 
+use crate::scroll::ScrollArea;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -432,15 +433,15 @@ impl TextEditor {
         }
     }
 
-    /// A stroke landed on a text layer: asks to rasterize it.
+    /// A stroke landed on a text layer: asks to rasterize it, or to edit its text instead.
     pub fn ask_rasterize(&mut self) {
         self.rasterize.ask(Asking {
             title: "Rasterize this text layer?".into(),
             message: "Its text can't be edited afterwards; you can paint on it.".into(),
-            action: "Rasterize".into(),
+            action: "Edit Text".into(),
             icon: None,
             destructive: false,
-            extra: None,
+            extra: Some("Rasterize".into()),
             first: None,
             alone: false,
         });
@@ -450,11 +451,18 @@ impl TextEditor {
     pub fn show(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession) -> Option<Said> {
         self.ctx = Some(ctx.clone());
         let mut said = None;
-        if let Some(Answer::Action) = self.rasterize.show(ctx, look)
-            && let Some(l) = session.layers().into_iter().find(|l| l.current)
+        let answer = self.rasterize.show(ctx, look);
+        let current = || session.layers().into_iter().find(|l| l.current);
+        if let Some(Answer::Extra) = answer
+            && let Some(l) = current()
             && session.rasterize_layer(l.id)
         {
             said = Some(Said::Notice("Text rasterized", true));
+        }
+        if let Some(Answer::Action) = answer
+            && let Some(l) = current()
+        {
+            self.edit(session, l.id);
         }
         if self.info.is_none() {
             return said;
@@ -976,7 +984,7 @@ impl TextEditor {
             Rect::from_min_max(pos2(inside.left() + 10.0, inside.top()), pos2(inside.right() - 17.0, inside.bottom()));
         let mut child = ui.new_child(UiBuilder::new().max_rect(list));
         let mut tapped = None;
-        egui::ScrollArea::vertical()
+        ScrollArea::vertical()
             .id_salt(("text cells", id))
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(&mut child, |ui| {
@@ -1114,7 +1122,8 @@ impl TextEditor {
                     argb(pc::ACCENT),
                 );
             }
-            let x = (x0 + track.width() * v).clamp(x0 + 8.0, x1 - 8.0);
+            // (never a panic for a bar narrower than the knob: it then stays at the bar's left)
+            let x = (x0 + track.width() * v).min(x1 - 8.0).max(x0 + 8.0);
             painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(16.0, 10.0)), 5.0, Color32::WHITE);
             let response = ui.interact(slider, ui.scope_id().with(("design", label)), Sense::click_and_drag());
             if response.is_pointer_button_down_on()

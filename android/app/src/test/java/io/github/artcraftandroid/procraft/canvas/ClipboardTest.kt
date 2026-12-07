@@ -32,4 +32,32 @@ class ClipboardTest {
         // an earlier copy of ours went there, this one didn't
         assertEquals(false, pastesSystemPicture(false, systemAt = 800, ownCopy = true, ownAt = 1_000, ownPutAt = 800))
     }
+
+    @Test
+    fun theClipboardRowKnowsTheCopyMadeHereByWhenItWentThere() {
+        assertEquals(true, clipIsOwnCopy(systemAt = 1_005, ownPutAt = 1_005))
+        // another app's put there since, or nothing of ours ever went there
+        assertEquals(false, clipIsOwnCopy(systemAt = 2_000, ownPutAt = 1_005))
+        assertEquals(false, clipIsOwnCopy(systemAt = 1_005, ownPutAt = null))
+    }
+
+    @Test
+    fun aBigPictureComesInHalvedUntilItFits() {
+        assertEquals(1, halvingsToFit(4096, 3000, 4096))
+        assertEquals(1, halvingsToFit(1, 1, 4096))
+        assertEquals(2, halvingsToFit(4097, 100, 4096))
+        assertEquals(2, halvingsToFit(100, 8192, 4096))
+        assertEquals(4, halvingsToFit(16385, 16385, 4096))
+        // a picture with no size never loops for long
+        assertEquals(1, halvingsToFit(0, 0, 4096))
+        assertEquals(1 shl 20, halvingsToFit(Int.MAX_VALUE, 1, 0))
+    }
+
+    @Test
+    @Suppress("InlinedApi")
+    fun aPictureCutOrCopiedHereGoesOnTheClipboardMarkedSensitive() {
+        // the key the system and keyboards read (named from Android 13; the same key before it)
+        assertEquals(android.content.ClipDescription.EXTRA_IS_SENSITIVE, CLIP_IS_SENSITIVE)
+        assertEquals(mapOf("android.content.extra.IS_SENSITIVE" to true), PICTURE_CLIP_EXTRAS)
+    }
 }

@@ -29,8 +29,9 @@ pub struct Pixels(Arc<PixelCell>);
 
 struct PixelCell {
     drawn: std::sync::OnceLock<Arc<Vec<u8>>>,
-    /// Draws them at a side (`TEXTURE_SIZE`, or up to `most`).
-    draw: Option<Box<DrawAt>>,
+    /// Draws them at a side (`TEXTURE_SIZE`, or up to `most`); shared with a twin (see
+    /// [`Pixels::twin`]).
+    draw: Option<Arc<DrawAt>>,
     most: usize,
 }
 
@@ -54,7 +55,17 @@ impl Pixels {
     /// up to `most` (a power of two) for [`Pixels::sharper`].
     pub fn later_at(most: usize, draw: impl Fn(usize) -> Option<Vec<u8>> + Send + Sync + 'static) -> Pixels {
         let most = if most.is_power_of_two() { most.max(TEXTURE_SIZE) } else { TEXTURE_SIZE };
-        Pixels(Arc::new(PixelCell { drawn: std::sync::OnceLock::new(), draw: Some(Box::new(draw)), most }))
+        Pixels(Arc::new(PixelCell { drawn: std::sync::OnceLock::new(), draw: Some(Arc::new(draw)), most }))
+    }
+
+    /// The same picture held apart, not drawn yet, if it is one drawn when first read (a
+    /// stand-in): drawn the first time it is read as these are, and kept only as long as it is held,
+    /// these left as they are. The library's sample strokes draw with twins, so the pictures
+    /// drawn for them (64 KB each) go with them rather than staying with every brush for the run.
+    pub fn twin(&self) -> Option<Pixels> {
+        let draw = self.0.draw.as_ref()?;
+        let most = self.0.most;
+        Some(Pixels(Arc::new(PixelCell { drawn: std::sync::OnceLock::new(), draw: Some(Arc::clone(draw)), most })))
     }
 
     /// The most pixels a side they can be drawn at: `TEXTURE_SIZE` for any but a stand-in drawn
@@ -381,42 +392,104 @@ pub enum PressureCurve {
     SpacingJitter,
 }
 
-/// A brush's own [`PressureCurve`]s, those it has.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PressureCurves(BTreeMap<PressureCurve, Curve>);
+/// Every [`PressureCurve`], in their order (as brush files list them too:
+/// [`crate::brushfile::PRESSURE_CURVES`]).
+const KINDS: [PressureCurve; 36] = {
+    use PressureCurve::*;
+    [
+        LateralJitter,
+        LinearJitter,
+        Count,
+        CountJitter,
+        SizeJitter,
+        OpacityJitter,
+        Scatter,
+        RoundnessJitterY,
+        RoundnessJitterX,
+        GrainMovement,
+        GrainScale,
+        GrainZoom,
+        GrainDepth,
+        GrainDepthJitter,
+        WetGrade,
+        WetBlur,
+        WetBlurJitter,
+        WetnessJitter,
+        Hue,
+        Saturation,
+        Brightness,
+        Secondary,
+        HueJitter,
+        SaturationJitter,
+        LightnessJitter,
+        DarknessJitter,
+        SecondaryJitter,
+        Flow,
+        Bleed,
+        Roundness,
+        Dilution,
+        Charge,
+        Attack,
+        WetPull,
+        SmudgePull,
+        SpacingJitter,
+    ]
+};
+
+/// A brush's own [`PressureCurve`]s, those it has: a place for each kind, so that the thirty or
+/// so each stamp reads are found at once (kept by kind in a tree, a brush with every curve took
+/// half as long again to make a stamp as one with none: see `tests/stamp_cost.rs`). The places
+/// are on the heap: held in the brush they took 1.4 KB of it, which every brush kept by value
+/// carried (the session's state holds two, and is moved whole as a session is made).
+#[derive(Clone, PartialEq)]
+pub struct PressureCurves(Box<[Option<Curve>; KINDS.len()]>);
+
+impl Default for PressureCurves {
+    fn default() -> PressureCurves {
+        PressureCurves(Box::new(std::array::from_fn(|_| None)))
+    }
+}
+
+impl std::fmt::Debug for PressureCurves {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
 
 impl PressureCurves {
     pub fn get(&self, kind: PressureCurve) -> Option<&Curve> {
-        self.0.get(&kind)
+        self.0.get(kind as usize).and_then(Option::as_ref)
     }
 
     /// Gives `kind` a curve, or takes its curve away.
     pub fn set(&mut self, kind: PressureCurve, curve: Option<Curve>) {
-        match curve {
-            Some(c) => self.0.insert(kind, c),
-            None => self.0.remove(&kind),
-        };
+        if let Some(place) = self.0.get_mut(kind as usize) {
+            *place = curve;
+        }
     }
 
     /// The curves a new brush has: the colour's following the pressure, straight.
     pub fn new_brush() -> PressureCurves {
-        let colour =
-            [PressureCurve::Hue, PressureCurve::Saturation, PressureCurve::Brightness, PressureCurve::Secondary];
-        PressureCurves(colour.into_iter().map(|k| (k, Curve::linear())).collect())
+        let mut curves = PressureCurves::default();
+        for k in [PressureCurve::Hue, PressureCurve::Saturation, PressureCurve::Brightness, PressureCurve::Secondary] {
+            curves.set(k, Some(Curve::linear()));
+        }
+        curves
     }
 
     /// What `kind` is scaled by at `pressure`: 1 without a curve.
     pub fn at(&self, kind: PressureCurve, pressure: f32) -> f32 {
-        self.0.get(&kind).map_or(1.0, |c| c.eval(pressure))
+        self.get(kind).map_or(1.0, |c| c.eval(pressure))
     }
 
     /// `pressure` through `kind`'s curve: as it is without one.
     pub fn through(&self, kind: PressureCurve, pressure: f32) -> f32 {
-        self.0.get(&kind).map_or(pressure, |c| c.eval(pressure))
+        self.get(kind).map_or(pressure, |c| c.eval(pressure))
     }
 
+    /// The curves it has, by kind in their order.
     pub fn iter(&self) -> impl Iterator<Item = (PressureCurve, &Curve)> {
-        self.0.iter().map(|(k, c)| (*k, c))
+        KINDS.iter().zip(self.0.iter()).filter_map(|(k, c)| c.as_ref().map(|c| (*k, c)))
     }
 }
 
@@ -979,6 +1052,15 @@ impl Brush {
         let stock = self.stock.grain.as_ref().map(|s| crate::textures::stock_key(&s.name));
         let stock = stock.or_else(|| self.grain.source.as_ref().and_then(|s| s.stand_in_for));
         let (Some(stock), Some(index)) = (stock, self.grain.image) else { return 1.0 };
+        // a grain drawn from the stock image's measurements (its spectrum or its marks): at that
+        // image's own proportions, as a pattern drawn to them is (fixed to the canvas, as wide as it
+        // times the file's scale over root two; moving, read as the image is stamp by stamp)
+        if let Some(width) = crate::textures::measured_stand_in_width(stock) {
+            if self.grain.mode == GrainMode::Moving {
+                return 1.0;
+            }
+            return width * self.grain.file_scale() / std::f32::consts::SQRT_2 / self.grain.scale.max(1e-3);
+        }
         // a paper or a wash drawn by the stock image's own octaves of noise: a share of that image,
         // fixed to the canvas as wide as it times the file's scale over root two (as a brush
         // file's own image is), moving read as the image is stamp by stamp
@@ -1070,6 +1152,96 @@ impl Brush {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::Vec2;
+
+    /// Every kind of pressure curve is listed once, in its order, so each has a place of its own
+    /// and they are gone through as their order goes: the kinds brush files keep, all of them.
+    #[test]
+    fn every_pressure_curve_kind_is_listed_in_its_order() {
+        for (i, kind) in KINDS.iter().enumerate() {
+            assert_eq!(*kind as usize, i, "{kind:?}");
+        }
+        assert!(KINDS.windows(2).all(|w| w[0] < w[1]));
+        let in_files: Vec<PressureCurve> = crate::brushfile::PRESSURE_CURVES.iter().map(|(k, _)| *k).collect();
+        assert_eq!(in_files, KINDS);
+    }
+
+    /// A brush's pressure curves, kept a place for each kind, answer as a map of them by kind
+    /// would (as they were kept before): what each kind has, what it scales by and lets through
+    /// at any pressure, those it has in their order, how they compare and print, as curves are
+    /// given and taken away in any order.
+    #[test]
+    fn a_brush_s_pressure_curves_answer_as_a_map_of_them_by_kind() {
+        let curve = |k: usize| Curve::new(&[Vec2::new(0.0, 0.1 * (k % 7) as f32), Vec2::new(1.0, 1.0)]);
+        let mut curves = PressureCurves::default();
+        let mut model: BTreeMap<PressureCurve, Curve> = BTreeMap::new();
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for step in 0..400 {
+            let kind = KINDS[next() as usize % KINDS.len()];
+            if next() % 3 == 0 {
+                curves.set(kind, None);
+                model.remove(&kind);
+            } else {
+                curves.set(kind, Some(curve(step)));
+                model.insert(kind, curve(step));
+            }
+            for k in KINDS {
+                assert_eq!(curves.get(k), model.get(&k), "{k:?}");
+                for p in [0.0, 0.13, 0.5, 0.77, 1.0, -1.0, 2.0, f32::NAN] {
+                    let at = model.get(&k).map_or(1.0, |c| c.eval(p));
+                    let through = model.get(&k).map_or(p, |c| c.eval(p));
+                    assert_eq!(curves.at(k, p).to_bits(), at.to_bits(), "{k:?} at {p}");
+                    assert_eq!(curves.through(k, p).to_bits(), through.to_bits(), "{k:?} through {p}");
+                }
+            }
+            let listed: Vec<(PressureCurve, &Curve)> = curves.iter().collect();
+            let modelled: Vec<(PressureCurve, &Curve)> = model.iter().map(|(k, c)| (*k, c)).collect();
+            assert_eq!(listed, modelled);
+            assert_eq!(format!("{curves:?}"), format!("{model:?}"));
+        }
+        let copy = curves.clone();
+        assert_eq!(copy, curves);
+        curves.set(PressureCurve::Flow, Some(curve(3)));
+        curves.set(PressureCurve::Flow, None);
+        assert_eq!(copy == curves, copy.iter().eq(curves.iter()));
+        assert_eq!(PressureCurves::default(), PressureCurves::default());
+        let new: Vec<PressureCurve> = PressureCurves::new_brush().iter().map(|(k, _)| k).collect();
+        use PressureCurve::*;
+        assert_eq!(new, [Hue, Saturation, Brightness, Secondary]);
+    }
+
+    /// A stand-in's twin draws the same picture, held apart: drawing it leaves the stand-in
+    /// undrawn, and its pixels go once the twin does; a picture of the user's own has none
+    /// (nothing to draw it again from).
+    #[test]
+    fn a_stand_in_s_twin_draws_the_same_picture_held_apart() {
+        let draws = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = Arc::clone(&draws);
+        let pixels = Pixels::later(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some((0..TEXTURE_SIZE * TEXTURE_SIZE).map(|i| (i % 251) as u8).collect())
+        });
+        let twin = pixels.twin().expect("a twin");
+        assert!(!Pixels::same(&twin, &pixels));
+        assert_eq!(twin[TEXTURE_SIZE + 3], ((TEXTURE_SIZE + 3) % 251) as u8, "the same picture");
+        assert!(twin.is_drawn() && !pixels.is_drawn(), "drawn apart");
+        assert_eq!(draws.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(twin.most_side(), TEXTURE_SIZE);
+        // let go of: its pixels go with it
+        let weak = Arc::downgrade(&twin.shared());
+        drop(twin);
+        assert!(weak.upgrade().is_none(), "the twin's pixels let go");
+        // a drawn one's twin draws again; the user's own picture has none
+        assert_eq!(pixels.shared().len(), TEXTURE_SIZE * TEXTURE_SIZE);
+        assert!(pixels.twin().is_some_and(|t| !t.is_drawn()));
+        assert!(Pixels::drawn(Arc::new(vec![7; TEXTURE_SIZE * TEXTURE_SIZE])).twin().is_none());
+    }
 
     #[test]
     fn a_second_s_grain_goes_on_stamp_by_stamp() {
@@ -1121,8 +1293,33 @@ mod tests {
 
     #[test]
     fn a_paper_drawn_by_its_octaves_is_tiled_as_a_share_of_the_stock_image() {
-        // a quarter of the paper (2048 pixels wide) at a file scale of 0.6728: fixed to the canvas
-        // 2048 x 0.6728 / root two / 4
+        // a quarter of a paper whose octaves were measured (and its spectrum not), at a file scale
+        // of 0.6728: fixed to the canvas its width x 0.6728 / root two / 4
+        let (key, width) = crate::stock_tones::STOCK_GRAIN_OCTAVES
+            .iter()
+            .map(|&(key, [width, ..])| (key, f32::from(width)))
+            .find(|&(key, _)| crate::textures::measured_stand_in_width(key).is_none())
+            .unwrap();
+        let mut b = Brush::round_pen();
+        b.grain = Grain {
+            mode: GrainMode::Texturized,
+            scale: crate::studio::MAX_GRAIN_SCALE * (0.6728f32 / 16.0).sqrt(),
+            image: Some(crate::textures::grain::SHEET),
+            source: Some(Source::new(vec![9; TEXTURE_SIZE * TEXTURE_SIZE]).unwrap().standing_in_for(key)),
+            ..Grain::default()
+        };
+        let tile = width * 0.6728 / std::f32::consts::SQRT_2 / 4.0;
+        assert!((b.grain_tile() - tile).abs() < 0.5, "{} {tile}", b.grain_tile());
+        // moving, a quarter of the moving grain's own tile
+        b.grain.mode = GrainMode::Moving;
+        assert!((b.grain_tile() - b.grain.scale / 4.0).abs() < 1e-3, "{}", b.grain_tile());
+    }
+
+    /// A stock grain drawn from its measured spectrum (or its marks) is tiled at the stock image's
+    /// own proportions: fixed to the canvas as wide as it times the file's scale over root two (a
+    /// 2048 paper at a file scale of 0.6728); moving, at the moving grain's own tile.
+    #[test]
+    fn a_grain_drawn_from_its_measurements_is_tiled_as_the_stock_image() {
         let mut b = Brush::round_pen();
         b.grain = Grain {
             mode: GrainMode::Texturized,
@@ -1131,11 +1328,12 @@ mod tests {
             ..Grain::default()
         };
         b.stock.grain = Some(StockImage { name: "Wax-Crayon-Paper.jpg".into(), inverted: false });
-        let tile = 2048.0 * 0.6728 / std::f32::consts::SQRT_2 / 4.0;
+        let width = crate::textures::measured_stand_in_width(crate::textures::stock_key("Wax-Crayon-Paper.jpg"));
+        assert_eq!(width, Some(2048.0));
+        let tile = 2048.0 * 0.6728 / std::f32::consts::SQRT_2;
         assert!((b.grain_tile() - tile).abs() < 0.5, "{} {tile}", b.grain_tile());
-        // moving, a quarter of the moving grain's own tile
         b.grain.mode = GrainMode::Moving;
-        assert!((b.grain_tile() - b.grain.scale / 4.0).abs() < 1e-3, "{}", b.grain_tile());
+        assert!((b.grain_tile() - b.grain.scale).abs() < 1e-3, "{}", b.grain_tile());
     }
 
     #[test]

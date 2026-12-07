@@ -79,7 +79,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -188,17 +190,22 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
     var titleMenu by remember { mutableStateOf(false) }
     // the + offering plugins' kinds of layer beside a plain one
     var addMenu by remember { mutableStateOf(false) }
+    // the filter layers' list the +'s Filter Layer opens
+    var filterList by remember { mutableStateOf(false) }
     var deletingChosen by remember { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     var dragId by remember { mutableStateOf<ULong?>(null) }
-    var dragOffset by remember { mutableFloatStateOf(0f) }
+    // where the dragged rows were as the drag began, and how far the finger and the list have gone
+    // since: the rows follow the finger, whatever place the list lays them in
+    var drag by remember { mutableStateOf<RowDrag?>(null) }
     // the rows that go with the dragged one (its mask, a group's layers)
     var dragUnit by remember { mutableStateOf(emptySet<ULong>()) }
-    // where the dragged row lands if let go now, and the row it has been held over long enough to
-    // go onto it (its thumbnail outlined)
+    // the drag as the shared core follows it: where the dragged row lands if let go now (held onto
+    // a row, its thumbnail outlined), and how far each other row stands aside to show it
+    val rowDragging = remember { arrayOfNulls<io.github.artcraftandroid.procraft.core.RowDragging>(1) }
     var dropAt by remember { mutableStateOf<RowDrop?>(null) }
-    var heldOver by remember { mutableStateOf<ULong?>(null) }
+    var asides by remember { mutableStateOf(emptyMap<ULong, Float>()) }
     // where each row is in the window: for dropping a dragged row and placing the options
     val rows = remember { mutableMapOf<ULong, Rect>() }
     // where layers held out of a panel drop: on its rows, within its box
@@ -233,18 +240,23 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                     LayersTitleMenu(titleMenu, vm, onDismiss = { titleMenu = false }, onShare = {
                         scope.launch {
                             val files = vm.chosenLayerFiles()
-                            if (files.isNotEmpty()) shareFiles(context, files, "image/png")
+                            if (files.isNotEmpty()) offerToShare(vm, context, files, "image/png")
                         }
                     }, onDelete = { deletingChosen = true })
                 },
             ) {
                 val kinds = vm.layerKinds()
+                val filters = vm.layerFilters()
+                val asks = kinds.isNotEmpty() || filters.isNotEmpty()
                 Box(
-                    Modifier.padding(top = 12.dp).size(40.dp, 41.dp).clickable { if (kinds.isEmpty()) vm.addLayer() else addMenu = true },
+                    Modifier.padding(top = 12.dp).size(40.dp, 41.dp).clickable { if (!asks) vm.addLayer() else addMenu = true },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(PcIcons.PlusMedium, contentDescription = "New layer", tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(41.dp))
-                    NewLayerMenu(addMenu && kinds.isNotEmpty(), kinds, vm, onDismiss = { addMenu = false })
+                    NewLayerMenu(addMenu && asks, kinds, filters.isNotEmpty(), vm, onDismiss = { addMenu = false }, onFilters = { filterList = true })
+                }
+                if (filterList) {
+                    FilterLayerList(filters, onPick = { filterList = false; vm.addFilterLayer(it) }, onClose = { filterList = false })
                 }
             }
             // hanging from its button, its grabber tears it off into a window of its own, while a plugin lets it
@@ -273,26 +285,18 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
         LaunchedEffect(dragId) {
             val id = dragId ?: return@LaunchedEffect
             var last = androidx.compose.runtime.withFrameNanos { it }
-            // the row under the dragged one's middle, and since when
-            var over: ULong? = null
-            var overSince = last
-            // placed again only when it moves or a hold comes due
-            var placedFor: Pair<Float, ULong?>? = null
             while (true) {
                 val now = androidx.compose.runtime.withFrameNanos { it }
                 val seconds = (now - last) / 1e9f
                 last = now
-                val y = (rows[id] ?: continue).center.y + dragOffset
-                // held over one row a moment, it goes onto it when let go
-                val under = rows.entries.firstOrNull { (k, r) -> k !in dragUnit && y >= r.top && y < r.bottom }?.key
-                if (under != over) {
-                    over = under
-                    overSince = now
-                }
-                heldOver = over.takeIf { (now - overSince) / 1e9f >= vm.rowHoldSeconds }
-                if (placedFor != y to heldOver) {
-                    placedFor = y to heldOver
-                    dropAt = vm.rowDrop(id, rows, y, heldOver)
+                val d = drag?.takeIf { it.id == id } ?: continue
+                // under the finger, wherever the list lays the row
+                val y = d.middle()
+                // where it lands, by the rows where they show (the gap open); kept still over one a
+                // moment, it goes onto it
+                rowDragging[0]?.moved(vm.shownRows(d.rowsNow(rows)), rowGap, y, now / 1e9)?.let { step ->
+                    dropAt = step.place
+                    asides = step.aside.associate { it.id to it.by }
                 }
                 val box = listBox[0]
                 val towards = when {
@@ -300,7 +304,10 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                     y > box.bottom - dragEdge -> (y - box.bottom + dragEdge) / dragEdge
                     else -> 0f
                 }.coerceIn(-1f, 1f)
-                if (towards != 0f) dragOffset += list.scrollBy(towards * dragScroll * seconds)
+                if (towards != 0f) {
+                    val scrolled = list.scrollBy(towards * dragScroll * seconds)
+                    drag = drag?.takeIf { it.id == id }?.scrolledBy(scrolled)
+                }
             }
         }
         // two rows being pinched, each following its finger part of the way
@@ -319,6 +326,8 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
             state = list,
             verticalArrangement = Arrangement.spacedBy(RowGap),
             contentPadding = PaddingValues(bottom = 12.dp),
+            flingBehavior = rememberScrollFling(),
+            overscrollEffect = rememberScrollEdges(),
         ) {
             // a closed group's layers are left out
             val shown = vm.layers.filter { !vm.hidden(it) }
@@ -329,15 +338,32 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                 // scrolled out of the list as it is dragged, the row stays, its gesture going on
                 val pinnable = androidx.compose.ui.layout.LocalPinnableContainer.current
                 val pinned = remember { arrayOfNulls<androidx.compose.ui.layout.PinnableContainer.PinnedHandle>(1) }
+                // standing aside to open the gap where the dragged rows land
                 val aside by androidx.compose.animation.core.animateFloatAsState(
-                    remember(l.id) { androidx.compose.runtime.derivedStateOf { if (dragId == null) 0f else makingWay(l.id, dragUnit, dropAt, rows, rowGap) } }.value,
+                    if (dragId == null || dragging) 0f else asides[l.id] ?: 0f,
                     Motion.rowFade(),
                 )
                 Column(
                     Modifier.animateItem(Motion.rowFade(), if (dragging || blendAt >= 0) null else Motion.rowMove(), Motion.rowFade())
                         .onGloballyPositioned { rows[l.id] = it.boundsInWindow() }
-                        .zIndex(if (dragging) 1f else squeeze?.above(l.id) ?: 0f).graphicsLayer {
-                            translationY = if (dragging) dragOffset else (squeeze?.offset(l.id) ?: 0f) + aside
+                        .zIndex(if (dragging) 1f else squeeze?.above(l.id) ?: 0f)
+                        // dragged, drawn under the finger from wherever the list lays it (scrolled
+                        // away, it lays the row beside the rows it shows, not where it belongs)
+                        .layout { measurable, constraints ->
+                            val placeable = measurable.measure(constraints)
+                            layout(placeable.width, placeable.height) {
+                                // (read only by the dragged rows: the others aren't placed again as it moves)
+                                val d = if (dragging) drag else null
+                                if (d != null) {
+                                    val shift = coordinates?.positionInWindow()?.let { d.shift(l.id, it.y) } ?: (d.moved + d.scrolled)
+                                    placeable.placeWithLayer(0, 0) { translationY = shift }
+                                } else {
+                                    placeable.place(0, 0)
+                                }
+                            }
+                        }
+                        .graphicsLayer {
+                            translationY = if (dragging) 0f else (squeeze?.offset(l.id) ?: 0f) + aside
                             alpha = if (blendAt in 0 until index) belowShown else 1f
                         }
                         .twoFingers(
@@ -355,43 +381,53 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                             if (l.kind == LayerType.MASK) return@pointerInput
                             detectDragGesturesAfterLongPress(
                                 onDragStart = {
+                                    val unit = vm.movingWith(l) + l.id
                                     dragId = l.id
-                                    dragOffset = 0f
-                                    dragUnit = vm.movingWith(l) + l.id
+                                    drag = RowDrag(l.id, unit.mapNotNull { k -> rows[k]?.let { k to it } }.toMap())
+                                    dragUnit = unit
+                                    rowDragging[0]?.close()
+                                    rowDragging[0] = vm.dragRows(l.id)
                                     dropAt = null
-                                    heldOver = null
+                                    asides = emptyMap()
                                     swiped = null
                                     pinned[0] = pinnable?.pin()
                                 },
                                 onDrag = { change, amount ->
                                     change.consume()
-                                    dragOffset += amount.y
+                                    drag = drag?.takeIf { it.id == l.id }?.movedBy(amount.y)
                                     // dragged out past the panel's side, the row (with what goes with it) is
                                     // lifted out, held by the finger from then on wherever it goes
                                     val at = vm.fingersAt[change.id]
                                     val box = vm.layersBox
                                     if (at != null && box != null && (at.x < box.left - liftReach || at.x > box.right + liftReach)) {
-                                        val corner = (rows[l.id]?.topLeft ?: at) + Offset(0f, dragOffset)
-                                        vm.liftLayers(l, change.id, at, corner)
+                                        vm.liftLayers(l, change.id, at, drag?.corner() ?: at)
                                     }
                                 },
                                 onDragEnd = {
-                                    // where its middle came to rest, placed as the core places it
-                                    rows[l.id]?.let { vm.dropRow(l, vm.rowDrop(l.id, rows, it.center.y + dragOffset, heldOver)) }
+                                    // where its middle came to rest under the finger, placed as the core places it,
+                                    // by the other rows where they are and its own where its place is now
+                                    drag?.takeIf { it.id == l.id }?.let { d ->
+                                        val at = System.nanoTime() / 1e9
+                                        rowDragging[0]?.moved(vm.shownRows(d.rowsNow(rows)), rowGap, d.middle(), at)?.let { vm.dropRow(l, it.place) }
+                                    }
                                     dragId = null
-                                    dragOffset = 0f
+                                    drag = null
                                     dragUnit = emptySet()
+                                    rowDragging[0]?.close()
+                                    rowDragging[0] = null
                                     dropAt = null
-                                    heldOver = null
+                                    asides = emptyMap()
                                     pinned[0]?.release()
                                     pinned[0] = null
                                 },
                                 onDragCancel = {
                                     dragId = null
-                                    dragOffset = 0f
+                                    drag = null
                                     dragUnit = emptySet()
+                                    rowDragging[0]?.close()
+                                    rowDragging[0] = null
                                     dropAt = null
-                                    heldOver = null
+                                    asides = emptyMap()
                                     pinned[0]?.release()
                                     pinned[0] = null
                                 },
@@ -603,9 +639,19 @@ private fun LayersTitleMenu(open: Boolean, vm: CanvasViewModel, onDismiss: () ->
     }
 }
 
-/** The + with plugins' kinds of layer on: a plain layer, or one of each kind, named as the plugin names it. */
+/**
+ * The + with plugins' kinds of layer on: a plain layer, or one of each kind, named as the plugin names it; with
+ * filter layers offered ([filters]), a Filter Layer that lists them ([onFilters]).
+ */
 @Composable
-private fun NewLayerMenu(open: Boolean, kinds: List<io.github.artcraftandroid.procraft.core.PluginKind>, vm: CanvasViewModel, onDismiss: () -> Unit) {
+private fun NewLayerMenu(
+    open: Boolean,
+    kinds: List<io.github.artcraftandroid.procraft.core.PluginKind>,
+    filters: Boolean,
+    vm: CanvasViewModel,
+    onDismiss: () -> Unit,
+    onFilters: () -> Unit,
+) {
     LibraryMenu(
         open,
         androidx.compose.ui.graphics.TransformOrigin(1f, 0f),
@@ -628,6 +674,16 @@ private fun NewLayerMenu(open: Boolean, kinds: List<io.github.artcraftandroid.pr
                 androidx.compose.foundation.Canvas(Modifier.size(MenuBadgeWidth, MenuBadgeHeight)) { badgeDrawing(badge, ink, MenuBadgeLine.toPx()) }
             }
         }
+        if (filters) {
+            val badge = remember { io.github.artcraftandroid.procraft.core.filterLayerBadge() }
+            val ink = Pc.MenuInk
+            MenuItem("Filter Layer", ink, null, onClick = {
+                onDismiss()
+                onFilters()
+            }) {
+                androidx.compose.foundation.Canvas(Modifier.size(MenuBadgeWidth, MenuBadgeHeight)) { badgeDrawing(badge, ink, MenuBadgeLine.toPx()) }
+            }
+        }
     }
 }
 
@@ -635,32 +691,6 @@ private fun NewLayerMenu(open: Boolean, kinds: List<io.github.artcraftandroid.pr
 private val MenuBadgeWidth = 28.8.dp
 private val MenuBadgeHeight = 22.4.dp
 private val MenuBadgeLine = 2.4.dp
-
-/**
- * How far row [id] stands aside while the rows of [unit] are dragged: the rows between where they
- * were and where they land ([place]) take the room they left, so the gap shows where they will
- * land; held onto a row ([RowDrop.Onto]), or over their own place, none moves.
- */
-internal fun makingWay(id: ULong, unit: Set<ULong>, place: RowDrop?, rows: Map<ULong, Rect>, gap: Float): Float {
-    if (id in unit) return 0f
-    val row = rows[id] ?: return 0f
-    val moved = unit.mapNotNull { rows[it] }
-    if (moved.isEmpty()) return 0f
-    val (top, bottom) = moved.minOf { it.top } to moved.maxOf { it.bottom }
-    val room = bottom - top + gap
-    // the line between the rows they land between
-    val slot = when (place) {
-        is RowDrop.Above -> rows[place.target]?.top ?: return 0f
-        is RowDrop.Below -> rows[place.target]?.bottom ?: return 0f
-        is RowDrop.Bottom -> Float.POSITIVE_INFINITY
-        else -> return 0f
-    }
-    return when {
-        row.bottom <= top && row.top >= slot -> room
-        row.top >= bottom && row.bottom <= slot -> -room
-        else -> 0f
-    }
-}
 
 /**
  * A row that slides left to show Lock, Duplicate (not for a mask) and Delete, or a little right to
@@ -683,10 +713,20 @@ private fun SwipeRow(
     val offset = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(open, reach) { offset.animateTo(if (open) -reach else 0f, Motion.swipeSettle()) }
+    var width by remember { mutableIntStateOf(0) }
+    // the buttons show only where the row has slid off them, sliding in from the right (they
+    // showed whole through its clear row, Delete first, as soon as it moved)
+    val slid = { swipeShownAt(offset.value, false) }
     // the list only clips top and bottom; a slid row stops at its edge
-    Box(Modifier.clipToBounds()) {
-        if (offset.value < 0f) {
-            Row(Modifier.matchParentSize(), horizontalArrangement = Arrangement.spacedBy(SwipeGap, Alignment.End)) {
+    Box(Modifier.clipToBounds().onSizeChanged { width = it.width }) {
+        if (swipeButtonsFrom(slid(), width) != null) {
+            Row(
+                Modifier.matchParentSize().drawWithContent {
+                    val from = swipeButtonsFrom(slid(), size.width.roundToInt()) ?: return@drawWithContent
+                    clipRect(left = from.toFloat()) { this@drawWithContent.drawContent() }
+                },
+                horizontalArrangement = Arrangement.spacedBy(SwipeGap, Alignment.End),
+            ) {
                 SwipeAction(if (l.locked) "Unlock" else "Lock", SwipeFill, SwipeInk) {
                     vm.toggleLocked(l)
                     onOpen(false)
@@ -706,7 +746,10 @@ private fun SwipeRow(
         Box(
             Modifier.offset { IntOffset(offset.value.roundToInt(), 0) }.pointerInput(l.id, open, enabled, reach) {
                 if (!enabled) return@pointerInput
+                // where the row lay as the drag began
+                var start = 0f
                 detectHorizontalDragGestures(
+                    onDragStart = { start = offset.value },
                     onHorizontalDrag = { change, amount ->
                         change.consume()
                         // closed, it goes right as far as picking takes
@@ -718,7 +761,8 @@ private fun SwipeRow(
                             scope.launch { offset.animateTo(0f, Motion.swipeSettle()) }
                             return@detectHorizontalDragGestures
                         }
-                        val opened = offset.value < -reach / 2f
+                        val moved = layerSwipeMoved(offset.value, start, viewConfiguration.touchSlop, density)
+                        val opened = io.github.artcraftandroid.procraft.core.layerRowOpens(moved, open)
                         if (opened == open) scope.launch { offset.animateTo(if (open) -reach else 0f, Motion.swipeSettle()) } else onOpen(opened)
                     },
                     onDragCancel = { scope.launch { offset.animateTo(if (open) -reach else 0f, Motion.swipeSettle()) } },
@@ -726,6 +770,16 @@ private fun SwipeRow(
             },
         ) { content() }
     }
+}
+
+/**
+ * How far (points, left negative) the finger went across a layer's row that lay at [start] and slid to [at]
+ * (pixels, [density] a point): the drag's moves leave out its touch slop ([slop] pixels), added back here, so the
+ * core's slight swipe (`layerRowOpens`) is the finger's whole way.
+ */
+internal fun layerSwipeMoved(at: Float, start: Float, slop: Float, density: Float): Float {
+    val slid = at - start
+    return (slid + Math.copySign(slop, slid)) / density
 }
 
 @Composable
@@ -1250,6 +1304,7 @@ private fun BlendEditor(vm: CanvasViewModel, l: LayerInfo, open: Boolean) {
                 contentPadding = PaddingValues(top = before, bottom = after),
                 flingBehavior = fling,
                 userScrollEnabled = !tapping,
+                overscrollEffect = rememberScrollEdges(),
             ) {
                 itemsIndexed(modes) { i, m ->
                     Box(
@@ -1385,6 +1440,7 @@ private fun LayerOptions(open: Boolean, vm: CanvasViewModel, l: LayerInfo, rowY:
                         LayerOption.INVERT -> { { vm.invertLayer(l) } }
                         LayerOption.REFERENCE -> { { vm.toggleReference(l) } }
                         LayerOption.EDIT_TEXT -> { { vm.editText(l) } }
+                        LayerOption.FILTER_SETTINGS -> { { vm.startFilterLayerSettings(l) } }
                         LayerOption.RASTERIZE -> { { vm.rasterize(l) } }
                         LayerOption.RECOLOUR -> { { vm.restyleStrokes(l, colour = true) } }
                         LayerOption.APPLY_BRUSH -> { { vm.restyleStrokes(l, colour = false) } }

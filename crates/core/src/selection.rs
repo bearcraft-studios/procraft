@@ -39,6 +39,16 @@ pub enum SelectionDisplay {
 /// Points around an ellipse drawn as a polygon.
 const ELLIPSE_POINTS: usize = 128;
 
+/// A kept selection deleted: the undo step that deleted it, where it was in the list, and it.
+pub(crate) struct SavedSelectionStep {
+    step: u64,
+    index: usize,
+    mask: Mask,
+}
+
+/// How many deleted kept selections can come back by undo (the oldest go first).
+const MOST_SAVED_SELECTION_STEPS: usize = 64;
+
 /// While a colour selection's threshold is dragged: the layer it goes by (the current one, or
 /// the reference layer when another is it), read once as the drag began at the artwork's
 /// `revision` then, and measured from where it began.
@@ -50,8 +60,23 @@ pub(crate) struct ColourSource {
 }
 
 impl State {
+    /// Undo or redo moved the canvas from `before` (the steps undo and redo would take then): a
+    /// kept selection that step deleted comes back where it was, or goes again.
+    pub(crate) fn follow_saved_selection_step(&mut self, before: (Option<u64>, Option<u64>)) {
+        let Some((step, undone)) = self.canvas.as_ref().and_then(|c| crate::scene3d::stepped(before, c)) else {
+            return;
+        };
+        let Some(found) = self.saved_selection_steps.iter().find(|s| s.step == step) else { return };
+        if undone {
+            let at = found.index.min(self.saved_selections.len());
+            self.saved_selections.insert(at, found.mask.clone());
+        } else if found.index < self.saved_selections.len() {
+            self.saved_selections.remove(found.index);
+        }
+    }
+
     /// Shows the selection on the canvas (or none when nothing is selected).
-    fn show_selection(&mut self) {
+    pub(crate) fn show_selection(&mut self) {
         let mask = self.selection.as_ref().filter(|m| !m.is_empty());
         if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
             canvas.set_selection(gpu, mask.map(|m| m.data.as_slice()));
@@ -69,8 +94,19 @@ impl State {
         if self.selection.as_ref().is_some_and(Mask::is_empty) {
             self.selection = None;
         }
+        if self.selection.is_none() {
+            self.settle_shapes();
+        }
         if self.selection == before {
             return;
+        }
+        if self.selection.is_some() {
+            self.last_selection.clone_from(&self.selection);
+        }
+        if self.selection.is_none() {
+            crate::trail::note(crate::trail::Act::SelectionCleared, [0; 3]);
+        } else {
+            crate::trail::note_named(crate::trail::Act::Selection, crate::trail::Name::step(name), [0; 3]);
         }
         let coverage = self.selection.as_ref().map(|m| m.data.as_slice());
         if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
@@ -149,12 +185,12 @@ impl State {
         self.finish_stroke();
         self.settle();
         self.flush();
-        let steps = |st: &State| st.canvas.as_ref().map_or(0, procraft_gpu::Canvas::steps_made);
+        let steps = |st: &State| st.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
         let before = steps(self);
         if !self.fill_selected() {
             return false;
         }
-        let made = self.canvas.as_ref().and_then(procraft_gpu::Canvas::undo_step).filter(|_| steps(self) > before);
+        let made = self.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step).filter(|_| steps(self) > before);
         self.drop_selection_with_step(made);
         true
     }
@@ -166,6 +202,7 @@ impl State {
         self.settle();
         let Some(before) = self.selection.take() else { return };
         self.feather_base = None;
+        self.settle_shapes();
         let folded = match (made, self.canvas.as_mut(), self.gpu.as_ref()) {
             (Some(made), Some(canvas), Some(gpu)) => {
                 canvas.change_selection_with_step(gpu, &mut self.doc, None, Some(before.data.clone()), made)
@@ -179,9 +216,44 @@ impl State {
         }
     }
 
+    /// The freehand shapes not yet settled are settled as they joined: their paths, shown dashed
+    /// while the selection tool is open, go. True if there were any.
+    pub(crate) fn settle_shapes(&mut self) -> bool {
+        self.selection_pending = None;
+        !std::mem::take(&mut self.selection_outlines).is_empty()
+    }
+
+    /// `shape` joined to `selection` as `how` says.
+    fn joined(selection: Option<Mask>, shape: &Mask, how: SelectionJoin) -> Option<Mask> {
+        match (selection, how) {
+            (Some(mut m), _) => {
+                m.combine(shape, how.into());
+                Some(m)
+            }
+            (None, SelectionJoin::Add) => Some(shape.clone()),
+            (None, SelectionJoin::Remove) => None,
+        }
+    }
+
+    /// The name of the undo step that joins a shape `how` to a selection, there `before` or not;
+    /// `fresh` when it makes a new one.
+    fn join_name(how: SelectionJoin, before: bool, fresh: &str) -> &str {
+        match (how, before) {
+            (SelectionJoin::Remove, _) => "subtract from selection",
+            (SelectionJoin::Add, true) => "add to selection",
+            (SelectionJoin::Add, false) => fresh,
+        }
+    }
+
     /// Joins `shape` to the selection; `record` makes it an undo step (otherwise it is only shown,
     /// as while a colour threshold is dragged).
     pub(crate) fn join(&mut self, shape: Mask, how: SelectionJoin, record: bool) {
+        self.join_as(shape, how, record.then_some("draw selection"));
+    }
+
+    /// Joins `shape` to the selection as an undo step called `fresh` when it makes a new
+    /// selection (named for adding or subtracting otherwise); none: only shown.
+    pub(crate) fn join_as(&mut self, shape: Mask, how: SelectionJoin, fresh: Option<&str>) {
         self.feather_base = None;
         let before = self.selection.clone();
         match (self.selection.as_mut(), how) {
@@ -189,12 +261,8 @@ impl State {
             (None, SelectionJoin::Add) => self.selection = Some(shape),
             (None, SelectionJoin::Remove) => {}
         }
-        if record {
-            let name = match (how, before.is_some()) {
-                (SelectionJoin::Remove, _) => "subtract from selection",
-                (SelectionJoin::Add, true) => "add to selection",
-                (SelectionJoin::Add, false) => "draw selection",
-            };
+        if let Some(fresh) = fresh {
+            let name = Self::join_name(how, before.is_some(), fresh);
             self.record_selection(before, name);
         } else {
             self.show_selection();
@@ -226,6 +294,8 @@ impl State {
         self.selection =
             self.canvas.as_ref().and_then(|c| c.selection()).map(|c| Mask { width: w, height: h, data: c.to_vec() });
         self.feather_base = None;
+        // the shapes' paths no longer go with what is selected
+        self.settle_shapes();
     }
 
     /// The canvas pixel under window point (`x`, `y`), if there is one: through the view, or on a
@@ -263,13 +333,20 @@ impl CanvasSession {
         } else {
             vec![a, Vec2::new(b.x, a.y), b, Vec2::new(a.x, b.y)]
         };
-        self.select_window_polygon(&window, join);
+        self.select_window_polygon(&window, join, "draw selection", false);
     }
 
     /// The polygon through window points `points` (x, y pairs) joins the selection.
     pub fn select_polygon(&self, points: Vec<f32>, join: SelectionJoin) {
         let window: Vec<Vec2> = points.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
-        self.select_window_polygon(&window, join);
+        self.select_window_polygon(&window, join, "draw selection", true);
+    }
+
+    /// The freehand path closed through window points `points` joins the selection: as
+    /// [`Self::select_polygon`], its step called "close selection" when it makes a new one.
+    pub(crate) fn close_polygon(&self, points: Vec<f32>, join: SelectionJoin) {
+        let window: Vec<Vec2> = points.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
+        self.select_window_polygon(&window, join, "close selection", true);
     }
 
     /// Selects by colour: the pixels of the current layer (or of the reference layer, when another
@@ -351,6 +428,8 @@ impl CanvasSession {
         let before = st.selection.clone();
         let mut m = st.selection.take().unwrap_or_else(|| Mask::empty(w, h));
         st.feather_base = None;
+        // the shapes waiting are settled first, as they joined
+        st.settle_shapes();
         m.invert();
         st.selection = Some(m);
         st.record_selection(before, "invert");
@@ -366,8 +445,11 @@ impl CanvasSession {
         let (base, mut room) = {
             let mut guard = self.shared.lock();
             let st = &mut *guard;
-            // the selection as it was before the first, kept once
+            // the selection as it was before the first, kept once (the shapes waiting settled)
             if st.feather_base.is_none() {
+                if st.settle_shapes() {
+                    self.shared.frame(st);
+                }
                 st.feather_base = st.selection.clone().map(|m| (m, Vec::new()));
             }
             let Some((base, room)) = st.feather_base.as_mut() else { return };
@@ -380,14 +462,26 @@ impl CanvasSession {
         let Some((_, kept)) = st.feather_base.as_mut().filter(|(now, _)| *now == base) else { return };
         *kept = room;
         st.selection = Some(m);
+        // while the slider is held, the line where it now fades out to a tenth shows
+        st.feather_edge = true;
         st.show_selection();
         self.shared.frame(st);
+    }
+
+    /// The feather's slider let go of: the line where the selection fades out goes.
+    pub fn select_feather_let_go(&self) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if std::mem::take(&mut st.feather_edge) {
+            self.shared.frame(st);
+        }
     }
 
     /// The feather popover closed: its feathering becomes one undo step.
     pub fn select_feather_done(&self) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        st.feather_edge = false;
         if let Some((base, _)) = st.feather_base.take() {
             st.record_selection(Some(base), "feather");
             self.shared.frame(st);
@@ -408,9 +502,69 @@ impl CanvasSession {
         self.shared.lock().selection.is_some()
     }
 
+    /// The paths of the freehand shapes joined to the selection and not yet settled, each closed
+    /// (canvas pixels, x and y in turn), to show dashed over the canvas while the selection tool
+    /// is open: gone once they are settled (see [`CanvasSession::settle_selection_shapes`]), as
+    /// the tool closes, the selection goes or is loaded, or a step is undone or redone.
+    pub fn selection_outlines(&self) -> Vec<Vec<f32>> {
+        let st = self.shared.lock();
+        st.selection_outlines.iter().map(|path| path.iter().flat_map(|p| [p.x, p.y]).collect()).collect()
+    }
+
+    /// Add or Remove tapped in the selection tool (`join`), or another way of selecting chosen
+    /// (the join as it is): the freehand shapes not yet settled are joined to the selection that
+    /// way, as one undo step if they had joined the other way, and their dashed paths go. True if
+    /// the selection or the paths changed.
+    pub fn settle_selection_shapes(&self, join: SelectionJoin) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let pending = st.selection_pending.take();
+        let paths = std::mem::take(&mut st.selection_outlines);
+        if paths.is_empty() {
+            return false;
+        }
+        if let Some((before, _)) = pending.filter(|(_, joined)| *joined != join) {
+            let (w, h) = (st.doc.width(), st.doc.height());
+            let had = before.is_some();
+            let mut selection = before;
+            for path in &paths {
+                selection = State::joined(selection, &Mask::polygon(w, h, path), join);
+            }
+            let now = std::mem::replace(&mut st.selection, selection.filter(|m| !m.is_empty()));
+            st.feather_base = None;
+            st.record_selection(now, State::join_name(join, had, "draw selection"));
+        }
+        self.shared.frame(st);
+        true
+    }
+
+    /// The selection last made selected again, as one undo step ("reload selection"), as a long
+    /// press on the selection tool's button does: after it was let go of (deselected, filled with
+    /// Color Fill as the tool closed) it comes back. True if there was one to reload (the app says
+    /// so); one still selected stays as it is.
+    pub fn reload_selection(&self) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some(last) = st.last_selection.clone() else { return false };
+        if st.selection.as_ref() == Some(&last) {
+            return true;
+        }
+        let before = st.selection.replace(last);
+        st.feather_base = None;
+        st.settle_shapes();
+        st.record_selection(before, "reload selection");
+        self.shared.frame(st);
+        true
+    }
+
     /// Keeps the selection to load again later; returns how many are kept.
     pub fn save_selection(&self) -> u32 {
-        let mut st = self.shared.lock();
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        // the shapes waiting are settled, as they joined
+        if st.settle_shapes() {
+            self.shared.frame(st);
+        }
         if let Some(m) = st.selection.clone() {
             st.saved_selections.push(m);
         }
@@ -424,16 +578,38 @@ impl CanvasSession {
         let Some(m) = st.saved_selections.get(index as usize).cloned() else { return false };
         let before = st.selection.replace(m);
         st.feather_base = None;
+        st.settle_shapes();
         st.record_selection(before, "load selection");
         self.shared.frame(st);
         true
     }
 
+    /// Deletes a kept selection, as an undo step ("delete selection") that brings it back.
     pub fn delete_saved_selection(&self, index: u32) {
-        let mut st = self.shared.lock();
-        if (index as usize) < st.saved_selections.len() {
-            st.saved_selections.remove(index as usize);
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let index = index as usize;
+        if index >= st.saved_selections.len() {
+            return;
         }
+        st.finish_stroke();
+        st.settle();
+        let mask = st.saved_selections.remove(index);
+        let Some(canvas) = st.canvas.as_mut() else { return };
+        canvas.record_outside_change("delete selection");
+        st.flush();
+        let step = st.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step);
+        if let Some(step) = step {
+            // (a step let go of can't come back, nor can what it deleted)
+            let canvas = st.canvas.as_deref();
+            st.saved_selection_steps.retain(|s| canvas.is_some_and(|c| c.keeps_step(s.step)));
+            if st.saved_selection_steps.len() >= MOST_SAVED_SELECTION_STEPS {
+                st.saved_selection_steps.remove(0);
+            }
+            st.saved_selection_steps.push(SavedSelectionStep { step, index, mask });
+        }
+        st.revision += 1;
+        self.shared.frame(st);
     }
 
     /// A kept selection as a small picture fitting `max_width` × `max_height`: white where it
@@ -520,17 +696,43 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
-    fn select_window_polygon(&self, window: &[Vec2], join: SelectionJoin) {
+    /// The polygon through `window` (window points) joins the selection `join`'s way, as an undo
+    /// step called `fresh` when it makes a new one. A `freehand` shape waits to be settled while
+    /// the selection tool is open, its path shown dashed (see
+    /// [`CanvasSession::settle_selection_shapes`]); a rectangle or ellipse settles at once, and
+    /// those waiting with it.
+    fn select_window_polygon(&self, window: &[Vec2], join: SelectionJoin, fresh: &str, freehand: bool) {
+        // (read before the canvas is held: the touches are held first where both are)
+        let tool_open = self.selection_tool_open();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        let shape = if st.scene_shown() {
+        let (shape, outline) = if st.scene_shown() {
             let Some(shape) = st.scene_mask(window) else { return };
-            shape
+            (shape, None)
         } else {
             let Some(points) = st.to_canvas_points(window) else { return };
-            Mask::polygon(st.doc.width(), st.doc.height(), &points)
+            (Mask::polygon(st.doc.width(), st.doc.height(), &points), Some(points))
         };
-        st.join(shape, join, true);
+        // shapes waiting that joined the other way are settled as they are first
+        if st.selection_pending.as_ref().is_some_and(|(_, joined)| *joined != join) {
+            st.settle_shapes();
+        }
+        // the selection before the first shape that waits
+        let before = (freehand && tool_open && st.selection_pending.is_none()).then(|| st.selection.clone());
+        st.join_as(shape, join, Some(fresh));
+        let waits = freehand && tool_open && st.selection.is_some();
+        match outline.filter(|_| waits) {
+            // its path shows dashed while the tool is open, until it is settled
+            Some(points) => {
+                if let Some(before) = before {
+                    st.selection_pending = Some((before, join));
+                }
+                st.selection_outlines.push(points);
+            }
+            None => {
+                st.settle_shapes();
+            }
+        }
         self.shared.frame(st);
     }
 
@@ -550,4 +752,58 @@ impl CanvasSession {
 
 fn to_byte(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// The selection for version 2 plugins (`plugin_host.rs`): read and set a rectangle of it at a time,
+/// in canvas pixels, a byte a pixel (0 out, 255 in).
+impl CanvasSession {
+    /// The selection's bytes inside `rect` (wholly on the canvas), row by row; all 0 with none.
+    pub(crate) fn plugin_selection_part(&self, rect: procraft_engine::geom::IRect) -> Vec<u8> {
+        let st = self.shared.lock();
+        match &st.selection {
+            Some(mask) => crate::layer_ops::mask_part(mask, rect),
+            None => vec![0; rect.width() as usize * rect.height() as usize],
+        }
+    }
+
+    /// Sets the selection inside `rect` to `part` (its bytes, row by row), the rest as it was: one
+    /// step undo takes back. False if `part` isn't the rectangle's size.
+    pub(crate) fn plugin_write_selection(&self, rect: procraft_engine::geom::IRect, part: &[u8]) -> bool {
+        let (w, h) = (rect.width() as usize, rect.height() as usize);
+        if part.len() != w * h || rect.x0 < 0 || rect.y0 < 0 {
+            return false;
+        }
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let (width, height) = (st.doc.width(), st.doc.height());
+        let mut mask = st.selection.clone().unwrap_or_else(|| Mask::empty(width, height));
+        let (x0, y0, across) = (rect.x0 as usize, rect.y0 as usize, width as usize);
+        for (row, from) in part.chunks_exact(w.max(1)).enumerate() {
+            let at = (y0 + row) * across + x0;
+            let Some(to) = mask.data.get_mut(at..at + w) else { return false };
+            to.copy_from_slice(from);
+        }
+        let before = st.selection.take();
+        st.feather_base = None;
+        st.selection = Some(mask);
+        st.record_selection(before, "plugin selection");
+        self.shared.frame(st);
+        true
+    }
+
+    /// The selection is `mask` (canvas sized; none: nothing selected): one step undo takes back.
+    pub(crate) fn plugin_set_selection(&self, mask: Option<Mask>) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let before = st.selection.take();
+        st.feather_base = None;
+        st.selection = mask;
+        st.record_selection(before, "plugin selection");
+        self.shared.frame(st);
+    }
+
+    /// The box round what is selected, canvas pixels (x, y, width, height); none with nothing.
+    pub(crate) fn plugin_selection_bounds(&self) -> Option<[u32; 4]> {
+        self.shared.lock().selection.as_ref().and_then(Mask::bounds)
+    }
 }

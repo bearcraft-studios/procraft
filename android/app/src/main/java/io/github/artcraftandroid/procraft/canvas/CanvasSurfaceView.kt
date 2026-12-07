@@ -47,6 +47,9 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     /** How the pen hovering was last held (its lean's way; Android tells no barrel), for its cursor. */
     private var hoverPen: io.github.artcraftandroid.procraft.core.CursorPen? = null
 
+    /** How high it was (a share of its reach; none for a pen that doesn't say), for its cursor's fade. */
+    private var hoverHeight: Float? = null
+
     /** The pen's side buttons as its events last said. */
     private val penButtons = PenButtons()
 
@@ -168,18 +171,18 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     // every touch is the shared touches' (crates/core touch.rs): painting, picking, the snapped shape,
     // the gestures and every tool's touch, the same in every app
 
-    /** Contacts too big for a fingertip (a palm, on a screen that says how big a touch is): the shared touches never see them, and one that grows that big is taken back. */
+    /**
+     * Palms (as the screen names them, or contacts too big for a fingertip on a screen that says how
+     * big a touch is): the shared touches never see them, and one that becomes one is taken back.
+     */
     private val palms = mutableSetOf<Int>()
 
     /** When the last pointer landed on the canvas (event time, ms). */
     private var landedAt = 0L
 
-    /** Whether pointer [i] of [e] is a finger's contact [PALM_MM] or more across. */
-    private fun palmSized(e: MotionEvent, i: Int): Boolean {
-        if (kindOf(e, i) != PointerKind.FINGER) return false
-        val dpi = resources.displayMetrics.xdpi.takeIf { it > 0f } ?: return false
-        return e.getTouchMajor(i) / dpi * 25.4f >= PALM_MM
-    }
+    /** Whether pointer [i] of [e] is a palm (see [palmContact]). */
+    private fun isPalm(e: MotionEvent, i: Int): Boolean =
+        palmContact(e.getToolType(i), kindOf(e, i), e.getTouchMajor(i), resources.displayMetrics.xdpi)
 
     /** Hands [e] to the shared touches and does what they ask. */
     private fun route(e: MotionEvent, s: CanvasSession) {
@@ -192,9 +195,12 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                 }
                 landedAt = e.eventTime
                 tellPointer(e, i, "down")
-                if (palmSized(e, i)) {
+                // what the shared touches still hold of a pointer this event no longer has down lost
+                // its lift on the way (one that landed on a bar can lift where the canvas never hears)
+                val lost = s.touchPointers((0 until e.pointerCount).map { e.getPointerId(it).toULong() })
+                lost + if (isPalm(e, i)) {
                     palms += e.getPointerId(i)
-                    emptyList()
+                    emptyList<TouchCommand>()
                 } else {
                     val kind = kindOf(e, i)
                     // a pen's stroke goes by its lean only if its device says how it leans
@@ -209,7 +215,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             }
             MotionEvent.ACTION_MOVE -> {
                 if (penStrokes.summing) e.findPointerIndex(summedPointer).takeIf { it >= 0 }?.let { sumPressures(e, it) }
-                val grown =(0 until e.pointerCount).filter { i -> e.getPointerId(i) !in palms && palmSized(e, i) }
+                val grown =(0 until e.pointerCount).filter { i -> e.getPointerId(i) !in palms && isPalm(e, i) }
                 val back = grown.flatMap { i -> palms += e.getPointerId(i); s.touchCancelOne(e.getPointerId(i).toULong()) }
                 back + s.touchMoves((0 until e.pointerCount).filter { i -> e.getPointerId(i) !in palms }.map { i -> TouchMove(e.getPointerId(i).toULong(), samples(e, i)) })
             }
@@ -255,6 +261,9 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             TouchCommand.Fit -> vm.settleToFit()
             TouchCommand.CopyPaste -> vm.copyPasteOpen = true
             is TouchCommand.QuickMenu -> vm.toggleQuickMenu(Offset(c.x, c.y))
+            // the touch that opened it aims at its buttons, and lifted taps the one it aims at
+            is TouchCommand.QuickMenuAim -> vm.aimQuickMenu(Offset(c.x, c.y))
+            is TouchCommand.QuickMenuLetGo -> vm.quickMenuLetGo(Offset(c.x, c.y), c.run)
             is TouchCommand.LayerSelect -> vm.layerSelectAt(Offset(c.x, c.y))
             TouchCommand.QuickShapeLast -> vm.quickShapeLast()
             is TouchCommand.Pick -> vm.pickAt(c.x, c.y, pickSide)
@@ -267,7 +276,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             TouchCommand.ViewMoved -> vm.refreshView()
             TouchCommand.ViewSettles -> vm.followView()
             is TouchCommand.Cursor -> {
-                vm.showCursor(Offset(c.x, c.y))
+                // (a finger's outline waits a moment: it may yet be a pinch's first)
+                if (session?.paintingOutlineShows() != false) vm.showCursor(Offset(c.x, c.y))
                 // cloning, the source follows the brush
                 if (vm.adjustment == Adjustment.CLONE) vm.followClonePuck()
             }
@@ -277,9 +287,11 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             }
             // a pen touching at no pressure before it presses (some begin their touches above the glass; one
             // not known to give a pressure waits a moment for one, then paints at full pressure): as it hovering there
-            is TouchCommand.PenHovers -> hovered(Offset(c.x, c.y))
+            is TouchCommand.PenHovers -> hovered(Offset(c.x, c.y), height = 0f)
             TouchCommand.TextLayer -> vm.askRasterize = true
             TouchCommand.BrushChanged -> vm.brushTouched()
+            // a pen gesture chose another tool: the top bar lights it
+            TouchCommand.ToolChanged -> vm.penButtonDone()
             // Recolor's reticle dragged or tapped elsewhere (its fills on the view model's fill thread)
             is TouchCommand.RecolorMoved -> vm.recolorMoveTo(Offset(c.x, c.y))
             is TouchCommand.RecolorTapped -> vm.recolorTap(Offset(c.x, c.y))
@@ -322,7 +334,11 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             TouchCommand.GuideTouched -> vm.guideTouched(touched = true)
             TouchCommand.GuideChanged -> vm.guideTouched(touched = false)
             is TouchCommand.GuideNodeTapped -> vm.guideNodeMenu = CanvasViewModel.GuideNodeMenu(c.point?.toInt(), Offset(c.x, c.y))
+            // Crop and Resize: the touch moved its frame or let it go
+            TouchCommand.CropChanged -> vm.cropTouched()
         }
+        // Automatic Full Screen: the bars step aside while a stroke is laid
+        vm.followAutoBars()
     }
 
     // the shared touches' waits (a hold, a repeat, an airbrush held still), run when they run out;
@@ -347,6 +363,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val s = session ?: return true
+        // Edit Layout moves the bars: the canvas takes no touch (no colour picked, nothing painted)
+        if (vm.editingLayout) return true
         if (penButton(e)) return true
         predictor.record(e)
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -381,6 +399,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             s.setTouchTransforming(if (vm.transforming) io.github.artcraftandroid.procraft.core.TransformTouch(vm.advancedMesh) else null)
             // the guide editor's touch drags a handle; fingers only move the view
             s.setTouchGuideEditing(vm.guideEditing)
+            // Crop and Resize's touch drags its frame; fingers move the canvas with it
+            s.setTouchCropping(vm.cropRect != null)
             // the companion's Zoom or Move: a lone press zooms or moves the canvas
             s.setTouchCompanion(
                 when (vm.companionMode) {
@@ -421,10 +441,15 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
      * erases while held).
      */
     private fun penButton(e: MotionEvent): Boolean {
-        if (isPen(e.getToolType(0), e.source)) penAt = Offset(e.x, e.y)
+        if (isPenOf(e, 0)) penAt = Offset(e.x, e.y)
         // by what the event says is held: some pens' drivers send no press of their own, only their
         // hover and touch events with the button in them
-        val penIn = (0 until e.pointerCount).any { isPen(e.getToolType(it), e.source) }
+        val penIn = (0 until e.pointerCount).any { isPenOf(e, it) }
+        if (penIn) {
+            // a key that comes now may be the pen's button's (the log tells it)
+            vm.penHeardAt = e.eventTime
+            tellPenButtons(e)
+        }
         val a = e.actionMasked
         val (pressed, letGo) = penButtons.next(e.buttonState, penIn, penTouching(a), penLifting(a), penLeaving(a))
         val own = e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS || e.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
@@ -452,9 +477,10 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         vm.penButtonDone()
     }
 
-    /** A side button let go: one held to erase gives the eraser back. */
+    /** A side button let go: one held to erase gives the eraser back (a quick press of one set to an action too does it at the next tick). */
     private fun penLetGo(s: CanvasSession, second: Boolean) = penFault {
         if (s.touchPenButtonUp(second)) vm.penButtonDone()
+        scheduleTouchTick(s)
     }
 
     /** Runs [act], a pen button's: a fault in the core goes in the log, as one in a touch does. */
@@ -469,14 +495,16 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     /**
      * A side button that comes as a key, pressed or let go, or a double-tap that does: at the pen, or
      * the middle of the canvas before it has shown. A double-tap is never held, so set to erase
-     * while held it switches to the eraser and back, as when left alone.
+     * while held it switches to the eraser and back, as when left alone. A button the pen's motion
+     * events give too counts once ([PenButtons.key]).
      */
     private val penKeyHeard: (Boolean, PenKeyAction) -> Unit = { second, action ->
         val at = penAt ?: Offset(width / 2f, height / 2f)
+        val button = if (second) SECOND_BUTTON else FIRST_BUTTON
         session?.let { s ->
             when (action) {
-                PenKeyAction.PRESSED -> penPressed(s, second, at.x, at.y)
-                PenKeyAction.LET_GO -> penLetGo(s, second)
+                PenKeyAction.PRESSED -> if (penButtons.key(button, down = true).first != 0) penPressed(s, second, at.x, at.y)
+                PenKeyAction.LET_GO -> if (penButtons.key(button, down = false).second != 0) penLetGo(s, second)
                 PenKeyAction.DOUBLE_TAPPED -> penFault {
                     s.setTouchSettings(vm.touchSettings())
                     obey(s.touchPenDoubleTap(PenPreferred.SWITCH_ERASER, at.x, at.y))
@@ -498,7 +526,29 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     override fun onDetachedFromWindow() {
         if (vm.penKeyHeard === penKeyHeard) vm.penKeyHeard = null
         if (vm.canvasTouch === passedTouch) vm.canvasTouch = null
+        letGoTouches()
         super.onDetachedFromWindow()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) letGoTouches()
+    }
+
+    /**
+     * The canvas no longer shown (the app gone to the background, or the view gone) with touches on
+     * it: they are let go as the system calling them off would, and their waits stop, so two fingers
+     * held there don't go on undoing out of sight.
+     */
+    private fun letGoTouches() {
+        removeCallbacks(touchTick)
+        palms.clear()
+        val s = session ?: return
+        try {
+            obey(s.touchCancel())
+        } catch (fault: io.github.artcraftandroid.procraft.core.InternalException) {
+            AppLog.e("touch", "letting the touches go failed in the core", fault)
+        }
     }
 
     override fun onGenericMotionEvent(e: MotionEvent): Boolean = penButton(e) || super.onGenericMotionEvent(e)
@@ -522,13 +572,15 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                 // (told each time: a session opened meanwhile knows it too); a hand already down is set aside
                 session?.setTouchPenHovering(true)?.let(::obey)
                 hoverPen = io.github.artcraftandroid.procraft.core.CursorPen(e.getOrientation(0), 0f)
-                hovered(Offset(e.x, e.y))
+                hoverHeight = penHeight(e)
+                hovered(Offset(e.x, e.y), hoverHeight)
             }
             MotionEvent.ACTION_HOVER_EXIT -> {
                 session?.setTouchPenHovering(false)?.let(::obey)
                 penHovering = false
                 vm.showCursor(null)
                 vm.showLiquifyRing(null)
+                selectHovers(null)
             }
         }
         return true
@@ -544,18 +596,35 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         val gone = e.actionMasked == MotionEvent.ACTION_HOVER_EXIT || vm.overInterface(at)
         if (gone || !painting()) vm.showCursor(null) else vm.showCursor(at, hovering = true)
         if (vm.adjustment == Adjustment.LIQUIFY) vm.showLiquifyRing(at.takeUnless { gone })
+        selectHovers(at.takeUnless { gone })
         return true
     }
 
-    /** The pen is held over the canvas at [at]: hovering, or touching at no pressure before it presses. */
-    private fun hovered(at: Offset) {
+    /**
+     * The pen or a pointer hovering at [at] (none: gone, or over the bars): with the selection tool
+     * open, its mark shows there in place of the brush's outline, and an open lasso's next side is
+     * pulled to it.
+     */
+    private fun selectHovers(at: Offset?) {
+        val s = session ?: return
+        val shown = at.takeIf { vm.selecting && s.selectHoverMark() }
+        vm.selectMarkAt = shown
+        if (s.setSelectHover(shown?.x ?: 0f, shown?.y ?: 0f, shown != null)) vm.freehandChanged()
+    }
+
+    /**
+     * The pen is held over the canvas at [at], [height] up (a share of its reach): hovering, or
+     * touching at no pressure before it presses (on the glass).
+     */
+    private fun hovered(at: Offset, height: Float?) {
         // a spray can's sound (a plugin's) rattles shaken above the canvas
         if (vm.strokeSoundOn) session?.soundHover(at.x, at.y)
         penHovering = true
         // not over the bars or an open panel, where the gaps between their buttons and rows come
         // here and the buttons don't: it came and went as the pen crossed them, drawn under them
         val over = vm.overInterface(at)
-        if (over) vm.showCursor(null) else if (painting()) vm.showCursor(at, hovering = true, pen = hoverPen)
+        if (over) vm.showCursor(null) else if (painting()) vm.showCursor(at, hovering = true, pen = hoverPen, height = height)
+        selectHovers(at.takeUnless { over })
         // and Liquify's ring where the pen hovers
         if (vm.adjustment == Adjustment.LIQUIFY) vm.showLiquifyRing(at.takeUnless { over })
     }
@@ -602,17 +671,29 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         val toolType = e.getToolType(i)
         if (!pointersTold.isNew(e.deviceId, toolType, e.source)) return
         val device = e.device
-        // (a pen paired over Bluetooth may carry a name its owner gave it: only a built-in one's)
-        val builtIn = device != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && !device.isExternal
-        val named = if (builtIn) " \"${device?.name}\"" else ""
-        val about = device?.let { "device %04x:%04x%s".format(java.util.Locale.ROOT, it.vendorId, it.productId, named) } ?: "no device"
         val axis = device?.getMotionRange(MotionEvent.AXIS_PRESSURE, e.source)?.let { it.min..it.max }
-        AppLog.i(TAG, pointerFacts(what, about, toolType, e.source, kindOf(e, i), e.getPressure(i), axis, e.buttonState, e.getTouchMajor(i)))
+        AppLog.i(TAG, pointerFacts(what, deviceFacts(device), toolType, e.source, kindOf(e, i), e.getPressure(i), axis, e.buttonState, e.getTouchMajor(i)))
         // every axis a pen's device says it gives (a barrel's turn has no axis of Android's own)
-        if (isPen(toolType, e.source)) {
+        if (isPenOf(e, i)) {
             val axes = device?.motionRanges.orEmpty().filter { it.source and e.source != 0 }.map { MotionEvent.axisToString(it.axis) }.distinct()
             AppLog.i(TAG, "its axes: ${axes.joinToString().ifEmpty { "none said" }}")
+            // and the keys its buttons may come as, and whether the system hands its buttons on at all
+            val has = device?.hasKeys(*PEN_BUTTON_KEYS)
+            val keys = PEN_BUTTON_KEYS.filterIndexed { k, _ -> has?.getOrNull(k) == true }.map { android.view.KeyEvent.keyCodeToString(it) }
+            AppLog.i(TAG, penButtonKeysFacts(keys, device?.sources ?: 0, systemHearsStylusButtons(context)))
         }
+    }
+
+    /** Each pen device's buttons as its events show them, told once in the log. */
+    private val penButtonsTold = PenButtonsTold()
+
+    /** A pen's event [e]: the buttons it shows held, or names, told in the log the first time its device's events show them so. */
+    private fun tellPenButtons(e: MotionEvent) {
+        val own = e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS || e.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
+        val named = if (own) e.actionButton else 0
+        if (!penButtonsTold.isNew(e.deviceId, e.buttonState, named)) return
+        val tool = (0 until e.pointerCount).firstOrNull { isPenOf(e, it) }?.let { e.getToolType(it) } ?: e.getToolType(0)
+        AppLog.i(TAG, penButtonsFacts(MotionEvent.actionToString(e.action), e.buttonState, named, tool, e.source, e.deviceId))
     }
 
     /** The pointer's samples in this event: the batched ones since the last event, then the latest. */
@@ -637,8 +718,5 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
 
         /** How long a prediction stands with no input after it, milliseconds: a few input intervals. */
         const val PREDICTION_LASTS_MS = 40L
-
-        /** A finger's contact this far across (mm) or more is a palm: a fingertip is 8 to 15, a flat thumb under 20. */
-        const val PALM_MM = 25f
     }
 }

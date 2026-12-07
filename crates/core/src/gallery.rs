@@ -14,12 +14,41 @@ const STACK_FILE: &str = "stack.json";
 const ORDER_FILE: &str = "order.txt";
 /// A file an import keeps in the folder it is making an artwork in until it is done, saying which
 /// run of the app (its process) makes it: the folder isn't an artwork until it goes, and one left by
-/// a run that has ended (the app stopped mid-import) is taken away when the gallery next opens.
+/// a run that has ended (the app stopped mid-import) is taken away when the gallery next opens,
+/// unless it got to its end (see [`sweep_imports`]).
+const MAKING: &str = "making.run";
+/// The note earlier versions keep instead of [`MAKING`], read as it is. They take away every folder
+/// another run left it in, whole or not: one this version left under that name (the app stopped just
+/// as an import ended), opened by one of them, was a whole artwork lost. Under a name of its own they
+/// never see it, and show an artwork whose document is written (written last).
 const IMPORTING: &str = "import.run";
+/// The artworks the gallery can't show that the person has been told of (see
+/// [`ArtworkStore::take_unreadable_said`]): their folders, one a line, from the gallery's own.
+const UNREADABLE_TOLD: &str = "unreadable.txt";
 const UNTITLED: &str = "Untitled Artwork";
 const STACK: &str = "Stack";
 /// The stack the gallery's recovery puts what it finds in.
 const RECOVERED: &str = "Recovered Artworks";
+
+/// The run of the app noted as making the folder `dir` (see [`MAKING`]), if one is.
+fn making_run(dir: &Path) -> Option<String> {
+    [MAKING, IMPORTING].iter().find_map(|note| fs::read_to_string(dir.join(note)).ok())
+}
+
+/// Whether the folder `dir` is noted as being made (see [`MAKING`]).
+fn being_made(dir: &Path) -> bool {
+    dir.join(MAKING).exists() || dir.join(IMPORTING).exists()
+}
+
+/// Held while the gallery's order or its folders are changed, or its order read to be kept, by any
+/// store in the app (the gallery's, and the home screen widget's reading it at the same moment):
+/// one never writes over what another just kept with an older copy, nor takes away a stack another
+/// is putting an artwork in. A thread holding it may take it again.
+static KEEPING: parking_lot::ReentrantMutex<()> = parking_lot::const_reentrant_mutex(());
+
+fn keeping() -> parking_lot::ReentrantMutexGuard<'static, ()> {
+    KEEPING.lock()
+}
 
 /// A saved artwork: its folder, its name and size, when it was last changed (milliseconds since
 /// 1970), and how many quarter turns clockwise it shows turned by (its thumbnail is kept so), as
@@ -258,10 +287,24 @@ fn artworks_told(n: usize) -> String {
     if n == 1 { "1 artwork".to_owned() } else { format!("{n} artworks") }
 }
 
+/// What Delete's question ends with on a tablet, where a deleted artwork is gone.
+pub const DELETE_UNDONE: &str = "This can't be undone.";
+
 /// Of the `entries` shown (the gallery's, or `in_stack` a stack's), those `picked` (by folder) as
 /// Select's actions take them; folders no longer shown are left out.
 #[uniffi::export]
 pub fn gallery_pick(entries: Vec<GalleryEntry>, picked: Vec<String>, in_stack: bool) -> GalleryPick {
+    gallery_pick_ending(entries, picked, in_stack, DELETE_UNDONE)
+}
+
+/// [`gallery_pick`], Delete's question ending with `ending` in place of [`DELETE_UNDONE`] (the
+/// desktop's deletes go to the system's trash).
+pub fn gallery_pick_ending(
+    entries: Vec<GalleryEntry>,
+    picked: Vec<String>,
+    in_stack: bool,
+    ending: &str,
+) -> GalleryPick {
     let chosen: Vec<&GalleryEntry> = entries.iter().filter(|e| picked.iter().any(|p| p == e.dir())).collect();
     let artworks: Vec<GalleryArtwork> = chosen
         .iter()
@@ -278,19 +321,18 @@ pub fn gallery_pick(entries: Vec<GalleryEntry>, picked: Vec<String>, in_stack: b
         })
         .collect();
     let n = chosen.len();
-    let undone = "This can't be undone.";
     let (delete_title, delete_message) = match stacks.as_slice() {
-        [] => (format!("Delete {}?", artworks_told(n)), undone.to_owned()),
+        [] => (format!("Delete {}?", artworks_told(n)), ending.to_owned()),
         [(name, count)] if n == 1 => {
             let go = if *count == 1 { "goes" } else { "go" };
-            (format!("Delete \u{201c}{name}\u{201d}?"), format!("Its {} {go} with it. {undone}", artworks_told(*count)))
+            (format!("Delete \u{201c}{name}\u{201d}?"), format!("Its {} {go} with it. {ending}", artworks_told(*count)))
         }
         _ if stacks.len() == n => {
-            (format!("Delete {n} stacks?"), format!("Their {} go with them. {undone}", artworks_told(artworks.len())))
+            (format!("Delete {n} stacks?"), format!("Their {} go with them. {ending}", artworks_told(artworks.len())))
         }
         _ => (
             format!("Delete {n} items?"),
-            format!("The stacks' artworks go with them, {} in all. {undone}", artworks_told(artworks.len())),
+            format!("The stacks' artworks go with them, {} in all. {ending}", artworks_told(artworks.len())),
         ),
     };
     GalleryPick {
@@ -337,41 +379,72 @@ fn name_of(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// An import under way in a folder (see [`IMPORTING`]).
+/// An import under way in a folder (see [`MAKING`]).
 pub(crate) struct Importing(PathBuf);
 
 impl Importing {
     /// An import into the folder `dir` begins (made if it isn't there).
     pub(crate) fn begin(dir: &Path) -> Importing {
-        let mark = dir.join(IMPORTING);
+        let mark = dir.join(MAKING);
         let _ = fs::create_dir_all(dir);
-        if let Err(e) = fs::write(&mark, std::process::id().to_string()) {
+        if let Err(e) = crate::storage::write(&mark, std::process::id().to_string()) {
             log::warn!("noting an import: {e}");
         }
         Importing(mark)
     }
 
     /// The import is whole: its folder is an artwork. (One that fails leaves its note: its folder
-    /// is taken away by the app, or else when the gallery next opens.)
+    /// is taken away by the app, or else when the gallery next opens.) A note that can't be taken
+    /// away at once (something else reading it a moment) is tried again: left, the folder would
+    /// be hidden, then taken away.
     pub(crate) fn done(self) {
-        let _ = fs::remove_file(&self.0);
+        let mut waits = [10, 50, 200].into_iter();
+        loop {
+            match fs::remove_file(&self.0) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    log::warn!("an import's note: {e}");
+                    let Some(ms) = waits.next() else { return };
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+                _ => return,
+            }
+        }
     }
 }
 
 /// Takes away the folders of imports a run of the app that has ended left half made (it was stopped
-/// during them): in the gallery and in its stacks.
+/// during them): in the gallery and in its stacks. One made whole (see [`made_whole`]) is kept, its
+/// note taken away: the import or copy got to its end and its note stayed (something else held the
+/// file a moment, or the app ended just then), or an earlier version, which knows no notes, showed
+/// the artwork and it was worked on there. Taken away, a whole artwork was lost.
 fn sweep_imports(root: &Path) {
     let own = std::process::id().to_string();
     let inside = |d: &PathBuf| if d.join(STACK_FILE).is_file() { folders(d) } else { Vec::new() };
     let dirs: Vec<PathBuf> = folders(root).iter().flat_map(|d| std::iter::once(d.clone()).chain(inside(d))).collect();
     for dir in dirs {
-        if let Ok(run) = fs::read_to_string(dir.join(IMPORTING))
+        if let Some(run) = making_run(&dir)
             && run.trim() != own
         {
-            log::warn!("an import cut short by the app stopping, taken away: {}", dir.display());
-            let _ = fs::remove_dir_all(&dir);
+            if made_whole(&dir) {
+                log::warn!("an artwork noted as being made by a run that has ended is whole, kept: {}", dir.display());
+                for note in [MAKING, IMPORTING].map(|n| dir.join(n)).iter().filter(|n| n.exists()) {
+                    if let Err(e) = fs::remove_file(note) {
+                        log::warn!("an import's note: {e}");
+                    }
+                }
+            } else {
+                log::warn!("an import cut short by the app stopping, taken away: {}", dir.display());
+                let _ = fs::remove_dir_all(&dir);
+            }
         }
     }
+}
+
+/// Whether the folder `dir`, noted as being made, got to its end: its last file is there, the
+/// artwork's document (whole: it reads) or a stack's name file. Every import and copy writes that
+/// file last (see [`copy_artwork`], [`unpack_artwork_file`], `CanvasSession::save`).
+fn made_whole(dir: &Path) -> bool {
+    dir.join(STACK_FILE).is_file() || crate::project::whole_document(&dir.join(ARTWORK_FILE))
 }
 
 fn folders(at: &Path) -> Vec<PathBuf> {
@@ -413,31 +486,49 @@ fn copy_dir(from: &Path, to: &Path, last: Option<&str>) -> std::io::Result<()> {
         let entry = entry?;
         let target = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
+            // a copy starts with no kept version of its own (see `previous.rs`)
+            if crate::previous::is_version_folder(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
             copy_dir(&entry.path(), &target, None)?;
         } else if last.is_none_or(|last| entry.file_name() != last) {
             fs::copy(entry.path(), target)?;
         }
     }
     if let Some(last) = last.map(|l| from.join(l)).filter(|l| l.is_file()) {
-        fs::copy(&last, to.join(name_of(&last)))?;
+        // whole or not at all: one cut short (the storage full) would be an artwork that can't be read
+        let to = to.join(name_of(&last));
+        let beside = to.with_extension("copying");
+        fs::copy(&last, &beside).and_then(|_| fs::rename(&beside, &to)).inspect_err(|_| {
+            let _ = fs::remove_file(&beside);
+        })?;
     }
     Ok(())
 }
 
 /// The artwork in `from` copied to `to`, its own file last (a copy half made isn't an artwork in
-/// the gallery yet) and as recent as the original's (not worked on yet).
+/// the gallery yet) and as recent as the original's (not worked on yet). Noted as being made until
+/// it is whole, as an import is: one the app stopped during is taken away when the gallery next
+/// opens, not left taking room.
 fn copy_artwork(from: &Path, to: &Path) -> std::io::Result<()> {
-    copy_dir(from, to, Some(ARTWORK_FILE))?;
+    let making = Importing::begin(to);
+    // a copy that couldn't be finished (the storage full) goes whole: it would only take room
+    copy_dir(from, to, Some(ARTWORK_FILE)).inspect_err(|e| {
+        log::warn!("copying an artwork: {e}");
+        let _ = fs::remove_dir_all(to);
+    })?;
+    crate::project::cut_short::step();
     let when = fs::metadata(from.join(ARTWORK_FILE)).and_then(|m| m.modified());
     if let (Ok(when), Ok(file)) = (when, fs::File::options().write(true).open(to.join(ARTWORK_FILE))) {
         let _ = file.set_modified(when);
     }
+    making.done();
     Ok(())
 }
 
 fn read_artwork(dir: &Path) -> Option<GalleryArtwork> {
     // still being imported
-    if dir.join(IMPORTING).exists() {
+    if being_made(dir) {
         return None;
     }
     let file = dir.join(ARTWORK_FILE);
@@ -454,11 +545,18 @@ fn read_artwork(dir: &Path) -> Option<GalleryArtwork> {
     })
 }
 
+/// A first save of the artwork in `dir` cut short once all of it was written, put in place (see
+/// `project::finish_first_save`): not one being imported. True if it was.
+fn finish_first_save(dir: &Path) -> bool {
+    let _keeping = keeping();
+    !being_made(dir) && crate::project::finish_first_save(dir)
+}
+
 /// Mends an artwork folder whose artwork file is gone or unreadable from a whole copy a save cut
 /// short left beside it (`artwork.<n>.tmp`, the newest that reads), the unreadable one kept as
 /// `artwork.json.damaged`. True if it reads now.
 fn mend_artwork(dir: &Path) -> bool {
-    if read_artwork(dir).is_some() {
+    if read_artwork(dir).is_some() || (finish_first_save(dir) && read_artwork(dir).is_some()) {
         return true;
     }
     let whole = |p: &Path| {
@@ -488,22 +586,75 @@ fn mend_artwork(dir: &Path) -> bool {
     fs::rename(&left, &file).is_ok() && read_artwork(dir).is_some()
 }
 
+/// Keeps the order of what is in `at`, whole or not at all: each write beside the file under a name
+/// of its own, so two written at once (the gallery and the home screen's widget each reading it)
+/// can't cut each other's short or take the order away; one that fails leaves it as it was.
 fn write_order(at: &Path, order: &[String]) {
-    let file = at.join(ORDER_FILE);
-    let next = at.join(format!("{ORDER_FILE}.new"));
     let text: String = order.iter().map(|n| format!("{n}\n")).collect();
-    if fs::write(&next, text).is_ok() && fs::rename(&next, &file).is_err() {
-        let _ = fs::remove_file(&file);
-        let _ = fs::rename(&next, &file);
+    let kept = crate::project::write_atomically(&at.join(ORDER_FILE), |p| {
+        crate::storage::write(p, &text).map_err(|e| crate::project::file_error("keeping the order", e))
+    });
+    if let Err(e) = kept {
+        log::warn!("{e}");
     }
 }
 
-fn write_stack_name(dir: &Path, name: &str) {
+/// Names the stack in `dir` (written whole); false if it couldn't be.
+fn write_stack_name(dir: &Path, name: &str) -> bool {
     let name = if name.trim().is_empty() { STACK } else { name.trim() };
     let text = serde_json::json!({ "name": name }).to_string();
-    let _ = crate::project::write_atomically(&dir.join(STACK_FILE), |p| {
-        fs::write(p, &text).map_err(|e| crate::project::file_error("naming the stack", e))
+    let named = crate::project::write_atomically(&dir.join(STACK_FILE), |p| {
+        crate::storage::write(p, &text).map_err(|e| crate::project::file_error("naming the stack", e))
     });
+    named.inspect_err(|e| log::warn!("{e}")).is_ok()
+}
+
+/// A folder in the gallery that is neither an artwork nor a stack but holds artworks: a stack
+/// whose name file went (or never came: the storage full as it was made). Named again, so they
+/// show; not one being made (a copy of a stack, noted until it is whole).
+fn stack_lost_its_name(dir: &Path) -> bool {
+    let _keeping = keeping();
+    !dir.join(STACK_FILE).exists()
+        && !dir.join(ARTWORK_FILE).exists()
+        && !being_made(dir)
+        && folders(dir).iter().any(|d| read_artwork(d).is_some())
+        && write_stack_name(dir, STACK)
+}
+
+/// Whether the folder `dir` holds an artwork the gallery can't show: its document there but
+/// unreadable (damaged, or saved by a later version in a way this one can't read), or gone with its
+/// layers left. Not a folder being made (an import's note) or saved into now, a stack, nor one
+/// holding nothing of an artwork yet (a new artwork's, not saved).
+fn unreadable_artwork(dir: &Path) -> bool {
+    if being_made(dir)
+        || dir.join(STACK_FILE).exists()
+        || crate::project::being_saved(dir)
+        || read_artwork(dir).is_some()
+    {
+        return false;
+    }
+    // (a save's files beside their places end .tmp until they are put there)
+    let layers = fs::read_dir(dir.join("layers"))
+        .is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| !e.file_name().to_string_lossy().ends_with(".tmp"))));
+    dir.join(ARTWORK_FILE).is_file() || dir.join(format!("{ARTWORK_FILE}.damaged")).is_file() || layers
+}
+
+/// What the gallery tells of `count` artworks it can't show, kept in `folder`.
+fn unreadable_said(count: usize, folder: &Path) -> String {
+    let at = folder.display();
+    if count == 1 {
+        format!(
+            "An artwork can't be read by this version of ProCraft, so the gallery doesn't show it. It may \
+             have been saved by a newer version, or be damaged. Nothing in it has been changed: it is kept \
+             as it is, in {at}."
+        )
+    } else {
+        format!(
+            "{count} artworks can't be read by this version of ProCraft, so the gallery doesn't show them. \
+             They may have been saved by a newer version, or be damaged. Nothing in them has been changed: \
+             they are kept as they are, in {at}."
+        )
+    }
 }
 
 /// The artworks in the app's own storage.
@@ -512,7 +663,20 @@ pub struct ArtworkStore {
     root: PathBuf,
 }
 
+/// The gallery's folder an artwork saved in `dir` is in: the folder it is in, or that folder's if
+/// that is a stack.
+pub(crate) fn root_of(dir: &Path) -> Option<PathBuf> {
+    let parent = dir.parent()?;
+    if parent.join(STACK_FILE).is_file() { parent.parent().map(Path::to_path_buf) } else { Some(parent.to_path_buf()) }
+}
+
 impl ArtworkStore {
+    /// The artworks kept in `root`, read as they are (nothing swept up: for reading and adding to
+    /// a gallery the app has open already).
+    pub(crate) fn reading(root: PathBuf) -> ArtworkStore {
+        ArtworkStore { root }
+    }
+
     fn at(&self, folder: Option<String>) -> PathBuf {
         folder.map_or_else(|| self.root.clone(), PathBuf::from)
     }
@@ -534,9 +698,13 @@ impl ArtworkStore {
                 GalleryEntry::Stack { .. } => None,
             })
             .collect();
-        // an empty stack goes away
         if artworks.is_empty() {
-            let _ = fs::remove_dir_all(dir);
+            // an empty stack goes away; not one holding an artwork being made (its folder would come
+            // back without the stack's name file, hidden) or one that can't be read (recovery's)
+            let _keeping = keeping();
+            if folders(dir).is_empty() {
+                let _ = fs::remove_dir_all(dir);
+            }
             return None;
         }
         let json: Option<serde_json::Value> = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
@@ -544,16 +712,31 @@ impl ArtworkStore {
         Some(GalleryEntry::Stack { dir: dir.to_string_lossy().into_owned(), name: name.to_owned(), artworks })
     }
 
-    /// What is in `at` in its order; in the gallery, stacks too.
+    /// What is in `at` in its order; in the gallery, stacks too. What a run of the app that ended
+    /// left whole but hidden is shown again: an artwork whose first save was cut short once all of
+    /// it was written, and a stack whose name file went.
     fn entries(&self, at: &Path) -> Vec<GalleryEntry> {
         let dirs = folders(at);
         let top = at == self.root;
         let read: Vec<GalleryEntry> = dirs
             .iter()
             .filter_map(|d| {
-                read_artwork(d)
-                    .map(|artwork| GalleryEntry::Artwork { artwork })
-                    .or_else(|| if top { self.read_stack(d) } else { None })
+                if let Some(artwork) = read_artwork(d) {
+                    return Some(GalleryEntry::Artwork { artwork });
+                }
+                if top && let Some(stack) = self.read_stack(d) {
+                    return Some(stack);
+                }
+                // (a stack with nothing to show is all it is)
+                if d.join(STACK_FILE).is_file() {
+                    return None;
+                }
+                if finish_first_save(d)
+                    && let Some(artwork) = read_artwork(d)
+                {
+                    return Some(GalleryEntry::Artwork { artwork });
+                }
+                if top && stack_lost_its_name(d) { self.read_stack(d) } else { None }
             })
             .collect();
         let order = Self::order_with(at, &dirs, &read);
@@ -570,6 +753,7 @@ impl ArtworkStore {
 
     /// The order of the folders `dirs` in `at` (`read` those read), kept up to date on disk.
     fn order_with(at: &Path, dirs: &[PathBuf], read: &[GalleryEntry]) -> Vec<String> {
+        let _keeping = keeping();
         let saved: Vec<String> = fs::read_to_string(at.join(ORDER_FILE))
             .map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
             .unwrap_or_default();
@@ -596,9 +780,21 @@ impl ArtworkStore {
         order
     }
 
+    /// The artwork folder `new` takes the place of `old` in their folder's order (the two side by
+    /// side, `old` about to go): an artwork brought up to date from a plugin's folder stays where it
+    /// was in the gallery.
+    pub(crate) fn put_in_place_of(&self, old: &Path, new: &Path) {
+        let at = self.parent_of(old);
+        let (old, new) = (name_of(old), name_of(new));
+        let order: Vec<String> =
+            self.order(&at).into_iter().filter(|n| *n != new).map(|n| if n == old { new.clone() } else { n }).collect();
+        write_order(&at, &order);
+    }
+
     /// A new stack in `at` holding `artworks` (moved into it), where `place` was: by default the
     /// first of them, and they keep the gallery's order; with `place`, in the order given.
     fn make_stack(&self, artworks: &[PathBuf], place: Option<&Path>) -> PathBuf {
+        let _keeping = keeping();
         let before = self.order(&self.root);
         let names: Vec<String> = artworks.iter().map(|a| name_of(a)).collect();
         let inside: Vec<String> = if place.is_some() {
@@ -609,8 +805,12 @@ impl ArtworkStore {
         let first = place.map(name_of).or_else(|| inside.first().cloned());
         let at = first.and_then(|f| before.iter().position(|n| *n == f)).unwrap_or(0);
         let dir = self.root.join(fresh_name());
-        let _ = fs::create_dir_all(&dir);
-        write_stack_name(&dir, STACK);
+        // named first: artworks moved into a folder without its name file would be out of sight
+        // (the storage full: no stack, the artworks left where they are)
+        if fs::create_dir_all(&dir).is_err() || !write_stack_name(&dir, STACK) {
+            let _ = fs::remove_dir_all(&dir);
+            return dir;
+        }
         for a in artworks {
             let _ = fs::rename(a, dir.join(name_of(a)));
         }
@@ -655,9 +855,13 @@ impl ArtworkStore {
             .max_by_key(|a| a.modified_ms)
     }
 
-    /// A new, empty folder for an artwork in `folder` (a stack's, or none for the gallery).
+    /// A new, empty folder for an artwork in `folder` (a stack's, or none for the gallery). A stack
+    /// gone meanwhile (emptied, deleted, the app holding on to it) isn't made again without its
+    /// name file, which would hide the artwork: it goes in the gallery.
     pub fn new_folder(&self, folder: Option<String>) -> String {
-        let dir = self.at(folder).join(fresh_name());
+        let _keeping = keeping();
+        let at = self.at(folder.filter(|f| Path::new(f).join(STACK_FILE).is_file()));
+        let dir = at.join(fresh_name());
         let _ = fs::create_dir_all(&dir);
         dir.to_string_lossy().into_owned()
     }
@@ -666,17 +870,39 @@ impl ArtworkStore {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// When the version of the artwork in `dir` its folder held before was kept (milliseconds
+    /// since 1970), if one is kept (see `previous.rs`): the first save after it was opened keeps
+    /// it, and the first after a Crop & Resize or a Flatten.
+    pub fn previous_version_at(&self, dir: String) -> Option<u64> {
+        crate::previous::kept(Path::new(&dir)).map(|(at, _)| at)
+    }
+
+    /// Puts the kept version of the artwork in `dir` back (it mustn't be open), keeping the version
+    /// it replaces in its place, so restoring again undoes it. False if none is kept or it couldn't
+    /// be put back (the artwork then as it was, or as whole as the storage let it be).
+    pub fn restore_previous_version(&self, dir: String) -> bool {
+        let _keeping = keeping();
+        match crate::previous::restore(Path::new(&dir)) {
+            Ok(restored) => restored,
+            Err(e) => {
+                log::error!("restoring the artwork's previous version: {e}");
+                false
+            }
+        }
+    }
+
     /// A copy of the artwork in `dir`, under the same name, right after it; a stack's copy holds
-    /// a copy of each of its artworks, in its order. Returns its folder.
+    /// a copy of each of its artworks, in its order. Returns its folder (none there if no copy could
+    /// be made, the storage full: nothing half made is left).
     pub fn duplicate(&self, dir: String) -> String {
         let dir = PathBuf::from(dir);
         let at = self.parent_of(&dir);
-        let before = self.order(&at);
         let copy = at.join(fresh_name());
         if dir.join(STACK_FILE).is_file() {
             // each artwork in a folder of its own name, so no two in the gallery share one; the
-            // stack's own file last: a copy half made isn't a stack in the gallery yet
-            let _ = fs::create_dir_all(&copy);
+            // stack's own file last, and noted as being made until then: a copy half made isn't a
+            // stack in the gallery yet (one the app stopped during is taken away when it next opens)
+            let making = Importing::begin(&copy);
             let inside: Vec<String> = self
                 .order(&dir)
                 .iter()
@@ -687,13 +913,32 @@ impl ArtworkStore {
                 })
                 .collect();
             write_order(&copy, &inside);
-            let _ = fs::copy(dir.join(STACK_FILE), copy.join(STACK_FILE));
-        } else {
-            let _ = copy_artwork(&dir, &copy);
+            let named = || {
+                let file =
+                    fs::read(dir.join(STACK_FILE)).map_err(|e| crate::project::file_error("naming the stack", e));
+                file.and_then(|bytes| {
+                    crate::project::write_atomically(&copy.join(STACK_FILE), |p| {
+                        crate::storage::write(p, &bytes).map_err(|e| crate::project::file_error("naming the stack", e))
+                    })
+                })
+                .inspect_err(|e| log::warn!("{e}"))
+                .is_ok()
+            };
+            // none of them copied, or its name not kept (the storage full): no copy left
+            if inside.is_empty() || !named() {
+                let _ = fs::remove_dir_all(&copy);
+                return copy.to_string_lossy().into_owned();
+            }
+            crate::project::cut_short::step();
+            making.done();
+        } else if copy_artwork(&dir, &copy).is_err() {
+            return copy.to_string_lossy().into_owned();
         }
-        let place = before.iter().position(|n| *n == name_of(&dir)).map_or(0, |i| i + 1);
-        let mut order = before;
-        order.push(name_of(&copy));
+        // right after the original, in the order as it is now (not as it was before the copy, which
+        // a long copy would write over what was kept meanwhile)
+        let _keeping = keeping();
+        let order: Vec<String> = self.order(&at).into_iter().filter(|n| *n != name_of(&copy)).collect();
+        let place = order.iter().position(|n| *n == name_of(&dir)).map_or(0, |i| i + 1);
         write_order(&at, &moved(&order, &name_of(&copy), place as i64));
         copy.to_string_lossy().into_owned()
     }
@@ -702,6 +947,7 @@ impl ArtworkStore {
     /// `into`: the gallery (none) or a stack's folder, by default the one it is in; from a stack
     /// to the gallery, it is taken out of it.
     pub fn move_entry(&self, dir: String, to: i64, into: Option<String>) {
+        let _keeping = keeping();
         let dir = PathBuf::from(dir);
         let into = into.map_or_else(|| self.parent_of(&dir), PathBuf::from);
         if dir.parent() != Some(into.as_path()) && fs::rename(&dir, into.join(name_of(&dir))).is_err() {
@@ -713,6 +959,7 @@ impl ArtworkStore {
     /// The artwork in `dir` (from the gallery) dropped onto `onto`: an artwork makes a stack with
     /// it there, this one first; a stack takes it in first.
     pub fn put_onto(&self, dir: String, onto: String) {
+        let _keeping = keeping();
         let (dir, onto) = (PathBuf::from(dir), PathBuf::from(onto));
         if !onto.join(STACK_FILE).is_file() {
             self.make_stack(&[dir, onto.clone()], Some(&onto));
@@ -735,11 +982,16 @@ impl ArtworkStore {
             return;
         };
         if let Some(o) = json.as_object_mut() {
+            // (a change of it, as a plugin's folder counts them: see `ArtworkFile::changes`)
+            if o.get("name").and_then(serde_json::Value::as_str) != Some(name.trim()) {
+                let changes = o.get("changes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                o.insert("changes".into(), changes.saturating_add(1).into());
+            }
             o.insert("name".into(), name.trim().into());
             // written whole or not at all: cut short, the artwork couldn't be opened
             let text = json.to_string();
             let _ = crate::project::write_atomically(&file, |p| {
-                fs::write(p, &text).map_err(|e| crate::project::file_error("renaming the artwork", e))
+                crate::storage::write(p, &text).map_err(|e| crate::project::file_error("renaming the artwork", e))
             });
         }
     }
@@ -757,6 +1009,7 @@ impl ArtworkStore {
     /// in the rest and keeps its name; the others go once emptied. With no stack picked it is a
     /// new stack, as `stack` makes. Returns its folder.
     pub fn stack_picked(&self, dirs: Vec<String>) -> String {
+        let _keeping = keeping();
         let order = self.order(&self.root);
         let wanted: Vec<String> =
             dirs.iter().map(PathBuf::from).filter(|d| self.parent_of(d) == self.root).map(|d| name_of(&d)).collect();
@@ -805,6 +1058,7 @@ impl ArtworkStore {
     /// artworks whose file is gone or unreadable but which keep a whole one from a save cut short.
     /// Returns how many it found.
     pub fn recover_lost_artworks(&self) -> u32 {
+        let _keeping = keeping();
         let shown: Vec<PathBuf> = self
             .list(None)
             .iter()
@@ -818,7 +1072,8 @@ impl ArtworkStore {
         let mut lost: Vec<PathBuf> = Vec::new();
         let mut look = vec![(self.root.clone(), 0)];
         while let Some((at, depth)) = look.pop() {
-            for dir in folders(&at) {
+            // (an artwork's kept version is no artwork of its own: see `previous.rs`)
+            for dir in folders(&at).into_iter().filter(|d| !crate::previous::is_version_folder(&name_of(d))) {
                 if !shown.contains(&dir) && mend_artwork(&dir) {
                     lost.push(dir);
                 } else if depth < 2 {
@@ -830,15 +1085,78 @@ impl ArtworkStore {
             return 0;
         }
         let stack = self.root.join(fresh_name());
-        if fs::create_dir_all(&stack).is_err() {
+        // named first: moved into a folder without its name file, they would be lost again
+        if fs::create_dir_all(&stack).is_err() || !write_stack_name(&stack, RECOVERED) {
+            let _ = fs::remove_dir_all(&stack);
             return 0;
         }
-        write_stack_name(&stack, RECOVERED);
         let moved = lost.iter().filter(|a| fs::rename(a, stack.join(name_of(a))).is_ok()).count();
         // first in the gallery
         let order: Vec<String> = std::iter::once(name_of(&stack)).chain(self.order(&self.root)).collect();
         write_order(&self.root, &order);
         moved as u32
+    }
+
+    /// The folders of the artworks kept in the gallery and its stacks that it can't show: their
+    /// documents damaged, or saved by a later version in a way this one can't read (see
+    /// `unreadable_artwork`). They are kept as they are: never opened, written over or taken away.
+    pub fn unreadable(&self) -> Vec<String> {
+        self.unreadable_folders().iter().map(|d| d.to_string_lossy().into_owned()).collect()
+    }
+
+    /// What to tell the person of the artworks the gallery can't show (see
+    /// [`ArtworkStore::unreadable`]), once: none when there are none, or when each was told before
+    /// (noted in the gallery's folder, so later runs don't tell them again; one that reads again and
+    /// later doesn't is told again). Each is named in the log as it is told.
+    pub fn take_unreadable_said(&self) -> Option<String> {
+        let _keeping = keeping();
+        let unreadable = self.unreadable_folders();
+        let mut names: Vec<String> = unreadable
+            .iter()
+            .map(|d| d.strip_prefix(&self.root).map_or_else(|_| name_of(d), |p| p.to_string_lossy().replace('\\', "/")))
+            .collect();
+        names.sort();
+        let file = self.root.join(UNREADABLE_TOLD);
+        let mut told: Vec<String> = fs::read_to_string(&file)
+            .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default();
+        told.sort();
+        if names != told {
+            let text: String = names.iter().map(|n| format!("{n}\n")).collect();
+            let kept = crate::project::write_atomically(&file, |p| {
+                crate::storage::write(p, &text).map_err(|e| crate::project::file_error("noting what was told", e))
+            });
+            if let Err(e) = kept {
+                log::warn!("{e}");
+            }
+        }
+        if names.iter().all(|n| told.contains(n)) {
+            return None;
+        }
+        for dir in &unreadable {
+            log::warn!("an artwork the gallery can't read, kept as it is: {}", dir.display());
+        }
+        let folder = if let [one] = unreadable.as_slice() { one.clone() } else { self.root.clone() };
+        Some(unreadable_said(unreadable.len(), &folder))
+    }
+}
+
+impl ArtworkStore {
+    /// See [`ArtworkStore::unreadable`]: in the gallery and in its stacks (named or not), by folder.
+    fn unreadable_folders(&self) -> Vec<PathBuf> {
+        let mut top = folders(&self.root);
+        top.sort();
+        let mut found = Vec::new();
+        for dir in top {
+            if unreadable_artwork(&dir) {
+                found.push(dir);
+            } else if read_artwork(&dir).is_none() {
+                let mut inside: Vec<PathBuf> = folders(&dir).into_iter().filter(|d| unreadable_artwork(d)).collect();
+                inside.sort();
+                found.extend(inside);
+            }
+        }
+        found
     }
 }
 
@@ -877,9 +1195,116 @@ pub fn zip_file_kind(path: String) -> ZipKind {
     }
 }
 
+/// Whether `name` is one of the files an artwork as one file holds (see [`unpack_artwork_file`]),
+/// inside its folder.
+fn artwork_file_entry(name: &str) -> bool {
+    let inside =
+        !name.contains('\\') && !name.contains(':') && name.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
+    inside
+        && (name == ARTWORK_FILE
+            || name == "thumbnail.png"
+            || (name.starts_with("layers/") && name.ends_with(".png"))
+            || (name.starts_with("timelapse/") && (name.ends_with(".jpg") || name == "timelapse/off"))
+            || name == "about/photo.jpg"
+            || name == "about/signature.json")
+}
+
+/// An artwork as one file, as early versions of the app shared it (its folder: the document, every
+/// layer, the thumbnail and the time-lapse, in a zip at `path`), unzipped into the empty folder
+/// `dir`: only the files an artwork has are taken, read an entry at a time, none outside the
+/// folder. False if it isn't one (no `artwork.json` in it), or couldn't be written (nothing then
+/// kept in `dir`). Still read; artworks are shared as packages now.
+#[uniffi::export]
+pub fn unpack_artwork_file(path: String, dir: String) -> bool {
+    let Some(zip) = procraft_engine::zip::ZipReader::open(Path::new(&path)) else { return false };
+    if !zip.names().any(|n| n == ARTWORK_FILE) {
+        return false;
+    }
+    let root = Path::new(&dir);
+    // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
+    let importing = Importing::begin(root);
+    // the document last: there and whole, all the rest is (see `made_whole`)
+    let (doc, rest): (Vec<&str>, Vec<&str>) =
+        zip.names().filter(|n| artwork_file_entry(n)).partition(|n| *n == ARTWORK_FILE);
+    let wrote = rest.into_iter().chain(doc).try_for_each(|name| -> Result<(), ()> {
+        let bytes = zip.read(name).ok_or(())?;
+        let to = root.join(name);
+        to.parent().map_or(Ok(()), fs::create_dir_all).map_err(|_| ())?;
+        crate::storage::write(to, bytes).map_err(|_| ())?;
+        crate::project::cut_short::step();
+        Ok(())
+    });
+    if wrote.is_err() {
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let _ = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+            }
+        }
+        return false;
+    }
+    importing.done();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_artwork_file_unzips_only_an_artworks_files() {
+        let dir = std::env::temp_dir().join(format!("procraft-artwork-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, entries: &[(&str, &str)]| {
+            let mut w = procraft_engine::zip::ZipWriter::new();
+            for (n, b) in entries {
+                w.add(n, b.as_bytes());
+            }
+            let path = dir.join(name);
+            fs::write(&path, w.finish()).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let old = file(
+            "old.zip",
+            &[
+                ("artwork.json", "{}"),
+                ("layers/1.png", "one"),
+                ("layers/2.png", "two"),
+                ("thumbnail.png", "thumb"),
+                ("timelapse/0001.jpg", "frame"),
+                ("../escaped.png", "no"),
+                ("layers/../../up.png", "no"),
+                ("notes.txt", "no"),
+            ],
+        );
+        let into = dir.join("artwork");
+        fs::create_dir_all(&into).unwrap();
+        assert!(unpack_artwork_file(old, into.to_string_lossy().into_owned()));
+        let mut kept: Vec<String> = Vec::new();
+        for sub in ["", "layers", "timelapse"] {
+            for e in fs::read_dir(into.join(sub)).unwrap().flatten() {
+                if e.path().is_file() {
+                    kept.push(format!("{sub}/{}", e.file_name().to_string_lossy()));
+                }
+            }
+        }
+        kept.sort();
+        assert_eq!(kept, ["/artwork.json", "/thumbnail.png", "layers/1.png", "layers/2.png", "timelapse/0001.jpg"]);
+        assert_eq!(fs::read(into.join("layers/2.png")).unwrap(), b"two");
+        assert!(!dir.join("escaped.png").exists() && !dir.join("up.png").exists());
+        // a package, or any other zip, isn't one: nothing written
+        let package = file("package.zip", &[("Document.archive", "x"), ("1A2B/Chunk.lz4", "x")]);
+        let empty = dir.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(!unpack_artwork_file(package, empty.to_string_lossy().into_owned()));
+        assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
+        assert!(!unpack_artwork_file(
+            dir.join("missing.zip").to_string_lossy().into_owned(),
+            empty.to_string_lossy().into_owned()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_zip_file_is_told_by_its_names() {
@@ -984,6 +1409,25 @@ mod tests {
             .collect()
     }
 
+    /// [`shown`] with each stack's artworks in name order (two made in the same moment have no
+    /// order of their own), the entries too.
+    fn shown_sorted(store: &ArtworkStore) -> Vec<String> {
+        let mut entries: Vec<String> = store
+            .list(None)
+            .into_iter()
+            .map(|e| match e {
+                GalleryEntry::Artwork { artwork } => artwork.name,
+                GalleryEntry::Stack { name, artworks, .. } => {
+                    let mut names: Vec<&str> = artworks.iter().map(|a| a.name.as_str()).collect();
+                    names.sort_unstable();
+                    format!("{name}[{}]", names.join(","))
+                }
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
     #[test]
     fn recovery_stacks_artworks_the_gallery_cannot_show() {
         let root = std::env::temp_dir().join(format!("procraft-recover-{}-{}", std::process::id(), fresh_name()));
@@ -992,32 +1436,45 @@ mod tests {
         // nothing lost: nothing done
         assert_eq!(store.recover_lost_artworks(), 0);
         assert_eq!(shown(&store, None), ["Shown"]);
-        // a stack that lost its name file
+        // whole but hidden, they show again with no recovery: a stack that lost its name file, and
+        // a first save cut short (no artwork file, a whole one beside it all it left)
         let stack = store.stack(vec![artwork(&store, "A", None), artwork(&store, "B", None)]);
         fs::remove_file(Path::new(&stack).join(STACK_FILE)).unwrap();
-        // one kept inside a stack's artwork, too deep to be shown
-        let kept = store.stack(vec![artwork(&store, "Outer", None)]);
-        let outer = store.list(Some(kept.clone()))[0].dir().to_owned();
-        artwork(&store, "Deep", Some(outer));
-        // a first save cut short: no artwork file, a whole one left beside it
         let cut = store.new_folder(None);
         let json = serde_json::json!({ "name": "Cut", "document": { "width": 8, "height": 8 } });
         fs::write(Path::new(&cut).join("artwork.3.tmp"), json.to_string()).unwrap();
+        // one kept inside a stack's artwork, too deep to be shown
+        let kept = store.stack(vec![artwork(&store, "Outer", None)]);
+        let outer = store.list(Some(kept.clone()))[0].dir().to_owned();
+        // (made there by hand: the store makes new folders only in the gallery and its stacks)
+        let deep = Path::new(&outer).join(fresh_name());
+        fs::create_dir_all(&deep).unwrap();
+        let json = serde_json::json!({ "name": "Deep", "document": { "width": 8, "height": 8 } });
+        fs::write(deep.join(ARTWORK_FILE), json.to_string()).unwrap();
+        // one whose artwork file can't be read, a whole one from a save cut short beside it
+        let damaged = artwork(&store, "Damaged", None);
+        let whole = fs::read(Path::new(&damaged).join(ARTWORK_FILE)).unwrap();
+        fs::write(Path::new(&damaged).join("artwork.json.7.tmp"), whole).unwrap();
+        fs::write(Path::new(&damaged).join(ARTWORK_FILE), "{\"name\": \"Dam").unwrap();
         // a save cut short mid-write leaves a part of one: nothing to mend
         let torn = store.new_folder(None);
         fs::write(Path::new(&torn).join("artwork.4.tmp"), "{\"name\": \"Tor").unwrap();
-        let mut before = shown(&store, None);
-        before.sort();
-        assert_eq!(before, ["Shown", "Stack[Outer]"]);
-        assert_eq!(store.recover_lost_artworks(), 4);
+        assert_eq!(shown_sorted(&store), ["Cut", "Shown", "Stack[A,B]", "Stack[Outer]"]);
+        assert_eq!(store.recover_lost_artworks(), 2);
         let after = shown(&store, None);
-        assert_eq!(after.len(), 3);
-        // the stack first, holding them all
+        assert_eq!(after.len(), 5);
+        // the stack first, holding them
         assert!(after[0].starts_with("Recovered Artworks["), "{after:?}");
         let mut found: Vec<&str> =
             after[0].trim_start_matches("Recovered Artworks[").trim_end_matches(']').split(',').collect();
         found.sort_unstable();
-        assert_eq!(found, ["A", "B", "Cut", "Deep"]);
+        assert_eq!(found, ["Damaged", "Deep"]);
+        // the unreadable file kept aside
+        let recovered = store.list(None).into_iter().find_map(|e| match e {
+            GalleryEntry::Stack { artworks, .. } => artworks.into_iter().find(|a| a.name == "Damaged"),
+            GalleryEntry::Artwork { .. } => None,
+        });
+        assert!(Path::new(&recovered.unwrap().dir).join("artwork.json.damaged").is_file());
         assert!(Path::new(&torn).join("artwork.4.tmp").exists());
         let _ = fs::remove_dir_all(&root);
     }
@@ -1232,6 +1689,12 @@ mod tests {
         );
         assert_eq!(pick(&["D"], false).delete_title, "Delete 1 artwork?");
         assert_eq!(pick(&["A", "D"], false).delete_title, "Delete 2 artworks?");
+        // the desktop's deletes go to the system's trash: its question ends saying so
+        let trashed = gallery_pick_ending(entries.clone(), vec![dirs["One"].clone()], false, "Gone to the bin.");
+        assert_eq!(trashed.delete_title, "Delete \u{201c}One\u{201d}?");
+        assert_eq!(trashed.delete_message, "Its 2 artworks go with it. Gone to the bin.");
+        let trashed = gallery_pick_ending(entries.clone(), vec![dirs["D"].clone()], false, "Gone to the bin.");
+        assert_eq!(trashed.delete_message, "Gone to the bin.");
         // a folder no longer shown is left out
         let mut gone = vec![dirs["A"].clone(), root.join("not-there").to_string_lossy().into_owned()];
         gone.push(dirs["D"].clone());

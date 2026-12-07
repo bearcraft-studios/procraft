@@ -66,9 +66,77 @@ class PenKeysTest {
     @Test
     fun noOtherKeyIsAButton() {
         val pen = keyboard or InputDevice.SOURCE_STYLUS
-        for (key in listOf(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_MOVE_HOME, KeyEvent.KEYCODE_STYLUS_BUTTON_PRIMARY)) {
+        for (key in listOf(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_MOVE_HOME, KeyEvent.KEYCODE_STYLUS_BUTTON_TAIL)) {
             assertNull(penKeyButton(key, pen, noLetters, "Smart Pen"))
         }
+    }
+
+    /**
+     * Android's own keys for a pen's first and second buttons are those buttons from whatever
+     * device gives them, where a tablet's own system hands them on (#440): a pen's own, the
+     * touchscreen it is read through, or one the system makes.
+     */
+    @Test
+    fun android_s_own_keys_for_a_pen_s_buttons_are_its_first_and_second_from_any_device() {
+        assertEquals(KeyEvent.KEYCODE_STYLUS_BUTTON_PRIMARY, STYLUS_PRIMARY_KEY)
+        assertEquals(KeyEvent.KEYCODE_STYLUS_BUTTON_SECONDARY, STYLUS_SECONDARY_KEY)
+        val devices = listOf(
+            Triple(keyboard or InputDevice.SOURCE_STYLUS or InputDevice.SOURCE_TOUCHSCREEN, noLetters, "lenovo-stylus"),
+            Triple(keyboard or InputDevice.SOURCE_TOUCHSCREEN, noLetters, "NVTCapacitiveTouchScreen"),
+            Triple(keyboard, letters, "Virtual"),
+        )
+        for ((sources, type, name) in devices) {
+            assertEquals(name, false, penKeyButton(KeyEvent.KEYCODE_STYLUS_BUTTON_PRIMARY, sources, type, name))
+            assertEquals(name, true, penKeyButton(KeyEvent.KEYCODE_STYLUS_BUTTON_SECONDARY, sources, type, name))
+            // its third button and its tail are the system's (a tail opens notes)
+            assertNull(name, penKeyButton(KeyEvent.KEYCODE_STYLUS_BUTTON_TERTIARY, sources, type, name))
+            assertNull(name, penKeyButton(KeyEvent.KEYCODE_STYLUS_BUTTON_TAIL, sources, type, name))
+        }
+    }
+
+    /**
+     * A button a system gives both as a key and in the pen's motion events, in either order, is one
+     * press and one let-go (#440).
+     */
+    @Test
+    fun a_button_given_as_a_key_and_in_motion_events_too_counts_once() {
+        val first = MotionEvent.BUTTON_STYLUS_PRIMARY
+        val buttons = PenButtons()
+        // the key first, then the hover events with it: one press
+        assertEquals(FIRST_BUTTON to 0, buttons.key(FIRST_BUTTON, down = true))
+        assertEquals(0 to 0, buttons.next(first, penIn = true))
+        // its key let go first, then the hover events without it: one let-go, as they show it gone
+        assertEquals(0 to 0, buttons.key(FIRST_BUTTON, down = false))
+        assertEquals(0 to FIRST_BUTTON, buttons.next(0, penIn = true))
+        // the hover events first, then the key: one press; and one let-go as the last lets go
+        assertEquals(FIRST_BUTTON to 0, buttons.next(first, penIn = true))
+        assertEquals(0 to 0, buttons.key(FIRST_BUTTON, down = true))
+        assertEquals(0 to 0, buttons.next(0, penIn = true))
+        assertEquals(0 to FIRST_BUTTON, buttons.key(FIRST_BUTTON, down = false))
+    }
+
+    /** A button that comes only as a key is held until its key lets go, whatever the pen's events leave out (#440). */
+    @Test
+    fun a_button_that_comes_only_as_a_key_is_held_until_its_key_lets_go() {
+        val buttons = PenButtons()
+        assertEquals(SECOND_BUTTON to 0, buttons.key(SECOND_BUTTON, down = true))
+        // hover and touch events that never show it let nothing go: held to erase, it erases on
+        assertEquals(0 to 0, buttons.next(0, penIn = true))
+        assertEquals(0 to 0, buttons.next(0, penIn = true, touching = true))
+        assertEquals(0 to 0, buttons.next(0, penIn = true, lifting = true))
+        assertEquals(0 to 0, buttons.next(0, penIn = true, leaving = true))
+        assertEquals(0 to SECOND_BUTTON, buttons.key(SECOND_BUTTON, down = false))
+        // the other, held by its events meanwhile, is its own
+        assertEquals(SECOND_BUTTON to 0, buttons.key(SECOND_BUTTON, down = true))
+        assertEquals(FIRST_BUTTON to 0, buttons.next(MotionEvent.BUTTON_STYLUS_PRIMARY, penIn = true))
+        assertEquals(0 to SECOND_BUTTON, buttons.key(SECOND_BUTTON, down = false))
+        assertEquals(0 to FIRST_BUTTON, buttons.next(0, penIn = true))
+        // a let-go that went elsewhere (the canvas away): the next press of its key is a press again
+        assertEquals(FIRST_BUTTON to 0, buttons.key(FIRST_BUTTON, down = true))
+        assertEquals(FIRST_BUTTON to 0, buttons.key(FIRST_BUTTON, down = true))
+        assertEquals(0 to FIRST_BUTTON, buttons.key(FIRST_BUTTON, down = false))
+        // and a let-go with none held lets nothing go
+        assertEquals(0 to 0, buttons.key(FIRST_BUTTON, down = false))
     }
 
     @Test
@@ -253,7 +321,7 @@ class PenKeysTest {
         fingerPaint = fingerPaint, oneFingerPan = oneFingerPan, undoTaps = true, rotate = true, modelFingerPaint = modelFingerPaint,
         drawAndHold = true, touch = null, pen = null, hold = GestureAction.EYEDROPPER, modifyTouch = null, modifyPen = null,
         fourTap = null, threeSwipe = null, penButton = null, penSecondButton = null, scrub = true, hoverTouch = false,
-        holdMs = 400.0, quickshapeMs = 650.0, rapidUndoMs = 650.0,
+        holdMs = 400.0, quickshapeMs = 650.0, rapidUndoMs = 650.0, liquifyRoll = true,
     )
 
     @Test
@@ -302,6 +370,70 @@ class PenKeysTest {
         assertEquals(true, told.isNew(8, KeyEvent.KEYCODE_F21))
     }
 
+    /**
+     * A key a pen's button may send goes in the log (#440): from a device that may be a pen's,
+     * whenever; with the pen near, from a touchscreen's keys or one the system made, but never from
+     * a typing keyboard, nor any with the pen away.
+     */
+    @Test
+    fun a_key_that_comes_with_the_pen_near_is_told_unless_a_keyboard_typed_it() {
+        val screen = keyboard or InputDevice.SOURCE_TOUCHSCREEN
+        assertEquals(true, keyToTell(keyboard or InputDevice.SOURCE_STYLUS, "lenovo-stylus", noLetters, virtual = false, penNear = false))
+        assertEquals(true, keyToTell(keyboard, "Lenovo Tab Pen Plus", letters, virtual = false, penNear = false))
+        assertEquals(true, keyToTell(screen, "NVTCapacitiveTouchScreen", noLetters, virtual = false, penNear = true))
+        assertEquals(true, keyToTell(keyboard, "Virtual", letters, virtual = true, penNear = true))
+        assertEquals(false, keyToTell(screen, "NVTCapacitiveTouchScreen", noLetters, virtual = false, penNear = false))
+        assertEquals(false, keyToTell(keyboard, "Virtual", letters, virtual = true, penNear = false))
+        assertEquals(false, keyToTell(keyboard, "Logitech K380", letters, virtual = false, penNear = true))
+        assertEquals(
+            "a key with the pen near: KEYCODE_F21 (scan 191), meta 0x0, from device 0000:0000 \"NVTCapacitiveTouchScreen\" (sources 0x1103)",
+            keyFacts("KEYCODE_F21", 191, 0, "device 0000:0000 \"NVTCapacitiveTouchScreen\"", screen, penNear = true),
+        )
+        assertEquals(
+            "a key from a pen: KEYCODE_STYLUS_BUTTON_PRIMARY (scan 331), meta 0x0, from device 17ef:6161 (sources 0x4103)",
+            keyFacts("KEYCODE_STYLUS_BUTTON_PRIMARY", 331, 0, "device 17ef:6161", keyboard or InputDevice.SOURCE_STYLUS, penNear = false),
+        )
+    }
+
+    /**
+     * What a pen's buttons send goes in the log (#440): the first time the pen comes, the keys its
+     * device says its buttons may come as and whether the system hands them on; then each new
+     * state of its buttons its events show, once.
+     */
+    @Test
+    fun the_log_tells_how_a_pen_s_buttons_come() {
+        assertEquals(
+            "its buttons as keys: KEYCODE_STYLUS_BUTTON_PRIMARY, KEYCODE_STYLUS_BUTTON_SECONDARY; its device's sources 0x5103; " +
+                "the system hands stylus buttons on",
+            penButtonKeysFacts(listOf("KEYCODE_STYLUS_BUTTON_PRIMARY", "KEYCODE_STYLUS_BUTTON_SECONDARY"), 0x5103, true),
+        )
+        assertEquals(
+            "its buttons as keys: none said; its device's sources 0x5002; the system ignores stylus buttons (Ignore all stylus button presses is on)",
+            penButtonKeysFacts(emptyList(), 0x5002, false),
+        )
+        assertEquals(
+            "its buttons as keys: none said; its device's sources 0x5002; the system says nothing of stylus buttons",
+            penButtonKeysFacts(emptyList(), 0x5002, null),
+        )
+        val told = PenButtonsTold()
+        // none held, none named: nothing to tell
+        assertEquals(false, told.isNew(4, 0, 0))
+        assertEquals(true, told.isNew(4, MotionEvent.BUTTON_STYLUS_PRIMARY, 0))
+        assertEquals(false, told.isNew(4, MotionEvent.BUTTON_STYLUS_PRIMARY, 0))
+        // its own press of the button, and the let-go naming it with none held, are told apart
+        assertEquals(true, told.isNew(4, MotionEvent.BUTTON_STYLUS_PRIMARY, MotionEvent.BUTTON_STYLUS_PRIMARY))
+        assertEquals(true, told.isNew(4, 0, MotionEvent.BUTTON_STYLUS_PRIMARY))
+        assertEquals(true, told.isNew(5, MotionEvent.BUTTON_STYLUS_PRIMARY, 0))
+        assertEquals(
+            "a pen's buttons: 0x20 in ACTION_BUTTON_PRESS (its button 0x20), tool stylus, source 0x5002, from device 4",
+            penButtonsFacts("ACTION_BUTTON_PRESS", 0x20, 0x20, MotionEvent.TOOL_TYPE_STYLUS, 0x5002, 4),
+        )
+        assertEquals(
+            "a pen's buttons: 0x1 in ACTION_HOVER_MOVE (its button 0x0), tool eraser, source 0x5002, from device 4",
+            penButtonsFacts("ACTION_HOVER_MOVE", 0x1, 0, MotionEvent.TOOL_TYPE_ERASER, 0x5002, 4),
+        )
+    }
+
     @Test
     fun on_the_tablet_the_mouse_turns_a_model_as_a_finger_unless_a_finger_paints_it() {
         for (modelPaint in listOf(false, true)) {
@@ -333,6 +465,76 @@ class PenKeysTest {
         assertEquals(PointerKind.FINGER, pointerKind(MotionEvent.TOOL_TYPE_FINGER, screen or InputDevice.SOURCE_STYLUS))
         // (a palm's tool type is no pen's)
         assertEquals(PointerKind.FINGER, pointerKind(5, screen or InputDevice.SOURCE_STYLUS))
+    }
+
+    /**
+     * A USB pen tablet or pen display that gives its pen as a finger (Huion's, Gaomon's, UGEE's and
+     * XP-Pen's in their Android mode) has it taken for the pen, by the device's vendor or name: it
+     * paints with the pen's settings and pressure, and is never a palm. Its own touchscreen (a pen
+     * display's, named so), the tablet's own screen and other devices' fingers stay fingers.
+     */
+    @Test
+    fun a_pen_tablet_that_gives_its_pen_as_a_finger_paints_as_the_pen() {
+        val screen = InputDevice.SOURCE_TOUCHSCREEN
+        val finger = MotionEvent.TOOL_TYPE_FINGER
+        // by vendor (Huion and Gaomon 0x256c, UGEE and XP-Pen 0x28bd), or by name
+        assertEquals(true, penTabletDevice(0x256c, "HUION Huion Tablet_H640P"))
+        assertEquals(true, penTabletDevice(0x256c, "GAOMON Gaomon Tablet_M10K"))
+        assertEquals(true, penTabletDevice(0x28bd, "UGTABLET 6 inch PenTablet"))
+        assertEquals(true, penTabletDevice(0, "HUION Kamvas 13"))
+        assertEquals(true, penTabletDevice(0x1234, "XP-Pen Deco 01 V2"))
+        assertEquals(true, penTabletDevice(0x1234, "UGEE M708"))
+        assertEquals(true, penTabletDevice(0x1234, "HANVON PenTablet"))
+        // not a pen display's own touchscreen, a tablet's built-in screen or pen, nor a Wacom (its fingers are fingers)
+        assertEquals(false, penTabletDevice(0x28bd, "UGTABLET Artist Pro 16TP Touch"))
+        assertEquals(false, penTabletDevice(0x256c, "HUION Kamvas Pro 13 Touchscreen"))
+        assertEquals(false, penTabletDevice(0, "NVTCapacitiveTouchScreen"))
+        assertEquals(false, penTabletDevice(0, "NVTCapacitivePen"))
+        assertEquals(false, penTabletDevice(0x056a, "Wacom Intuos S Finger"))
+        assertEquals(false, penTabletDevice(0, "sec_e-pen"))
+        // nor a pen tablet maker's own Android tablet's built-in screen, whatever it is named
+        assertEquals(false, penTabletDevice(0x28bd, "UGEE touch panel", builtIn = true))
+        assertEquals(false, penTabletDevice(0x28bd, "XPPen digitizer", builtIn = true))
+        assertEquals(true, penTabletDevice(0x28bd, "XPPen digitizer", builtIn = false))
+        // its finger (and an unknown tool) is the pen's tip; its pen's own tool types as ever
+        assertEquals(PointerKind.STYLUS, pointerKind(finger, screen, penTablet = true))
+        assertEquals(PointerKind.STYLUS, pointerKind(MotionEvent.TOOL_TYPE_UNKNOWN, screen, penTablet = true))
+        assertEquals(PointerKind.STYLUS, pointerKind(MotionEvent.TOOL_TYPE_STYLUS, screen, penTablet = true))
+        assertEquals(PointerKind.STYLUS_ERASER, pointerKind(MotionEvent.TOOL_TYPE_ERASER, screen, penTablet = true))
+        assertEquals(true, isPen(finger, screen, penTablet = true))
+        // never a palm, however big its contact reads
+        assertEquals(false, palmContact(finger, pointerKind(finger, screen, penTablet = true), 400f, 287f))
+        // (a mouse from it stays a mouse; other devices' fingers stay fingers)
+        assertEquals(PointerKind.MOUSE, pointerKind(MotionEvent.TOOL_TYPE_MOUSE, InputDevice.SOURCE_MOUSE, penTablet = true))
+        assertEquals(PointerKind.FINGER, pointerKind(finger, screen))
+        assertEquals(PointerKind.FINGER, pointerKind(finger, screen or InputDevice.SOURCE_STYLUS))
+        assertEquals(false, isPen(finger, screen))
+    }
+
+    /**
+     * A hand resting on the screen never paints: a contact the screen calls a palm (one that tells
+     * palms apart names them), at any size, and a finger's 25 mm or more across; a fingertip, a
+     * pen's or a mouse's contact never, nor any on a screen that says nothing of a touch's size.
+     */
+    @Test
+    fun a_palm_is_told_by_its_tool_type_or_its_size() {
+        val dpi = 287f // a Galaxy Tab S6's
+        val mm = { size: Float -> size / 25.4f * dpi }
+        // the screen's own word, whatever the size (none, a fingertip's)
+        assertEquals(true, palmContact(TOOL_TYPE_PALM, PointerKind.FINGER, 0f, dpi))
+        assertEquals(true, palmContact(TOOL_TYPE_PALM, PointerKind.FINGER, mm(10f), dpi))
+        // a finger's by its size: a fingertip and a flat thumb not, the side of a hand yes
+        assertEquals(false, palmContact(MotionEvent.TOOL_TYPE_FINGER, PointerKind.FINGER, mm(10f), dpi))
+        assertEquals(false, palmContact(MotionEvent.TOOL_TYPE_FINGER, PointerKind.FINGER, mm(19f), dpi))
+        assertEquals(true, palmContact(MotionEvent.TOOL_TYPE_FINGER, PointerKind.FINGER, mm(25f), dpi))
+        assertEquals(true, palmContact(MotionEvent.TOOL_TYPE_FINGER, PointerKind.FINGER, mm(40f), dpi))
+        // a screen that gives no size, or no dpi: no palm by size
+        assertEquals(false, palmContact(MotionEvent.TOOL_TYPE_FINGER, PointerKind.FINGER, 0f, dpi))
+        assertEquals(false, palmContact(MotionEvent.TOOL_TYPE_FINGER, PointerKind.FINGER, mm(40f), 0f))
+        assertEquals(false, palmContact(MotionEvent.TOOL_TYPE_FINGER, PointerKind.FINGER, Float.NaN, dpi))
+        // a pen's or a mouse's, however big its contact reads
+        assertEquals(false, palmContact(MotionEvent.TOOL_TYPE_STYLUS, PointerKind.STYLUS, mm(40f), dpi))
+        assertEquals(false, palmContact(MotionEvent.TOOL_TYPE_MOUSE, PointerKind.MOUSE, mm(40f), dpi))
     }
 
     @Test

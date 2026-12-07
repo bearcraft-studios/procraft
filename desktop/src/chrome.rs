@@ -9,7 +9,8 @@ use egui::layers::{PaintList, ShapeIdx};
 use egui::{Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use procraft_core::{
     CanvasInfo, CanvasSession, InterfacePart, SideBarDrag, SideBarDragState, SideBarShown, SideSliderTap, ToolKind,
-    side_slider_drag_share, side_slider_shown_percent, side_slider_tap, side_thumb_shadow,
+    side_slider_drag_share, side_slider_drags, side_slider_land, side_slider_lift, side_slider_shown_percent,
+    side_thumb_shadow,
 };
 use resvg::tiny_skia;
 
@@ -182,6 +183,196 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
     bar
 }
 
+/// The room at either end of half of the top bar moved by Edit layout, past its first and last
+/// buttons (the bar's own points).
+pub const HALF_END: f32 = 10.0;
+
+/// How long (seconds) a moved bar's corners take to turn square or round as it comes to an edge or
+/// leaves it.
+const BAR_CORNER_TIME: f32 = 0.15;
+
+/// A bar's corners as Edit layout leaves it: `radius` round all round, but square on each side of it
+/// against the window's edges (`sides`), each easing over as the bar is dragged so none snaps (under
+/// `id`). Top-left, top-right, bottom-right, bottom-left.
+pub fn bar_corners(ctx: &egui::Context, id: Id, sides: procraft_core::BarSides, radius: f32) -> [f32; 4] {
+    let square =
+        [sides.left || sides.top, sides.top || sides.right, sides.right || sides.bottom, sides.bottom || sides.left];
+    let mut corners = [0.0; 4];
+    for (i, (corner, square)) in corners.iter_mut().zip(square).enumerate() {
+        *corner = ctx.animate_value_with_time(id.with(i), if square { 0.0 } else { radius }, BAR_CORNER_TIME);
+    }
+    corners
+}
+
+/// [`bar_corners`] as egui rounds a rect's (top-left, top-right, bottom-right, bottom-left).
+pub fn corner_radius(corners: [f32; 4]) -> egui::CornerRadius {
+    let r = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+    egui::CornerRadius { nw: r(corners[0]), ne: r(corners[1]), se: r(corners[2]), sw: r(corners[3]) }
+}
+
+/// `rect` reaching `past` further out on each of `sides` (those against the window's edges): its
+/// frost, so those corners go off the window and only the free ones round.
+pub fn past_edges(rect: Rect, sides: procraft_core::BarSides, past: f32) -> Rect {
+    let by = |on: bool| if on { past } else { 0.0 };
+    Rect::from_min_max(
+        rect.min - vec2(by(sides.left), by(sides.top)),
+        rect.max + vec2(by(sides.right), by(sides.bottom)),
+    )
+}
+
+/// How long half of the top bar is (`left`, else the right) laid in a row, its gaps those of a bar
+/// `width` wide (its own points): its buttons, gaps and ends.
+pub fn half_length(left: bool, width: f32) -> f32 {
+    let (tool_gap, action_gap) = pc::bar_gaps(width);
+    if left {
+        HALF_END * 2.0 + pc::GALLERY_WIDTH + (pc::BAR_BUTTON_WIDTH + action_gap) * 4.0
+    } else {
+        HALF_END * 2.0 + pc::BAR_BUTTON_WIDTH * 5.0 + tool_gap * 4.0
+    }
+}
+
+/// The top bar's halves where Edit layout moved them, or as they slide into a side or out of it
+/// (`places`, the left's then the right's: its top-left in the window, and whether it stands upright;
+/// one `gone` into its side not drawn), each on glass of its own, which goes into
+/// `glass`; as [`top_bar`] draws them, at the size a plugin gives the top bar, its buttons where they
+/// show. Upright, each button stands in a column, Gallery's word reading up it. Round at its ends,
+/// each is square on its sides against the window's edges (`edges`, as `places`).
+#[allow(clippy::too_many_arguments)]
+pub fn top_bar_halves(
+    ctx: &egui::Context,
+    look: &mut Look,
+    tool: ToolKind,
+    colour: Color32,
+    brightness: f32,
+    lit: &Lit,
+    places: [procraft_core::BarPlace; 2],
+    edges: [procraft_core::BarSides; 2],
+    gone: [bool; 2],
+    glass: &mut Vec<f32>,
+) -> Bar {
+    let mut bar = Bar::default();
+    let k = crate::panel::part_scale(ctx, InterfacePart::TopBar);
+    let width = ctx.content_rect().width() / k;
+    let (tool_gap, action_gap) = pc::bar_gaps(width);
+    for (((left, place), sides), gone) in [true, false].into_iter().zip(places).zip(edges).zip(gone) {
+        // (collapsed into its side: out of sight, its tab there instead)
+        if gone {
+            continue;
+        }
+        let at = pos2(place.x, place.y);
+        let length = half_length(left, width);
+        let r = Rect::from_min_size(
+            at,
+            if place.vertical { vec2(pc::BAR_HEIGHT, length) } else { vec2(length, pc::BAR_HEIGHT) },
+        );
+        let to_window = scaled_from(at, k);
+        let round = pc::BAR_HEIGHT / 2.0;
+        let corners = bar_corners(ctx, Id::unique("top bar half corners").with(left), sides, round);
+        frost(glass, to_window.mul_rect(past_edges(r, sides, round)), round * k, ctx.pixels_per_point());
+        let gap = if left { action_gap } else { tool_gap };
+        egui::Area::new(Id::unique("top bar half").with(left)).fixed_pos(at).order(Order::Middle).show(ctx, |ui| {
+            ui.ctx().set_transform_layer(ui.layer_id(), to_window);
+            look.set_zoom(ui.layer_id(), k);
+            ui.painter().rect_filled(r, corner_radius(corners), argb(pc::BAR));
+            crate::screen::claim(ui, r);
+            let mut along = HALF_END;
+            let mut next = |w: f32| {
+                let rect = if place.vertical {
+                    Rect::from_min_size(
+                        pos2(r.center().x - pc::BAR_BUTTON_HEIGHT / 2.0, r.top() + along),
+                        vec2(pc::BAR_BUTTON_HEIGHT, w),
+                    )
+                } else {
+                    Rect::from_min_size(
+                        pos2(r.left() + along, r.center().y - pc::BAR_BUTTON_HEIGHT / 2.0),
+                        vec2(w, pc::BAR_BUTTON_HEIGHT),
+                    )
+                };
+                along += w + gap;
+                rect
+            };
+            let mut tap = |ui: &Ui, which: BarButton, rect: Rect| {
+                bar.rects.push((which, to_window.mul_rect(rect)));
+                let response = ui.interact(rect, ui.scope_id().with(which), Sense::click());
+                if response.clicked() {
+                    bar.pressed = Some(which);
+                }
+                let (since, dragging) = ui.input(|i| (i.pointer.press_start_time(), i.pointer.is_decidedly_dragging()));
+                if response.is_pointer_button_down_on()
+                    && !dragging
+                    && let Some(since) = since
+                {
+                    bar.down = Some((which, since));
+                }
+            };
+            if left {
+                let gallery = next(pc::GALLERY_WIDTH);
+                tap(ui, BarButton::Gallery, gallery);
+                let ink = argb(pc::BAR_TEXT);
+                if place.vertical {
+                    // reading up the column
+                    let galley =
+                        crate::look::wrapped(ui.painter(), "Gallery", 18.0, Weight::Medium, ink, f32::INFINITY);
+                    let size = galley.size();
+                    let corner = pos2(gallery.center().x - size.y / 2.0, gallery.center().y + size.x / 2.0);
+                    let shape =
+                        egui::epaint::TextShape::new(corner, galley, ink).with_angle(-std::f32::consts::FRAC_PI_2);
+                    ui.painter().add(shape);
+                } else {
+                    text(
+                        ui.painter(),
+                        pos2(gallery.left(), gallery.center().y - 1.0),
+                        Align2::LEFT_CENTER,
+                        "Gallery",
+                        18.0,
+                        Weight::Medium,
+                        ink,
+                    );
+                }
+                let actions = [
+                    (BarButton::Actions, &icons::ACTIONS, 36.0, lit.actions),
+                    (BarButton::Adjustments, &icons::ADJUSTMENTS, 36.0, lit.adjustments),
+                    (BarButton::Selection, &icons::SELECTION, 33.0, lit.selection),
+                    (BarButton::Transform, &icons::TRANSFORM, 44.0, lit.transform),
+                ];
+                for (which, icon, glyph, on) in actions {
+                    let rect = next(pc::BAR_BUTTON_WIDTH);
+                    tap(ui, which, rect);
+                    let l = highlight(ui.ctx(), ui.scope_id().with(("lit", which)), on);
+                    let disc = mix(argb(pc::ACTION_DISC), argb(pc::BAR_GLYPH_SELECTED), l);
+                    ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, disc);
+                    look.icon(ui, icon, rect.center(), glyph, mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l));
+                }
+            } else {
+                let tools = [
+                    (BarButton::Paint, &icons::BRUSH, !lit.panel_open && tool == ToolKind::Paint),
+                    (BarButton::Smudge, &icons::SMUDGE, !lit.panel_open && tool == ToolKind::Smudge),
+                    (BarButton::Erase, &icons::ERASE, !lit.panel_open && tool == ToolKind::Erase),
+                    (BarButton::Layers, &icons::LAYERS, lit.layers),
+                ];
+                for (which, icon, on) in tools {
+                    let rect = next(pc::BAR_BUTTON_WIDTH);
+                    tap(ui, which, rect);
+                    let l = highlight(ui.ctx(), ui.scope_id().with(("lit", which)), on);
+                    look.icon(ui, icon, rect.center(), 44.0, mix(argb(pc::BAR_GLYPH), argb(pc::BAR_GLYPH_SELECTED), l));
+                }
+                let rect = next(pc::BAR_BUTTON_WIDTH);
+                ui.painter().circle_filled(rect.center(), pc::COLOR_DOT / 2.0, colour);
+                if brightness < DARK_RING_BELOW {
+                    ui.painter().circle_stroke(
+                        rect.center(),
+                        pc::COLOR_DOT / 2.0 - 0.5,
+                        Stroke::new(1.0, argb(pc::COLOR_RING)),
+                    );
+                }
+                bar.rects.push((BarButton::Colour, to_window.mul_rect(rect)));
+            }
+            look.set_zoom(ui.layer_id(), 1.0);
+        });
+    }
+    bar
+}
+
 /// What shows `k` times as big from `at`: from where it is laid out to where it shows.
 pub fn scaled_from(at: Pos2, k: f32) -> TSTransform {
     TSTransform::from_translation(at.to_vec2())
@@ -240,11 +431,12 @@ pub enum Slider {
     Opacity,
 }
 
-/// What the side bar's buttons were asked: undo, redo, and the modify button tapped or held.
+/// What the side bar's buttons were asked: undo and redo (how many times this frame: held, they
+/// go on), and the modify button tapped or held.
 #[derive(Default)]
 pub struct SideTaps {
-    pub undo: bool,
-    pub redo: bool,
+    pub undo: u32,
+    pub redo: u32,
     pub modify_tapped: bool,
     pub modify_down: bool,
     /// A slider was let go or a notch saved or taken away: the brush's settings changed.
@@ -267,6 +459,11 @@ pub struct SideBar {
     pub slider_look: procraft_core::SliderLook,
     modify: Option<ModifyDrag>,
     settle: Option<Settle>,
+    /// Where Edit layout moved it (its top-left in the window), standing upright there; none while
+    /// it is against its edge.
+    pub moved: Option<Pos2>,
+    /// Moved, its sides against the window's edges (square; the rest round).
+    pub edges: Option<procraft_core::BarSides>,
 }
 
 /// The modify button pressed: the bar's drag, and where the bar shows as it goes.
@@ -294,7 +491,17 @@ struct Press {
     which: Slider,
     raw: f32,
     since: std::time::Instant,
-    moved: bool,
+    /// Where it landed (the window's points), when (the interface's time, seconds), the slider's
+    /// value then, and whether its panel was up.
+    origin: Pos2,
+    at: f64,
+    from: f32,
+    panel_was_up: bool,
+    /// Whether the thumb jumped under it as it landed, whether it has gone far enough along to
+    /// drag the thumb, and where it was last (the window's points).
+    jumped: bool,
+    dragged: bool,
+    last: Pos2,
     /// Held still long enough to bring up the panel: let go, it is no tap.
     held: bool,
 }
@@ -353,6 +560,11 @@ impl SideBar {
         let bar_bottom = crate::panel::bar_shown(&ctx);
         let now = ctx.input(|i| i.time);
         let rest = fit_side_bar(window, right, scale, bar_bottom, centre);
+        // where Edit layout moved it, if it did
+        let rest = match self.moved {
+            Some(at) => SideBarFit { at, ..rest },
+            None => rest,
+        };
         let fit = self.shown_at(&ctx, rest, right, now);
         // stretched toward the pointer: placed that far out, and reaching back to the window's edge
         let stretch = (fit.at.x - rest.at.x).abs() / scale;
@@ -368,10 +580,17 @@ impl SideBar {
         // its frost goes past the window's edge, so that side's corners are square
         let ppp = ctx.pixels_per_point();
         let body = side_bar_body(bar, stretch, right);
-        let past = if right {
-            body.with_max_x(body.right() + pc::SIDE_BAR_CORNER)
-        } else {
-            body.with_min_x(body.left() - pc::SIDE_BAR_CORNER)
+        // (moved by Edit layout: square only on its sides against the window's edges)
+        let c = pc::SIDE_BAR_CORNER;
+        let corners = match self.edges {
+            Some(sides) => bar_corners(&ctx, Id::unique("side bar corners"), sides, c),
+            None if right => [c, 0.0, 0.0, c],
+            None => [0.0, c, c, 0.0],
+        };
+        let past = match self.edges {
+            Some(sides) => past_edges(body, sides, c),
+            None if right => body.with_max_x(body.right() + c),
+            None => body.with_min_x(body.left() - c),
         };
         frost(backdrops, to_window.mul_rect(past), pc::SIDE_BAR_CORNER * scale, ppp);
         // the tracks' thin glass, unless a plugin has them frosted as the bar's glass under them is
@@ -391,10 +610,9 @@ impl SideBar {
             // translucent, with windows where the slider tracks are: they show what is behind;
             // square against the window's edge, reaching back to it however it is stretched
             let inset = bar.left() - body.left();
-            look.shape(ui, "side bar", (right, track_height.to_bits(), stretch.to_bits()), body, |pixmap, t| {
+            let key = (right, track_height.to_bits(), stretch.to_bits(), corners.map(f32::to_bits));
+            look.shape(ui, "side bar", key, body, |pixmap, t| {
                 let mut pb = tiny_skia::PathBuilder::new();
-                let c = pc::SIDE_BAR_CORNER;
-                let corners = if right { [c, 0.0, 0.0, c] } else { [0.0, c, c, 0.0] };
                 round_rect(&mut pb, Rect::from_min_size(pos2(0.0, 0.0), body.size()), corners);
                 let windows = tracks.map(|(_, y, _)| {
                     let left = x(SLIDER_LEFT, pc::SLIDER_WIDTH) + inset;
@@ -418,7 +636,7 @@ impl SideBar {
                 self.slider(ui, look, session, which, rect, value);
             }
             // a slider held still brings up its panel too
-            if let Some(press) = self.pressed.as_mut().filter(|p| !p.moved && !p.held) {
+            if let Some(press) = self.pressed.as_mut().filter(|p| !p.dragged && !p.held) {
                 if press.since.elapsed() >= HOLD {
                     press.held = true;
                     self.panel = Some(press.which);
@@ -448,12 +666,13 @@ impl SideBar {
                 [(&icons::UNDO, info.can_undo, 430.5, true), (&icons::REDO, info.can_redo, 472.5, false)]
             {
                 let rect = at(5.0, y - shorter * 2.0, 40.0, 41.0);
-                let tapped = ui.interact(rect, ui.scope_id().with(("side", undo)), Sense::click()).clicked();
-                if tapped && enabled {
+                // held, each goes on undoing or redoing until let go
+                let times = repeating(ui, rect, ui.scope_id().with(("side", undo)));
+                if times > 0 && enabled {
                     if undo {
-                        taps.undo = true;
+                        taps.undo = times;
                     } else {
-                        taps.redo = true;
+                        taps.redo = times;
                     }
                 }
                 // a 50 frame shown 36 across; turning on or off (a stroke kept, the last step
@@ -566,12 +785,14 @@ impl SideBar {
         self.modify.as_ref().is_some_and(|m| m.shown.state == SideBarDragState::Moving)
     }
 
-    /// An upright slider moved by dragging anywhere on it: the thumb follows the pointer (not
-    /// jumping to it), finer the farther out to the side the pointer goes, 1 at the top. Moved or
-    /// held still, its panel comes up and stays up when it is let go; its thumb tapped brings the
-    /// panel up or takes it away; a tap elsewhere on the track takes the thumb there (and the
-    /// panel away). Its notches (saved values) show as marks on the track; a value dragged near
-    /// one is pulled onto it, and a tap on one goes there. On a notch, the thumb shows a blue bar.
+    /// An upright slider, 1 at the top, as the core's side slider rules say: a press landing well
+    /// off the thumb takes it there at once (and a panel up away), a tablet pen's from closer by
+    /// than a finger's or the mouse's; one gone a few points along drags it from there, finer the
+    /// farther out to the side the pointer goes, and so does one that lands on or near the thumb,
+    /// from where the thumb is. Dragged or held still, its panel comes up and stays up when it is
+    /// let go; its thumb tapped quickly brings the panel up or takes it away. Its notches (saved
+    /// values) show as marks on the track; a value dragged near one is pulled onto it, and a press
+    /// landing on one goes there. On a notch, the thumb shows a blue bar.
     fn slider(&mut self, ui: &Ui, look: &mut Look, session: &CanvasSession, which: Slider, rect: Rect, value: f32) {
         let size = which == Slider::Size;
         let travel = rect.height() - pc::THUMB_HEIGHT - pc::THUMB_INSET * 2.0;
@@ -580,44 +801,85 @@ impl SideBar {
             Slider::Size => session.set_brush_size(v),
             Slider::Opacity => session.set_brush_opacity(v),
         };
+        // the thumb's reach either side of its middle, in the slider's values, and what a point on
+        // the track stands for (the thumb's middle there)
+        let reach = pc::THUMB_HEIGHT / 2.0 / travel;
+        let value_at = |y: f32| 1.0 - (y - rect.top() - pc::THUMB_INSET - pc::THUMB_HEIGHT / 2.0) / travel;
+        let now = ui.input(|i| i.time);
+        let pointer = ui.input(|i| i.pointer.latest_pos());
         if response.is_pointer_button_down_on() && self.pressed.is_none_or(|p| p.which != which) {
-            self.pressed =
-                Some(Press { which, raw: value, since: std::time::Instant::now(), moved: false, held: false });
+            let origin = ui.input(|i| i.pointer.press_origin()).or(pointer).unwrap_or(rect.center());
+            let mut press = Press {
+                which,
+                raw: value,
+                since: std::time::Instant::now(),
+                origin,
+                at: now,
+                from: value,
+                panel_was_up: self.panel == Some(which),
+                jumped: false,
+                dragged: false,
+                last: origin,
+                held: false,
+            };
+            // landing well off the thumb (points from its middle; a tablet pen's reach is shorter,
+            // landing where it points), the thumb goes there at once, onto a notch it lands on, and
+            // a panel up goes
+            let thumb_y = rect.top() + pc::THUMB_INSET + pc::THUMB_HEIGHT / 2.0 + travel * (1.0 - value);
+            let off = (origin.x - rect.center().x).hypot(origin.y - thumb_y);
+            let pen = crate::pen::mouse_pen().is_some();
+            if let Some(to) = side_slider_land(value_at(origin.y), off, pen, reach, session.slider_notches(size)) {
+                set(to);
+                press.raw = to;
+                press.jumped = true;
+                self.panel = None;
+            }
+            self.pressed = Some(press);
         }
-        if let Some(press) = self.pressed.as_mut().filter(|p| p.which == which) {
-            let dy = response.drag_delta().y;
-            if dy != 0.0 {
-                if !press.moved {
-                    self.panel = Some(which);
-                }
-                press.moved = true;
+        if let Some(press) = self.pressed.as_mut().filter(|p| p.which == which)
+            && let Some(at) = pointer
+        {
+            // gone a few points along, it drags the thumb: the whole way from where it landed (a
+            // wobble as it taps moves nothing)
+            if !press.dragged && side_slider_drags(at.y - press.origin.y) {
+                press.dragged = true;
+                self.panel = Some(which);
+            }
+            let dy = at.y - press.last.y;
+            if press.dragged && dy != 0.0 {
                 // the farther out to the side the pointer is, the finer the thumb follows it
-                let across = response.interact_pointer_pos().map_or(0.0, |p| p.x - rect.center().x);
+                let across = at.x - rect.center().x;
                 press.raw = (press.raw - dy / travel * side_slider_drag_share(across)).clamp(0.0, 1.0);
                 set(session.slider_notch_at(size, press.raw).unwrap_or(press.raw));
+                press.last = at;
+            } else if !press.dragged {
+                press.last.x = at.x;
             }
         }
-        // a tap on the thumb brings up the panel (or takes it away); elsewhere the thumb goes
-        // there (or onto a notch's mark there)
-        if response.clicked()
-            && !self.pressed.is_some_and(|p| p.held)
-            && let Some(p) = response.interact_pointer_pos()
+        // let go, the panel stays up; a quick tap on the thumb brings it up or takes it away (a jump
+        // was done as it landed)
+        if !response.is_pointer_button_down_on()
+            && let Some(press) = self.pressed.filter(|p| p.which == which)
         {
-            let at = 1.0 - (p.y - rect.top() - pc::THUMB_INSET - pc::THUMB_HEIGHT / 2.0) / travel;
-            let reach = pc::THUMB_HEIGHT / 2.0 / travel;
-            match side_slider_tap(at, value, reach, session.slider_notches(size), self.panel.is_some()) {
-                SideSliderTap::Panel => self.panel = Some(which),
-                SideSliderTap::ClosePanel => self.panel = None,
-                SideSliderTap::Jump { value } => {
-                    set(value);
-                    self.panel = None;
-                }
-            }
-        }
-        // let go, the panel stays up
-        if !response.is_pointer_button_down_on() && self.pressed.is_some_and(|p| p.which == which) {
             self.pressed = None;
             self.changed = true;
+            if !press.held {
+                let at = pointer.map_or(press.origin.y, |p| p.y);
+                let seconds = now - press.at;
+                match side_slider_lift(
+                    value_at(at),
+                    press.from,
+                    reach,
+                    press.jumped,
+                    press.dragged,
+                    seconds,
+                    press.panel_was_up,
+                ) {
+                    Some(SideSliderTap::Panel) => self.panel = Some(which),
+                    Some(SideSliderTap::ClosePanel) => self.panel = None,
+                    _ => {}
+                }
+            }
         }
         let notches = session.slider_notches(size);
         let on_notch = notches.iter().any(|n| (n - value).abs() < 1e-4);
@@ -768,6 +1030,64 @@ pub fn stamp_key(stamp: &[u8], side: usize) -> u64 {
     side.hash(&mut h);
     stamp.hash(&mut h);
     h.finish()
+}
+
+/// A button at `rect` pressed and let go over it: a tap, however far the press slid on it and
+/// however long it was held, as a touch screen's buttons take one. A tablet's pen slides a few
+/// points as it taps (a small tablet makes each of its millimetres several of the screen's points),
+/// past what a click allows (6 points, and 0.8 s; held that long by touch, a click is a press and
+/// hold), so its taps on the side bar's undo and redo were lost.
+/// A button at `rect` that goes on while held (the side bar's Undo and Redo): how many times it is
+/// done this frame. A press let go soon inside it is done once as it is let go; held, it is done
+/// again as often as the shared core times it ([`procraft_core::button_repeats`]) until let go.
+fn repeating(ui: &Ui, rect: Rect, id: Id) -> u32 {
+    // (a drag too, so a press that slides stays down until it is let go: a pen's tap may slide a
+    // few points, and one slid off is none)
+    let response = ui.interact(rect, id, Sense::click_and_drag());
+    let (now, at) = ui.input(|i| (i.time, i.pointer.interact_pos()));
+    let key = id.with("held since");
+    let held = ui.data(|d| d.get_temp::<(f64, u32)>(key));
+    let down = response.is_pointer_button_down_on();
+    match held {
+        Some((since, done)) if down => {
+            let due = procraft_core::button_repeats(now - since);
+            ui.data_mut(|d| d.insert_temp(key, (since, due)));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            due.saturating_sub(done)
+        }
+        None if down => {
+            ui.data_mut(|d| d.insert_temp(key, (now, 0u32)));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            0
+        }
+        Some((since, _)) => {
+            ui.data_mut(|d| d.remove::<(f64, u32)>(key));
+            let to_local = ui.ctx().layer_transform_from_global(ui.layer_id()).unwrap_or_default();
+            let inside = at.is_some_and(|at| rect.contains(to_local * at));
+            u32::from(inside && procraft_core::button_tapped(now - since))
+        }
+        // pressed and let go between two frames
+        None => u32::from(response.clicked()),
+    }
+}
+
+pub(crate) fn tapped_inside(ui: &Ui, rect: Rect, id: Id) -> bool {
+    let response = ui.interact(rect, id, Sense::click());
+    let (pressed, released, at) =
+        ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
+    let key = id.with("pressed on");
+    let mut down = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    if pressed {
+        down = response.is_pointer_button_down_on() || response.clicked();
+    }
+    let mut tapped = false;
+    if released {
+        let to_local = ui.ctx().layer_transform_from_global(ui.layer_id()).unwrap_or_default();
+        tapped = down && at.is_some_and(|at| rect.contains(to_local * at));
+        down = false;
+    }
+    ui.data_mut(|d| d.insert_temp(key, down));
+    tapped || response.clicked()
 }
 
 /// The side bar's body laid out at `bar` (its own points, placed out from its edge by `stretch`
@@ -952,6 +1272,60 @@ mod tests {
             assert!(c.abs_diff(c0) <= 3, "{c} {c0}");
         }
         assert_eq!(super::track_colour(Some(f32::NAN)), crate::look::argb(pc::SLIDER_TRACK));
+    }
+
+    /// The side sliders go by the core's rules, as the tablet apps do: a press landing well off the
+    /// thumb takes it there as it lands (not as it lifts), and brings no panel; a wobble under five
+    /// points moves nothing, and lifted quickly on the thumb brings the panel up, a second quick tap
+    /// taking it away; a slow tap does neither; a press beside the thumb within its reach stays
+    /// where it is, and dragged from there moves the thumb the whole way from where it landed.
+    #[test]
+    fn a_slider_jumps_to_a_press_landing_off_its_thumb_and_drags_only_past_five_points() {
+        let mut h = Hand::new();
+        h.session.set_brush_size(0.7);
+        h.frame(Vec::new());
+        // 60 points below the thumb, on the track
+        let far = h.on_size(0.7) + vec2(0.0, 60.0);
+        h.down(far);
+        let jumped = h.size();
+        assert!(jumped < 0.4 && jumped > 0.1, "{jumped}");
+        assert_eq!(h.side.panel, None);
+        h.up(far);
+        assert!((h.size() - jumped).abs() < 1e-6);
+        assert_eq!(h.side.panel, None, "a jump brings no panel");
+        // on the thumb, a 4 point wobble: nothing moves, and lifted quickly the panel comes up
+        let on = h.on_size(jumped);
+        h.down(on);
+        h.frame(vec![Event::PointerMoved(on + vec2(0.0, 4.0))]);
+        assert!((h.size() - jumped).abs() < 1e-6, "a wobble moved it to {}", h.size());
+        h.up(on + vec2(0.0, 4.0));
+        assert_eq!(h.side.panel, Some(Slider::Size));
+        h.tap(on);
+        assert_eq!(h.side.panel, None);
+        // a slow tap on the thumb (a fifth of a second): nothing
+        h.down(on);
+        for _ in 0..12 {
+            h.frame(Vec::new());
+        }
+        h.up(on);
+        assert_eq!(h.side.panel, None);
+        // beside the thumb within a finger's reach (20 points): it stays, then dragged 30 up from
+        // there, it moves as far as the press went
+        let beside = on + vec2(0.0, 20.0);
+        h.down(beside);
+        assert!((h.size() - jumped).abs() < 1e-6, "jumped to {}", h.size());
+        for k in 1..=6 {
+            h.frame(vec![Event::PointerMoved(beside - vec2(0.0, 5.0 * k as f32))]);
+        }
+        h.up(beside - vec2(0.0, 30.0));
+        let fit = fit_side_bar(Rect::from_min_size(Pos2::ZERO, WINDOW), false, 1.0, pc::BAR_HEIGHT, h.centre);
+        let travel = fit.track - pc::THUMB_HEIGHT - pc::THUMB_INSET * 2.0;
+        let moved = h.size() - jumped;
+        assert!(
+            moved > 0.0 && (moved * travel - 30.0 * procraft_core::side_slider_drag_share(0.0)).abs() < 1.0,
+            "{moved}"
+        );
+        assert_eq!(h.side.panel, Some(Slider::Size));
     }
 
     #[test]

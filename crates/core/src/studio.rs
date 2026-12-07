@@ -6,16 +6,30 @@ use std::sync::Arc;
 use procraft_engine::brush::{
     Brush, FULL_GRAIN_MOST, FullGrain, GrainFile, MaterialSource, ResetPoint, ShapeFile, Source, StockImage,
 };
+use procraft_engine::brushfile::Texture;
 use procraft_engine::curve::Curve;
 use procraft_engine::geom::{Affine, Vec2};
 use procraft_engine::studio::{MAX_GRAIN_SCALE, SliderCurve};
 use procraft_engine::textures;
 use procraft_gpu::{SphereLook, SpherePreview, wgpu};
 
+use crate::stock_images;
 use crate::{CanvasSession, PenSample, PointerKind, State, ToolKind};
 
 /// The curve through `points` (x, y pairs on the unit square) at `count` (2 to 1024) evenly
 /// spaced x from 0 to 1: the curve as strokes apply it, for drawing.
+/// Laid upright (the pad over the settings), a studio window wider than this (points) lists its
+/// pages by icon and name on a card 320 across, as laid side by side; narrower, by icon alone in a
+/// rail 81 across (a small tablet held upright).
+const PAGES_NAMED_PAST: f32 = 800.0;
+
+/// Whether the studio laid upright in a window `width` points across lists its pages by name on a
+/// card rather than by icon in a rail (see [`PAGES_NAMED_PAST`]).
+#[uniffi::export]
+pub fn studio_pages_named(width: f32) -> bool {
+    width > PAGES_NAMED_PAST
+}
+
 #[uniffi::export]
 pub fn curve_samples(points: Vec<f32>, count: u32) -> Vec<f32> {
     let pts: Vec<Vec2> = points.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
@@ -46,6 +60,25 @@ pub fn source_library(grain: bool) -> Vec<SourceImage> {
         .into_iter()
         .chain(images.into_iter().map(|i| SourceImage { name: i.name.to_owned(), pixels: i.pixels }))
         .collect()
+}
+
+/// Names in the studio's Shape or Grain tab, in picker order.
+#[uniffi::export]
+pub fn studio_source_library(grain: bool) -> Vec<String> {
+    stock_images::library(grain).iter().map(|entry| entry.name.clone()).collect()
+}
+
+/// A picker image, at thumbnail size or at the size used by the source editor.
+#[uniffi::export]
+pub fn studio_library_image(grain: bool, index: u32, full_size: bool) -> Vec<u8> {
+    let Some(entry) = stock_images::library(grain).get(index as usize) else { return Vec::new() };
+    let Some(source) = stock_images::source(textures::stock_key(&entry.stock.name), entry.stock.inverted) else {
+        return Vec::new();
+    };
+    if full_size && let Some(pixels) = source.pixels.sharper(source.pixels.most_side()) {
+        return pixels;
+    }
+    source.pixels.to_vec()
 }
 
 /// `pixels` (a square greyscale image, of any size) made to repeat without seams: the grain
@@ -471,6 +504,48 @@ impl CanvasSession {
         true
     }
 
+    /// Picks one of the bundled images by its place in the studio's Source Library.
+    pub fn set_studio_library_source(&self, kind: SourceKind, index: u32) -> bool {
+        let Some(entry) = stock_images::library(kind.grain_like()).get(index as usize) else { return false };
+        let stock = &entry.stock;
+        let texture = Texture::Stock { name: stock.name.clone(), inverted: stock.inverted };
+        let (image, source, hardness) = match kind {
+            SourceKind::Shape => crate::brush_files::shape_for(&texture),
+            SourceKind::Grain => {
+                let (image, source) = crate::brush_files::grain_for(&texture, None);
+                (image, source, None)
+            }
+            SourceKind::Metallic | SourceKind::Roughness => {
+                let (image, source) = crate::brush_files::material_for(&texture);
+                (image, source, None)
+            }
+        };
+        let mut st = self.shared.lock();
+        let Some(brush) = st.studio_brush() else { return false };
+        let (own, shipped, _) = sources(brush, kind);
+        if *own == source && *shipped == image {
+            return false;
+        }
+        let Some(brush) = st.studio_change() else { return false };
+        if kind == SourceKind::Shape {
+            brush.shape_file = None;
+            if let Some(hardness) = hardness {
+                brush.hardness = hardness;
+            }
+        }
+        if kind == SourceKind::Grain {
+            brush.grain_file = source.as_ref().and_then(|source| {
+                let width = stock_images::width_of(source)?;
+                Some(GrainFile { source: source.id, width, full: None })
+            });
+        }
+        let (own, shipped, named) = sources(brush, kind);
+        *own = source;
+        *shipped = image;
+        *named = Some(stock.clone());
+        true
+    }
+
     /// Studio control `key`'s own pressure curve, as x, y pairs (0..1); empty while it has none
     /// (or for a slider that can't have one).
     pub fn studio_slider_curve(&self, key: String) -> Vec<f32> {
@@ -546,14 +621,26 @@ impl CanvasSession {
             speed_distance: st.input.speed_distance,
             tip_attached,
             tilt_known: st.input.tilt_known,
+            pressure_scale: st.input.pressure_scale,
         };
+    }
+
+    /// How far the pressure of the pen drawing the strokes to come reaches (see
+    /// [`crate::pen_pressure_scale`]): on an iPad, its Pencil's most force, so an ordinary press
+    /// is full and a harder one presses past it; 1 where a pen's pressure is its share of full.
+    pub fn set_pen_pressure_scale(&self, scale: f32) {
+        let scale = if scale.is_finite() { scale.clamp(1.0, 16.0) } else { 1.0 };
+        self.shared.lock().input.pressure_scale = scale;
     }
 
     /// Whether the pen drawing the strokes to come says how it leans (as each platform's input
     /// tells it). One that doesn't draws as a finger does: no lean at all, the tilt switches of
     /// its brushes out of the way.
+    ///
+    /// Told as each pen touch comes down, before it: in its place among the touches' input, never
+    /// waiting on the canvas (see `touch/mail.rs`).
     pub fn set_pen_tilt_known(&self, known: bool) {
-        self.shared.lock().input.tilt_known = known;
+        self.tell_touches(true, move |s| s.shared.lock().input.tilt_known = known);
     }
 
     /// How far input must move for the speed dynamics to count it as fast, as a part of the usual
@@ -595,7 +682,7 @@ impl CanvasSession {
         let st = &mut *guard;
         let Some(((set, index), _)) = st.studio.as_ref() else { return };
         let (set, index) = (*set, *index);
-        let origin = st.library.get(set).and_then(|s| s.origins.get(index)).copied().flatten();
+        let origin = st.library.get(set).and_then(|s| s.origin(index));
         let start = st.origin_brush(origin);
         if let Some(brush) = st.studio_brush() {
             let name = std::mem::take(&mut brush.name);
@@ -609,25 +696,10 @@ impl CanvasSession {
     /// Paints with the brush `other` has open in its studio (else its current tool's brush), as
     /// big as its preview size and in `color` (sRGB 0..1): for a drawing pad.
     pub fn paint_like(&self, other: std::sync::Arc<CanvasSession>, r: f32, g: f32, b: f32) {
-        let brush = {
-            let st = other.shared.lock();
-            let (set, index) = st.studio.as_ref().map_or_else(|| st.brush_ref(st.tool), |(at, _)| *at);
-            st.library.get(set).and_then(|s| s.brushes.get(index)).cloned()
-        };
-        let Some(brush) = brush else { return };
+        let Some(brush) = pad_brush(&other) else { return };
         let mut st = self.shared.lock();
         st.finish_stroke();
-        st.tool = crate::ToolKind::Paint;
-        // the size slider's place for the size the pad draws at
-        let size = procraft_engine::preview::pad_size_share(&brush).powf(1.0 / procraft_engine::brush::SIZE_CURVE);
-        let (set, index) = st.paint_brush;
-        if let Some(slot) = st.library.get_mut(set).and_then(|s| s.brushes.get_mut(index)) {
-            *slot = brush;
-        }
-        let sliders = st.sliders_mut();
-        sliders.size = size;
-        sliders.opacity = 1.0;
-        st.color = [r, g, b].map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 });
+        st.paint_with(brush, [r, g, b]);
     }
 
     /// Starts keeping this canvas's strokes, to draw them again as the brush changes (the brush
@@ -641,28 +713,31 @@ impl CanvasSession {
 
     /// Draws the kept strokes again on a cleared layer, with the brush as it is now.
     pub fn replay_strokes(&self) {
-        let strokes = {
-            let mut st = self.shared.lock();
-            match st.pad_strokes.as_mut() {
-                Some(kept) => std::mem::take(kept),
-                None => return,
-            }
-        };
-        self.clear_layer();
-        // drawn as they were, they are kept again as they go
-        for (pointer, input) in strokes {
-            if input.is_empty() {
-                continue;
-            }
-            self.stroke_begin(pointer, input);
-            self.stroke_end(Vec::new());
+        self.pad_pictures_ahead();
+        let mut guard = self.shared.lock();
+        let told = self.replay_strokes_held(&mut guard);
+        drop(guard);
+        if told {
+            self.tell_plugins(crate::plugin_run::Hook::StrokeKept);
         }
+    }
+
+    /// Clears the layer the pad's strokes are drawn on again (see [`CanvasSession::replay_strokes`]),
+    /// behind what is queued: nothing laid or read back here. (The Clear of the layers' menu lays
+    /// all that is queued under the canvas's lock and reads back what is painted, for an undo step
+    /// the pad has no use for: on a weak GPU a pad drawn again as a slider moved held its lock for
+    /// seconds so, and a touch on the pad waited behind it.)
+    fn wipe_pad(&self) {
+        let mut guard = self.shared.lock();
+        self.wipe_pad_held(&mut guard);
     }
 
     /// This canvas (the brush studio's pad) paints like `studio`'s brush being edited, in colour
     /// (`r`, `g`, `b`), and its kept strokes are drawn again that way, on a thread of its own:
-    /// asked again meanwhile, the newest ask is done next and those between are skipped. Frames
-    /// wait while the strokes are drawn, so the pad never shows them half redrawn.
+    /// asked again meanwhile, the newest ask is done next and those between are skipped. The pad
+    /// is held while the strokes are drawn, so it never shows them half redrawn. A pen or finger
+    /// on the pad is waited for: its stroke goes on as it began, and is drawn again with the rest
+    /// once it lifts (the brush changed as it drew ended it, and the rest of it drew nothing: #470).
     pub fn sync_pad(self: std::sync::Arc<Self>, studio: std::sync::Arc<CanvasSession>, r: f32, g: f32, b: f32) {
         {
             let mut sync = self.shared.pad_sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -675,6 +750,11 @@ impl CanvasSession {
         let pad = std::sync::Arc::clone(&self);
         std::thread::spawn(move || {
             loop {
+                // the frames lay what they still lay of the last redraw first, the pad let go
+                // meanwhile: with the frames held they couldn't, and the pad's clearing waited a
+                // quarter of a second for them, then laid all of it at once under the pad's lock
+                // (seconds of a weak GPU's, a touch on the pad waiting behind them), to clear it
+                pad.shared.await_frames_laid_while_drawn();
                 let next = {
                     let mut sync = pad.shared.pad_sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     match sync.next.take() {
@@ -686,14 +766,20 @@ impl CanvasSession {
                     }
                 };
                 let (studio, [r, g, b]) = next;
-                pad.paint_like(studio, r, g, b);
-                pad.shared.lock().holding_frames = true;
-                pad.replay_strokes();
-                let mut guard = pad.shared.lock();
+                let Some(brush) = pad_brush(&studio) else { continue };
+                // its pictures drawn before the pad is held, as a stroke's are
+                let size = pad_slider_size(&brush);
+                crate::big_pictures::read_ahead(&crate::big_pictures::reached_at(&brush, size));
+                crate::brushes::draw_these(&crate::brushes::pictures_to_draw(&brush));
+                let mut guard = pad.held_once_lifted();
                 let st = &mut *guard;
-                st.holding_frames = false;
-                st.frame_held = false;
-                pad.shared.frame(st);
+                st.finish_stroke();
+                st.paint_with(brush, [r, g, b]);
+                let told = pad.replay_strokes_held(st);
+                drop(guard);
+                if told {
+                    pad.tell_plugins(crate::plugin_run::Hook::StrokeKept);
+                }
             }
         });
     }
@@ -713,14 +799,16 @@ impl CanvasSession {
     }
 
     /// Draws the pad's sample scribble across it (wrapped round the sphere when it is one), kept
-    /// like a stroke until one's own replaces it.
+    /// like a stroke until one's own replaces it. Never over strokes of one's own: asked for late
+    /// (the pad's first frame slow to come, or its window given again), it wiped them, and cut a
+    /// stroke being drawn (#515).
     pub fn draw_sample_scribble(&self) {
         {
             let mut st = self.shared.lock();
-            let (w, h) = (st.doc.width() as f32, st.doc.height() as f32);
-            let scale = st.display_scale;
-            let scribble = if st.sphere.is_some() { sphere_scribble(w, h, scale) } else { pad_scribble(w, h, scale) };
-            st.pad_strokes = Some(vec![(crate::PointerKind::Stylus, scribble)]);
+            if !st.pad_sample && st.pad_strokes.as_ref().is_some_and(|kept| !kept.is_empty()) {
+                return;
+            }
+            st.pad_strokes = Some(vec![(crate::PointerKind::Stylus, sample_scribble(&st))]);
             st.pad_sample = true;
         }
         self.replay_strokes();
@@ -764,7 +852,9 @@ impl CanvasSession {
         let sample = std::mem::replace(&mut self.shared.lock().pad_sample, false);
         if sample {
             self.forget_strokes();
-            self.clear_layer();
+            // (on the app's thread, as the pen lands: the Clear of the layers' menu waited there for
+            // the frames to lay the scribble, then read back what was painted)
+            self.wipe_pad();
         }
     }
 
@@ -792,11 +882,162 @@ impl CanvasSession {
         let st = &mut *guard;
         st.studio_second = false;
         let Some(((set, index), before)) = st.studio.take() else { return };
-        if !keep && let Some(brush) = st.library.get_mut(set).and_then(|s| s.brushes.get_mut(index)) {
+        let Some(brush) = st.library.get_mut(set).and_then(|s| s.brushes.get_mut(index)) else { return };
+        if keep {
+            keep_studio_thumbnail(brush, before);
+        } else {
             // a reset point made meanwhile stays
             let reset = brush.reset_point.take();
             *brush = Brush { reset_point: reset, ..before };
         }
+    }
+}
+
+fn keep_studio_thumbnail(brush: &mut Brush, before: Brush) {
+    if before.thumbnail.is_some() {
+        let same = crate::drawn_previews::look_key(brush) == crate::drawn_previews::look_key(&before);
+        if same {
+            brush.thumbnail = before.thumbnail;
+        } else if brush.thumbnail == before.thumbnail {
+            brush.thumbnail = None;
+        }
+    }
+    if let (Some(second), Some(was)) = (brush.secondary.as_deref_mut(), before.secondary) {
+        keep_studio_thumbnail(second, *was);
+    }
+}
+
+impl CanvasSession {
+    /// The pictures of the pad's brushes still to be drawn, drawn before the pad is held: its
+    /// paint brush's, and its eraser's if a stroke of a pen's eraser end is kept.
+    fn pad_pictures_ahead(&self) {
+        let eraser = self
+            .shared
+            .lock()
+            .pad_strokes
+            .as_ref()
+            .is_some_and(|kept| kept.iter().any(|(pointer, _)| *pointer == PointerKind::StylusEraser));
+        self.brush_pictures_ahead(PointerKind::Stylus);
+        if eraser {
+            self.brush_pictures_ahead(PointerKind::StylusEraser);
+        }
+    }
+
+    /// Draws the kept strokes again on a cleared layer (see [`CanvasSession::replay_strokes`]),
+    /// the pad held all the while, so a touch on it comes before or after them all, never between
+    /// two of them (where it ended the one being drawn again, and the rest of its input went into
+    /// the next: #470); whether plugins are to be told a stroke was kept.
+    fn replay_strokes_held(&self, st: &mut State) -> bool {
+        let Some(kept) = st.pad_strokes.as_mut() else { return false };
+        let strokes = std::mem::take(kept);
+        self.wipe_pad_held(st);
+        // drawn as they were, they are kept again as they go
+        let mut told = false;
+        for (pointer, input) in strokes {
+            if input.is_empty() {
+                continue;
+            }
+            self.stroke_begin_held(st, pointer, input);
+            told |= self.stroke_end_held(st, Vec::new());
+        }
+        told
+    }
+
+    /// The brush studio's pad (a canvas keeping its strokes) made as big as its window, which is
+    /// `st`'s size now (the tablet turned, the studio laid out side by side or stacked, the window
+    /// split): a canvas of that size takes the old one's place, and the pad's strokes are drawn
+    /// again on it, its sample scribble across it anew. (It kept the first window's size, and a
+    /// stroke past that laid no ink: the pad seemed to stop answering, #515.) Whether plugins are
+    /// to be told a stroke was kept; nothing done for another canvas, or a pad that size already.
+    pub(crate) fn pad_follows_window(&self, st: &mut State) -> bool {
+        if st.pad_strokes.is_none() {
+            return false;
+        }
+        let most = procraft_engine::document::canvas_edge_most();
+        let (w, h) = (st.window_size.0.min(most), st.window_size.1.min(most));
+        if (st.doc.width(), st.doc.height()) == (w, h) {
+            return false;
+        }
+        st.finish_stroke();
+        st.settle();
+        st.doc = st.doc.resized(w, h);
+        // the old canvas let go before the new one is made (two at once may not fit a small GPU)
+        st.canvas = None;
+        st.ensure_canvas();
+        st.view = Some(st.fitted_view());
+        st.reconfigure = true;
+        st.revision += 1;
+        if st.canvas.is_none() {
+            // (no device yet: the canvas is made with the first frame, and drawn on as the pad is)
+            self.shared.frame(st);
+            return false;
+        }
+        if st.pad_sample {
+            st.pad_strokes = Some(vec![(PointerKind::Stylus, sample_scribble(st))]);
+        }
+        self.replay_strokes_held(st)
+    }
+
+    fn wipe_pad_held(&self, st: &mut State) {
+        st.finish_stroke();
+        st.settle();
+        let current = st.doc.current();
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.clear_layer(current);
+        }
+        self.shared.frame(st);
+    }
+
+    /// The pad held, once no pen or finger is on it (see `State::pad_touching`): it is let go
+    /// between looks; held whatever after [`TOUCH_WAIT_MOST`] (a lift never told).
+    fn held_once_lifted(&self) -> parking_lot::MutexGuard<'_, State> {
+        let until = std::time::Instant::now() + TOUCH_WAIT_MOST;
+        loop {
+            let guard = self.shared.lock();
+            if !guard.pad_touching || std::time::Instant::now() >= until {
+                return guard;
+            }
+            drop(guard);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+}
+
+/// The pad's sample scribble across it as it is now, wrapped round the sphere when it is one.
+fn sample_scribble(st: &State) -> Vec<PenSample> {
+    let (w, h) = (st.doc.width() as f32, st.doc.height() as f32);
+    let scale = st.display_scale;
+    if st.sphere.is_some() { sphere_scribble(w, h, scale) } else { pad_scribble(w, h, scale) }
+}
+
+/// How long the pad's redraw waits for a pen or finger on it to lift, at most.
+const TOUCH_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The brush `other` has open in its studio, else its current tool's brush.
+fn pad_brush(other: &CanvasSession) -> Option<Brush> {
+    let st = other.shared.lock();
+    let (set, index) = st.studio.as_ref().map_or_else(|| st.brush_ref(st.tool), |(at, _)| *at);
+    st.library.get(set).and_then(|s| s.brushes.get(index)).cloned()
+}
+
+/// The size slider's place for the size a pad draws `brush` at.
+fn pad_slider_size(brush: &Brush) -> f32 {
+    procraft_engine::preview::pad_size_share(brush).powf(1.0 / procraft_engine::brush::SIZE_CURVE)
+}
+
+impl State {
+    /// The pad paints with `brush`, as big as its preview size, in `color` (sRGB 0..1).
+    fn paint_with(&mut self, brush: Brush, color: [f32; 3]) {
+        self.tool = crate::ToolKind::Paint;
+        let size = pad_slider_size(&brush);
+        let (set, index) = self.paint_brush;
+        if let Some(slot) = self.library.get_mut(set).and_then(|s| s.brushes.get_mut(index)) {
+            *slot = brush;
+        }
+        let sliders = self.sliders_mut();
+        sliders.size = size;
+        sliders.opacity = 1.0;
+        self.color = color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 });
     }
 }
 
@@ -1209,11 +1450,29 @@ mod naming {
         let s = CanvasSession::new(64, 64);
         // in the set of ours from before, whose brushes are no dual brushes
         let l = s.brush_library().len() as u32 - 1;
+        // (its brushes the user's own: ones the app comes with don't combine)
+        s.shared.lock().library[l as usize].origins.fill(None);
         assert!(s.select_brush(l, 0) && s.combine_brushes(l, 0, 1));
         s.studio_begin();
         s.studio_show_second(true);
         assert_eq!(s.set_studio_name("Pair".to_owned()), "Pair");
         s.studio_end(true);
         assert_eq!(name(&s, l as usize, 0), "Pair");
+    }
+}
+
+#[cfg(test)]
+mod pages_tests {
+    /// The tester's tablet held upright, wider than a small one: the pages are listed by name on
+    /// the card (they were icons in a narrow rail, the dual brush's previews cut off); a small
+    /// tablet upright (744 across) keeps the rail, as measured.
+    #[test]
+    fn a_wide_upright_studio_lists_its_pages_by_name() {
+        for wide in [810.0, 820.0, 834.0, 1024.0] {
+            assert!(super::studio_pages_named(wide), "{wide}");
+        }
+        for narrow in [744.0, 768.0, 800.0] {
+            assert!(!super::studio_pages_named(narrow), "{narrow}");
+        }
     }
 }

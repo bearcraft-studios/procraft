@@ -8,6 +8,10 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!-- Plugins' HTTP requests (docs/plugins/v2.md): only a plugin someone turned on, with
+         Restricted mode off, makes one; the app itself goes online for nothing -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"
@@ -59,6 +63,12 @@
                 <data android:pathSuffix=".procraft-plugin" />
                 <data android:pathPattern=".*\\.procraft-plugin" />
                 <data android:pathPattern=".*\\..*\\.procraft-plugin" />
+                <data android:pathSuffix=".craft-plugin" />
+                <data android:pathPattern=".*\\.craft-plugin" />
+                <data android:pathPattern=".*\\..*\\.craft-plugin" />
+                <data android:pathSuffix=".tooncraft-plugin" />
+                <data android:pathPattern=".*\\.tooncraft-plugin" />
+                <data android:pathPattern=".*\\..*\\.tooncraft-plugin" />
                 <data android:pathSuffix=".procraftplugin" />
                 <data android:pathPattern=".*\\.procraftplugin" />
                 <data android:pathPattern=".*\\..*\\.procraftplugin" />
@@ -98,6 +108,9 @@
                 <data android:pathSuffix=".vbr" />
                 <data android:pathPattern=".*\\.vbr" />
                 <data android:pathPattern=".*\\..*\\.vbr" />
+                <data android:pathSuffix=".bundle" />
+                <data android:pathPattern=".*\\.bundle" />
+                <data android:pathPattern=".*\\..*\\.bundle" />
                 <data android:pathSuffix=".aco" />
                 <data android:pathPattern=".*\\.aco" />
                 <data android:pathPattern=".*\\..*\\.aco" />
@@ -122,6 +135,12 @@
                 <data android:pathSuffix=".procraft-plugin" />
                 <data android:pathPattern=".*\\.procraft-plugin" />
                 <data android:pathPattern=".*\\..*\\.procraft-plugin" />
+                <data android:pathSuffix=".craft-plugin" />
+                <data android:pathPattern=".*\\.craft-plugin" />
+                <data android:pathPattern=".*\\..*\\.craft-plugin" />
+                <data android:pathSuffix=".tooncraft-plugin" />
+                <data android:pathPattern=".*\\.tooncraft-plugin" />
+                <data android:pathPattern=".*\\..*\\.tooncraft-plugin" />
                 <data android:pathSuffix=".procraftplugin" />
                 <data android:pathPattern=".*\\.procraftplugin" />
                 <data android:pathPattern=".*\\..*\\.procraftplugin" />
@@ -161,6 +180,9 @@
                 <data android:pathSuffix=".vbr" />
                 <data android:pathPattern=".*\\.vbr" />
                 <data android:pathPattern=".*\\..*\\.vbr" />
+                <data android:pathSuffix=".bundle" />
+                <data android:pathPattern=".*\\.bundle" />
+                <data android:pathPattern=".*\\..*\\.bundle" />
                 <data android:pathSuffix=".aco" />
                 <data android:pathPattern=".*\\.aco" />
                 <data android:pathPattern=".*\\..*\\.aco" />

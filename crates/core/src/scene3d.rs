@@ -20,7 +20,6 @@ use procraft_engine::stroke::StrokeBuilder;
 use procraft_engine::studio::MAX_GRAIN_SCALE;
 use procraft_engine::usd::{read_usd, read_usdc, read_usdz};
 use procraft_engine::view::View;
-use procraft_gpu::wgpu::util::DeviceExt as _;
 use procraft_gpu::{
     Canvas, Gpu, Light, Lighting, MOST_LIGHTS, MeshView, Orbit, SharedStroke, ShownSelection, StrokeStyle, StrokeTool,
     wgpu,
@@ -116,7 +115,7 @@ impl CanvasSession {
             c.record_outside_change(name);
         }
         st.flush();
-        let step = st.canvas.as_ref().and_then(Canvas::undo_step);
+        let step = st.canvas.as_deref().and_then(Canvas::undo_step);
         if let (Some(step), Some(scene)) = (step, st.scene.as_mut()) {
             if scene.look_steps.len() >= MOST_JOINT_STEPS {
                 scene.look_steps.remove(0);
@@ -132,7 +131,7 @@ impl CanvasSession {
 /// has been drawn, and until then the pixels it was opened with.
 pub(crate) struct TextureSet {
     doc: Document,
-    canvas: Option<Canvas>,
+    canvas: Option<Box<Canvas>>,
     pending: Pixels,
     /// A layer to fill with one colour (premultiplied RGBA8) when its canvas is made, unless
     /// pixels wait for it: a new set's Base Layer, with what the model's material gives.
@@ -397,7 +396,7 @@ pub fn unpack_model_artwork(path: String, dir: String) -> bool {
         let bytes = zip.read(name).ok_or(())?;
         let to = root.join(name);
         to.parent().map_or(Ok(()), fs::create_dir_all).map_err(|_| ())?;
-        fs::write(to, bytes).map_err(|_| ())
+        crate::storage::write(to, bytes).map_err(|_| ())
     });
     if wrote.is_err() {
         let _ = fs::remove_dir_all(root);
@@ -453,7 +452,7 @@ pub(crate) struct Scene {
     /// Each texture set's side (pixels).
     texture_size: u32,
     /// The stroke as drawn on the screen: a canvas the window's size, and what it covers.
-    screen: Option<(Document, Canvas)>,
+    screen: Option<(Document, Box<Canvas>)>,
     bounds: IRect,
     /// Each set's picture as last shown on the model: its canvas's composite count, and whether
     /// it was the session's canvas then (its levels are made again when either changes).
@@ -906,7 +905,7 @@ impl Scene {
         let (doc, screen) = self.screen.as_mut()?;
         let view = self.view.as_mut()?;
         screen.render(gpu, doc, None);
-        let seen = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let seen = gpu.texture(&wgpu::TextureDescriptor {
             label: Some("layer as seen"),
             size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -1027,13 +1026,13 @@ impl CanvasSession {
             }
         }
         let session = CanvasSession::with_document(empty_texture(side), name, own);
-        session.shared.lock().scene = Some(scene);
+        session.shared.lock().scene = Some(Box::new(scene));
         Ok(session)
     }
 
     /// The model painted on, if this is one.
     pub fn model_info(&self) -> Option<ModelInfo> {
-        self.shared.lock().scene.as_ref().map(ModelInfo::of)
+        self.shared.lock().scene.as_deref().map(ModelInfo::of)
     }
 
     /// Each texture set's layers, in order, whichever is painted on; none unless a model is open.
@@ -1080,8 +1079,7 @@ impl CanvasSession {
         let (Some(gpu), Some(scene), Some(canvas)) = (st.gpu.as_ref(), st.scene.as_mut(), st.canvas.as_mut()) else {
             return false;
         };
-        let texture = gpu.device.create_texture_with_data(
-            &gpu.queue,
+        let texture = gpu.texture_with_data(
             &wgpu::TextureDescriptor {
                 label: Some("picture placed on the model"),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -1092,7 +1090,6 @@ impl CanvasSession {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
-            wgpu::util::TextureDataOrder::LayerMajor,
             &image.rgba,
         );
         let first = PicturePlace::first((w, h), size);
@@ -1864,7 +1861,9 @@ impl CanvasSession {
             zip.add(file, png);
         }
         let bytes = zip.finish();
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("exporting the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error("exporting the model", e))
+        })
     }
 
     /// The artwork, saved to `dir` first, as one file at `path` that comes back whole in another
@@ -1876,7 +1875,7 @@ impl CanvasSession {
         let mut zip = procraft_engine::zip::ZipWriter::new();
         zip_folder(&mut zip, root, root).map_err(|e| file_error("saving", e))?;
         let bytes = zip.finish();
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("saving", e)))
+        write_atomically(Path::new(&path), |p| crate::storage::write(p, &bytes).map_err(|e| file_error("saving", e)))
     }
 
     /// Writes the model as a glTF binary at `path`, for a viewer that shows it in the room: as
@@ -1910,7 +1909,9 @@ impl CanvasSession {
             })
             .collect();
         let bytes = procraft_engine::gltf::write_glb(&mesh, &parts);
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("exporting the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error("exporting the model", e))
+        })
     }
 
     /// Writes the model as a USDZ package at `path`: the mesh with a preview-surface material
@@ -1918,7 +1919,9 @@ impl CanvasSession {
     pub fn export_model_usdz(&self, path: String) -> Result<(), MobileError> {
         let files = self.model_files()?;
         let bytes = procraft_engine::usd::write_usdz(&files.mesh, &files.images);
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("exporting the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error("exporting the model", e))
+        })
     }
 }
 
@@ -1940,7 +1943,9 @@ impl CanvasSession {
                 .chain(images.occlusion.iter().map(|(_, png)| ("AmbientOcclusion", png)));
             for (channel, png) in named {
                 let path = dir.join(format!("{name}-{channel}.png"));
-                write_atomically(&path, |p| fs::write(p, png).map_err(|e| file_error("exporting the textures", e)))?;
+                write_atomically(&path, |p| {
+                    crate::storage::write(p, png).map_err(|e| file_error("exporting the textures", e))
+                })?;
                 out.push(path.to_string_lossy().into_owned());
             }
         }
@@ -1952,7 +1957,9 @@ impl CanvasSession {
     pub fn export_model_render(&self, path: String, transparent: bool) -> Result<(), MobileError> {
         let (w, h, rgba) = self.model_picture(transparent)?;
         let png = crate::project::rgba_png(w, h, &rgba);
-        write_atomically(Path::new(&path), |p| fs::write(p, &png).map_err(|e| file_error("rendering the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &png).map_err(|e| file_error("rendering the model", e))
+        })
     }
 
     /// The model as the window shows it, on the canvas's surround, as a JPEG at `path`.
@@ -1960,14 +1967,18 @@ impl CanvasSession {
         let (w, h, rgba) = self.model_picture(false)?;
         let rgb = crate::project::onto_white(&crate::project::straight_alpha(&rgba))?;
         let bytes = procraft_engine::jpeg::encode(&rgb, w, h, crate::project::JPEG_QUALITY);
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("rendering the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error("rendering the model", e))
+        })
     }
 
     /// The model as the window shows it, on the canvas's surround, as a TIFF at `path`.
     pub fn export_model_tiff(&self, path: String) -> Result<(), MobileError> {
         let (w, h, rgba) = self.model_picture(false)?;
         let bytes = procraft_engine::formats::tiff(w, h, 72.0, &[], &rgba);
-        write_atomically(Path::new(&path), |p| fs::write(p, &bytes).map_err(|e| file_error("rendering the model", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error("rendering the model", e))
+        })
     }
 }
 
@@ -2092,7 +2103,7 @@ impl CanvasSession {
             self.exported(0.95 * (i + 1) as f32 / count as f32);
         }
         let bytes = gif.ok_or_else(|| file_error("saving", "there are no frames"))?.finish();
-        write_atomically(Path::new(&path), |f| fs::write(f, &bytes).map_err(|e| file_error("saving", e)))?;
+        write_atomically(Path::new(&path), |f| crate::storage::write(f, &bytes).map_err(|e| file_error("saving", e)))?;
         self.exported(1.0);
         Ok(())
     }
@@ -2314,7 +2325,7 @@ fn waiting_picture(gpu: &Gpu, set: &mut TextureSet, stroke: &SharedStroke) -> Re
 /// strokes carried onto the model, drawing them in `stroke`, and goes without brush images.
 fn set_canvas(gpu: &Gpu, set: &mut TextureSet, stroke: &SharedStroke) -> Result<(), String> {
     if set.canvas.is_none() {
-        let mut c = Canvas::for_drawn_strokes(gpu, &set.doc, stroke).map_err(|e| e.to_string())?;
+        let mut c = Box::new(Canvas::for_drawn_strokes(gpu, &set.doc, stroke).map_err(|e| e.to_string())?);
         for (id, pixels) in set.take_pending() {
             if let Err(e) = c.upload_layer(gpu, id, &pixels) {
                 log::error!("opening a texture set's layer: {e}");
@@ -2533,13 +2544,15 @@ impl State {
 pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapshot) -> Result<(), MobileError> {
     let file = dir.join(format!("model.{}", model.source.extension));
     if !file.exists() {
-        write_atomically(&file, |p| fs::write(p, &model.source.bytes).map_err(|e| file_error("saving the model", e)))?;
+        write_atomically(&file, |p| {
+            crate::storage::write(p, &model.source.bytes).map_err(|e| file_error("saving the model", e))
+        })?;
     }
     let mtl = dir.join("model.mtl");
     if let Some(text) = model.source.mtl.as_ref()
         && !mtl.exists()
     {
-        write_atomically(&mtl, |p| fs::write(p, text).map_err(|e| file_error("saving the model", e)))?;
+        write_atomically(&mtl, |p| crate::storage::write(p, text).map_err(|e| file_error("saving the model", e)))?;
     }
     let side = model.saved.texture_size;
     // the maps, written once: they don't change
@@ -2834,7 +2847,7 @@ impl State {
             c.record_outside_change(name);
             self.flush();
             if let Some(s) = steps.get_mut(to.0) {
-                *s = self.canvas.as_ref().and_then(Canvas::undo_step);
+                *s = self.canvas.as_deref().and_then(Canvas::undo_step);
             }
         }
         let Some(scene) = self.scene.as_mut() else { return };
@@ -3011,7 +3024,7 @@ impl State {
     /// The selection as fills take it: on a model, kept to the meshes picked.
     pub(crate) fn reach_selection(&mut self) -> Option<procraft_engine::selection::Mask> {
         let selection = self.selection.clone();
-        let Some(reach) = self.scene.as_mut().and_then(Scene::reach) else { return selection };
+        let Some(reach) = self.scene.as_deref_mut().and_then(Scene::reach) else { return selection };
         let Some(mut within) = selection else { return Some(reach) };
         for (c, r) in within.data.iter_mut().zip(&reach.data) {
             *c = ((u16::from(*c) * u16::from(*r) + 127) / 255) as u8;
@@ -3022,7 +3035,7 @@ impl State {
     /// An adjustment opens: on a model with meshes picked, it keeps to them, as it does to a
     /// selection, until [`State::scene_selection_back`].
     pub(crate) fn scene_selection_for_adjustment(&mut self) {
-        if self.scene.as_mut().and_then(Scene::reach).is_none() {
+        if self.scene.as_deref_mut().and_then(Scene::reach).is_none() {
             return;
         }
         let narrowed = self.reach_selection();
@@ -3047,7 +3060,7 @@ impl State {
 
     /// How the selection shows on the model from now on, if there is one.
     pub(crate) fn scene_selection_look(&mut self, look: Option<procraft_gpu::SelectionLook>) {
-        let mask = self.canvas.as_ref().and_then(Canvas::selection_view).cloned();
+        let mask = self.canvas.as_deref().and_then(Canvas::selection_view).cloned();
         let Some(scene) = self.scene.as_mut() else { return };
         let part = scene.current;
         let Some(view) = scene.view.as_mut() else { return };
@@ -3079,7 +3092,7 @@ impl State {
 
     /// Why a stroke on the model can't land, if it can't.
     pub(crate) fn scene_blocked(&self) -> Option<crate::layers::Blocked> {
-        self.scene.as_ref().filter(|_| self.scene_shown()).and_then(Scene::why_blocked)
+        self.scene.as_deref().filter(|_| self.scene_shown()).and_then(Scene::why_blocked)
     }
 
     /// The texel of the texture set painted on under window point (`x`, `y`), on a shown model:
@@ -3199,7 +3212,7 @@ impl State {
         if stale {
             let doc = Document::new(size.0.max(1), size.1.max(1));
             match Canvas::new(gpu, &doc) {
-                Ok(c) => scene.screen = Some((doc, c)),
+                Ok(c) => scene.screen = Some((doc, Box::new(c))),
                 Err(e) => return log::error!("3D stroke canvas: {e}"),
             }
         }
@@ -3254,7 +3267,7 @@ impl State {
                 canvas.set_stroke_grain(&gpu.device, grain);
             }
         }
-        self.stroke = Some(builder);
+        self.stroke = Some(Box::new(builder));
         if !laid {
             self.begin_material_strokes(&brush, canvas_style, current);
         }
@@ -3631,14 +3644,14 @@ impl State {
             for k in 1..=2usize {
                 let session_own = part == scene.current && scene.channel == k;
                 let canvas = if session_own {
-                    self.canvas.as_ref()
+                    self.canvas.as_deref()
                 } else {
                     scene
                         .channels
                         .get(part)
                         .and_then(|c| c.get(k - 1))
                         .and_then(|s| s.as_ref())
-                        .and_then(|s| s.canvas.as_ref())
+                        .and_then(|s| s.canvas.as_deref())
                 };
                 let key = canvas.map(|c| (c.composites(), session_own));
                 let Some(shown) = scene.channel_shown.get_mut(part).and_then(|c| c.get_mut(k - 1)) else { continue };
@@ -3680,6 +3693,7 @@ impl State {
                 regions: &self.backdrops,
                 windows: &self.backdrop_windows,
                 sigma: crate::BACKDROP_SIGMA_PT * self.display_scale,
+                window_sigma: crate::WINDOW_SIGMA_PT * self.display_scale,
             };
             canvas.frost_over(gpu, target, format, size, s, backdrop, &mut |encoder, small, (w, h)| match studio {
                 Some(orbit) => view.render_studio(gpu, encoder, small, w, h, clear, orbit),
@@ -4043,6 +4057,47 @@ mod tests {
         s.stroke_end(vec![sample(100.0, 130.0, 100.0)]);
         frame(&s, 200);
         assert!(painted(&s) > 100);
+    }
+
+    /// #444's follow-up: where the GPU reads what it draws into 32-bit floats back as nothing (as
+    /// a PowerVR Rogue GE8320's OpenGL ES, which can't filter them: see the GPU crate's
+    /// `float_reads.rs`), a pen's stroke across a model paints its texture as on a full GPU, within
+    /// a step of 8 bits here and there: the nearest surface is found in a float's bytes, where in
+    /// floats every surface would seem behind it and the stroke lay nothing. On any backend
+    /// (OpenGL with `WGPU_BACKEND=gl`).
+    #[test]
+    fn a_stroke_paints_a_model_where_full_floats_read_as_nothing() {
+        let (Ok(full), Ok(weak)) = (Gpu::headless(), Gpu::headless()) else { return eprintln!("skipped: no GPU") };
+        weak.settle_float_reads(wgpu::TextureFormat::R32Float, false);
+        let [(on_full, full_n), (on_weak, weak_n)] = [full, weak].map(|gpu| {
+            let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 256).unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu);
+                st.ensure_canvas();
+            }
+            frame(&s, 200);
+            s.stroke_begin(PointerKind::Stylus, vec![sample(70.0, 100.0, 0.0)]);
+            frame(&s, 200);
+            s.stroke_add((1..16).map(|i| sample(70.0 + i as f32 * 4.0, 100.0, f64::from(i) * 8.0)).collect());
+            frame(&s, 200);
+            s.stroke_end(vec![sample(134.0, 100.0, 140.0)]);
+            frame(&s, 200);
+            let n = painted(&s);
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            assert_eq!(gpu.errors(), 0);
+            (canvas.read_composite(gpu).unwrap(), n)
+        });
+        let most = on_full.iter().zip(&on_weak).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let differ = on_full.iter().zip(&on_weak).filter(|(a, b)| a != b).count();
+        eprintln!(
+            "painted {full_n} texels on a full GPU, {weak_n} on the weak; {most} apart at most, {differ} channels"
+        );
+        assert!(full_n > 100 && weak_n > 100, "{full_n} {weak_n}");
+        assert!(most <= 2, "{most}");
     }
 
     #[test]

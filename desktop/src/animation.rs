@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 
 use egui::emath::TSTransform;
 use egui::{Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, pos2, vec2};
-use procraft_core::{AnimationPlayback, AnimationSettings, CanvasSession, Palettes, animation_next_step};
+use procraft_core::{
+    AnimationPlayback, AnimationSettings, CanvasSession, FramePicture, Palettes, ScrollMotion, animation_next_due,
+    animation_next_step, scroll_drag, scroll_drag_velocity, scroll_motion, scroll_motion_at,
+};
 
 use crate::colours::HarmonyKind;
 use crate::compact_colours::{self, CompactColours};
@@ -58,9 +61,9 @@ struct Track {
     /// Dragged by the pointer; the frame shown last as it passed the middle.
     dragging: bool,
     shown: Option<usize>,
-    /// Sliding to a frame: from, to, since; and whether it ends a drag (the frame then becomes the
-    /// current one).
-    slide: Option<(f32, f32, Instant, bool)>,
+    /// A frame chosen by a click, or a timeline released by a drag.
+    slide: Option<(f32, f32, Instant)>,
+    coast: Option<(ScrollMotion, f64)>,
     /// The frame it last settled on.
     focus: Option<usize>,
 }
@@ -257,8 +260,12 @@ impl AnimationBar {
             Some(next) => {
                 p.at = next.at;
                 p.step = next.step;
-                p.due = Some(now + frame_time(settings));
-                ctx.request_repaint_after(frame_time(settings));
+                // on the beat, however late this frame came (#445)
+                let late = now.saturating_duration_since(due).as_secs_f64() * 1000.0;
+                let next_ms = animation_next_due(0.0, late, settings.fps).max(0.0);
+                let next_due = due + Duration::from_secs_f64(next_ms / 1000.0);
+                p.due = Some(next_due);
+                ctx.request_repaint_after(next_due.saturating_duration_since(now));
             }
             // a single pass ends on its last frame, still shown
             None => p.due = None,
@@ -299,18 +306,26 @@ impl AnimationBar {
             }
         }
         self.thumbs.retain(|id, _| frames.contains(id));
+        let mut waiting = false;
         for &id in frames {
-            match session.frame_thumbnail(id, FRAME_THUMB_SIDE) {
-                Some(t) => {
+            match session.frame_picture(id, FRAME_THUMB_SIDE) {
+                FramePicture::Shown { picture: t } => {
                     let image =
                         egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
                     self.thumbs
                         .insert(id, ctx.load_texture(format!("frame {id}"), image, egui::TextureOptions::LINEAR));
                 }
-                None => _ = self.thumbs.remove(&id),
+                FramePicture::Blank => _ = self.thumbs.remove(&id),
+                // none yet (the canvas not made, a stroke still laid): the one shown kept
+                FramePicture::NotYet => waiting = true,
             }
         }
-        self.thumbs_read = Some((edits, frames.len(), Instant::now()));
+        // one with none yet read again before long, as though the artwork had changed (#445)
+        let read = if waiting { u64::MAX } else { edits };
+        self.thumbs_read = Some((read, frames.len(), Instant::now()));
+        if waiting {
+            ctx.request_repaint_after(THUMBS_AGAIN);
+        }
     }
 
     /// The frames in the rounded `track`, the current (or played) one in the middle with a blue
@@ -341,25 +356,28 @@ impl AnimationBar {
         let pitch = frame_width + 1.0;
         let t = &mut self.track;
         // played frames step; a frame chosen or added slides into the middle (a drag takes over)
-        if !t.dragging && t.focus != Some(focus) {
+        if !t.dragging && t.coast.is_none() && t.focus != Some(focus) {
             if self.playing.is_some() || t.focus.is_none() {
                 t.at = focus as f32;
                 t.slide = None;
-            } else if t.slide.is_none_or(|(_, to, _, _)| to != focus as f32) {
-                t.slide = Some((t.at, focus as f32, Instant::now(), false));
+            } else if t.slide.is_none_or(|(_, to, _)| to != focus as f32) {
+                t.slide = Some((t.at, focus as f32, Instant::now()));
             }
             t.focus = Some(focus);
         }
         let response = ui.interact(track, ui.scope_id().with("timeline"), Sense::click_and_drag());
         let scrub = |t: &mut Track, to: f32| {
-            t.at = to.clamp(0.0, last);
-            let i = t.at.round() as usize;
+            t.at = to;
+            let i = t.at.round().clamp(0.0, last) as usize;
             if t.shown != Some(i) {
                 t.shown = Some(i);
                 session.set_play_frame(slots.get(i).and_then(|f| u32::try_from(*f).ok()));
             }
         };
         let mut settled = None;
+        let now = ui.input(|input| input.time);
+        let max = last * pitch;
+        let viewport = track.width();
         if slots.len() > 1 && response.drag_started() {
             // playing stops and the frame's options close
             if self.playing.take().is_some() {
@@ -368,34 +386,38 @@ impl AnimationBar {
             self.options_open = false;
             t.dragging = true;
             t.slide = None;
+            t.coast = None;
             t.shown = Some(focus);
         }
         if t.dragging {
             if response.dragged() {
-                let to = t.at - response.drag_delta().x / pitch;
-                scrub(t, to);
+                let to = scroll_drag(t.at * pitch, -response.drag_delta().x, 0.0, max, viewport);
+                scrub(t, to / pitch);
             }
             if response.drag_stopped() {
-                // coasting as far as its speed carries it, then settling on a frame
-                let velocity = ui.input(|i| i.pointer.velocity().x);
-                let target = (t.at - velocity / pitch / 4.2).round().clamp(0.0, last);
-                t.slide = Some((t.at, target, Instant::now(), true));
+                let from = t.at * pitch;
+                let scale = ui.ctx().layer_transform_from_global(ui.layer_id()).map_or(1.0, |t| t.scaling);
+                let speed = -ui.input(|i| i.pointer.velocity().x) * scale;
+                let velocity = scroll_drag_velocity(from, speed, 0.0, max, viewport);
+                t.coast = Some((scroll_motion(from, velocity, 0.0, max, pitch), now));
                 t.dragging = false;
             }
         }
-        if let Some((from, to, since, ends_drag)) = t.slide {
-            let k = (since.elapsed().as_secs_f32() / SLIDE).min(1.0);
-            let at = from + (to - from) * cubic_bezier(0.2, 0.8, 0.5, 1.0, k);
-            if ends_drag {
-                scrub(t, at);
+        if let Some((motion, since)) = t.coast {
+            let step = scroll_motion_at(motion, (now - since) as f32);
+            scrub(t, step.position / pitch);
+            if step.done {
+                t.coast = None;
+                settled = Some(t.at.round().clamp(0.0, last) as usize);
             } else {
-                t.at = at;
+                ui.ctx().request_repaint();
             }
+        }
+        if let Some((from, to, since)) = t.slide {
+            let k = (since.elapsed().as_secs_f32() / SLIDE).min(1.0);
+            t.at = from + (to - from) * cubic_bezier(0.2, 0.8, 0.5, 1.0, k);
             if k >= 1.0 {
                 t.slide = None;
-                if ends_drag {
-                    settled = Some(to as usize);
-                }
             } else {
                 ui.ctx().request_repaint();
             }
@@ -439,6 +461,10 @@ impl AnimationBar {
             session.set_play_frame(None);
         }
         if let Some(i) = tapped {
+            if self.track.coast.take().is_some() {
+                session.set_play_frame(None);
+                self.track.shown = None;
+            }
             if self.playing.take().is_some() {
                 session.set_play_frame(None);
             }

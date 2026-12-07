@@ -316,19 +316,24 @@ private fun rememberKeyboardReach(): Int {
     return maxOf(ime, reach)
 }
 
-/** A stroke on a text layer: it takes paint once rasterized. */
+/** A stroke on a text layer: it takes paint once rasterized, or its text is edited instead. */
 @Composable
 fun RasterizePrompt(vm: CanvasViewModel) {
     Alert(
         if (vm.askRasterize) Unit else null,
         title = { "Rasterize this text layer?" },
         message = { "Its text can't be edited afterwards; you can paint on it." },
-        action = "Rasterize",
+        action = "Edit Text",
         destructive = false,
+        extra = "Rasterize",
+        onExtra = {
+            vm.askRasterize = false
+            vm.layers.firstOrNull { it.current }?.let(vm::rasterize)
+        },
         onCancel = { vm.askRasterize = false },
         onAction = {
             vm.askRasterize = false
-            vm.layers.firstOrNull { it.current }?.let(vm::rasterize)
+            vm.layers.firstOrNull { it.current }?.let(vm::editText)
         },
     )
 }
@@ -353,11 +358,7 @@ private fun TextBox(vm: CanvasViewModel, info: TextInfo) {
     val caretEnd = remember(info, end) { TextRenderer.caret(info, end) }
     val chosen = remember(info, start, end) {
         if (info.vertical || start == end) null
-        else TextRenderer.chosen(info, start, end, BoxLine.toArgb())?.let { p ->
-            val bitmap = android.graphics.Bitmap.createBitmap(p.width.toInt(), p.height.toInt(), android.graphics.Bitmap.Config.ARGB_8888)
-            bitmap.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(p.rgba))
-            Triple(bitmap, p.x.toFloat(), p.y.toFloat())
-        }
+        else TextRenderer.chosen(info, start, end, BoxLine.toArgb())?.let(::ringBitmap)
     }
     Canvas(Modifier.fillMaxSize()) {
         val path = Path().apply {
@@ -397,6 +398,23 @@ private fun TextBox(vm: CanvasViewModel, info: TextInfo) {
         drawCircle(BoxLine, 6.dp.toPx(), bottom)
     }
 }
+
+/**
+ * The chosen letters' picture as a bitmap and where it goes; none when it can't be made (not as
+ * many pixels as it says, or no memory for it): the letters then show without their ring.
+ */
+private fun ringBitmap(p: io.github.artcraftandroid.procraft.core.TextPicture): Triple<android.graphics.Bitmap, Float, Float>? {
+    if (!picturePixelsFit(p.width.toLong(), p.height.toLong(), p.rgba.size)) return null
+    return runCatching {
+        val bitmap = android.graphics.Bitmap.createBitmap(p.width.toInt(), p.height.toInt(), android.graphics.Bitmap.Config.ARGB_8888)
+        bitmap.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(p.rgba))
+        Triple(bitmap, p.x.toFloat(), p.y.toFloat())
+    }.getOrNull()
+}
+
+/** Whether a picture [width] × [height] can be a bitmap with [bytes] as its pixels (four bytes each). */
+internal fun picturePixelsFit(width: Long, height: Long, bytes: Int): Boolean =
+    width in 1L..Int.MAX_VALUE.toLong() && height in 1L..Int.MAX_VALUE.toLong() && bytes % 4 == 0 && width * height == bytes / 4L
 
 /** Above the keyboard: Edit style on the right. */
 @Composable
@@ -506,9 +524,13 @@ private fun FontCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifier) {
     val look = shownLook(vm, info)
     // Font and Style are one card split by a line: square where they meet
     Card("Font", modifier, RoundedCornerShape(topStart = CardCorner, bottomStart = CardCorner)) {
-        LazyColumn(Modifier.padding(start = 10.dp, end = 17.dp), contentPadding = PaddingValues(top = 6.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        LazyColumn(
+            Modifier.padding(start = 10.dp, end = 17.dp), contentPadding = PaddingValues(top = 6.dp), verticalArrangement = Arrangement.spacedBy(9.dp),
+            flingBehavior = rememberScrollFling(),
+            overscrollEffect = rememberScrollEdges(),
+        ) {
             items(TextRenderer.families) { f ->
-                Cell(f.name, f.family == look.font, TextRenderer.typeface(f.family, "Regular")) { vm.restyleText(TextStyleChange.Font(f.family)) }
+                Cell(f.name, f.family == look.font, TextRenderer.typeface(f.family, TextRenderer.regular.name)) { vm.restyleText(TextStyleChange.Font(f.family)) }
             }
         }
     }
@@ -518,7 +540,11 @@ private fun FontCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifier) {
 private fun StyleCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifier) {
     val look = shownLook(vm, info)
     Card("Style", modifier, RoundedCornerShape(topEnd = CardCorner, bottomEnd = CardCorner)) {
-        LazyColumn(Modifier.padding(start = 10.dp, end = 17.dp), contentPadding = PaddingValues(top = 6.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        LazyColumn(
+            Modifier.padding(start = 10.dp, end = 17.dp), contentPadding = PaddingValues(top = 6.dp), verticalArrangement = Arrangement.spacedBy(9.dp),
+            flingBehavior = rememberScrollFling(),
+            overscrollEffect = rememberScrollEdges(),
+        ) {
             items(TextRenderer.styles) { st ->
                 Cell(st.name, st.name == look.style, TextRenderer.typeface(look.font, st.name)) { vm.restyleText(TextStyleChange.Style(st.name)) }
             }
@@ -537,8 +563,8 @@ private fun DesignCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifier) 
             DesignRow("Size", sizeToSlider(look.size), "%.1fpt".format(pt(look.size)), fromMiddle = false) { v -> vm.restyleText(TextStyleChange.Size(sliderToSize(v))) }
             DesignRow("Kerning", look.kerning / 2f + 0.5f, "%.1f%%".format(look.kerning * 100f)) { v -> vm.restyleText(TextStyleChange.Kerning(v * 2f - 1f)) }
             DesignRow("Tracking", look.tracking / 2f + 0.5f, "%.1f%%".format(look.tracking * 100f)) { v -> vm.restyleText(TextStyleChange.Tracking(v * 2f - 1f)) }
-            DesignRow("Leading", info.leading / 2f + 0.5f, "${pt(info.leading * info.size).roundToInt()}pt") { v -> vm.changeText { it.copy(leading = v * 2f - 1f) } }
-            DesignRow("Baseline", look.baseline / 2f + 0.5f, "${pt(look.baseline * look.size).roundToInt()}pt") { v -> vm.restyleText(TextStyleChange.Baseline(v * 2f - 1f)) }
+            DesignRow("Leading", info.leading / 2f + 0.5f, "${wholePoints(pt(info.leading * info.size))}pt") { v -> vm.changeText { it.copy(leading = v * 2f - 1f) } }
+            DesignRow("Baseline", look.baseline / 2f + 0.5f, "${wholePoints(pt(look.baseline * look.size))}pt") { v -> vm.restyleText(TextStyleChange.Baseline(v * 2f - 1f)) }
             DesignRow("Opacity", look.opacity, "%.1f%%".format(look.opacity * 100f), fromMiddle = false) { v -> vm.restyleText(TextStyleChange.Opacity(v)) }
         }
     }
@@ -664,12 +690,16 @@ private fun DesignRow(label: String, value: Float, shown: String, fromMiddle: Bo
                     drawRoundRect(Pc.Accent, Offset(0f, y - h / 2f), Size(size.width * v, h), CornerRadius(h / 2f))
                 }
                 val knob = Size(16.dp.toPx(), 10.dp.toPx())
-                val x = (size.width * v).coerceIn(knob.width / 2f, size.width - knob.width / 2f)
+                // (a bar narrower than the knob keeps it at its left, never an empty range)
+                val x = (size.width * v).coerceAtMost(size.width - knob.width / 2f).coerceAtLeast(knob.width / 2f)
                 drawRoundRect(Color.White, Offset(x - knob.width / 2f, y - knob.height / 2f), knob, CornerRadius(knob.height / 2f))
             },
         )
     }
 }
+
+/** [points] to the nearest whole one for the sheet to show; 0 for what isn't a number (rounding it would stop the app). */
+internal fun wholePoints(points: Float): Int = if (points.isFinite()) points.roundToInt() else 0
 
 /** The size slider runs 1 to 2000 pixels, finer at the small end. */
 private fun sliderToSize(v: Float) = 1f + 1999f * v * v

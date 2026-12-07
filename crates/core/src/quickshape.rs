@@ -8,11 +8,13 @@ use procraft_engine::brush::Brush;
 use procraft_engine::document::LayerId;
 use procraft_engine::geom::Vec2;
 use procraft_engine::input::Sample;
-use procraft_engine::quickshape::{Anchor, Shape, ShapeKind, end_hook_reach, fit_ellipse, recognise, without_end_hook};
-use procraft_engine::stroke::StrokeBuilder;
+use procraft_engine::quickshape::{Anchor, Shape, ShapeKind, end_hook_reach, fit_round, recognise, without_end_hook};
+use procraft_engine::stroke::{Stamp, StrokeBuilder};
 use procraft_gpu::{Canvas, SecondStroke, StrokeStyle};
 
 use crate::{CanvasSession, PointerKind, State};
+
+mod provisional;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum QuickShapeKind {
@@ -107,6 +109,81 @@ pub(crate) struct ShapeEdit {
     /// Moved since its stroke was last drawn: drawn again as the next frame is, or as it is kept.
     /// A drag's moves come faster than frames, and each would lay the whole stroke again.
     stale: bool,
+    /// Its stroke being made again elsewhere as it is dragged about (see
+    /// [`State::draw_moved_shape`]).
+    replot: Option<Replot>,
+    /// How many times it has moved, and how many of those moves the stroke laid shows.
+    moves: u64,
+    laid_moves: u64,
+    /// Being dragged by a handle, its outline or itself (see [`ShapeEdit::moving`]).
+    dragging: bool,
+    /// Its stroke's stamps as last made, which a drag moves along with it (see [`PlotMove`]); and
+    /// whether the stroke laid now is those moved, spaced afresh once the shape stops moving.
+    plots: Option<ShapePlots>,
+    moved_plots: bool,
+    /// Its stroke shown from a smaller canvas while it is moved about (see `provisional.rs`), and
+    /// whether it couldn't be.
+    provisional: Option<Box<provisional::ShapeProvisional>>,
+    provisional_refused: bool,
+    /// Its stroke not laid yet: the canvas's open stroke is still the stroke as drawn (or nothing),
+    /// which its first goes in place of at once (see `Canvas::replace_drawn_with_shape`).
+    unlaid: bool,
+}
+
+/// A shape's stroke being made again on a thread of its own as the shape is dragged about: the
+/// frames go on meanwhile, the stroke shown as it was last laid, and it is laid as a frame finds it
+/// made. What it was made for (the shape's moves), and the stroke once made.
+struct Replot {
+    moves: u64,
+    made: std::sync::mpsc::Receiver<Made>,
+}
+
+/// A shape's stroke as it is to be made: its builders, a dual brush's second's too, and the
+/// samples along the shape (made with [`ShapeBuild::make`]); and the shape's moves it shows.
+struct ShapeBuild {
+    first: StrokeBuilder,
+    second: Option<StrokeBuilder>,
+    samples: Vec<Sample>,
+    moves: u64,
+    shape: Shape,
+    scale: f32,
+}
+
+/// A shape's stroke made: its builders ended, and their final stamps.
+struct Made {
+    first: (StrokeBuilder, Vec<Stamp>),
+    second: Option<(StrokeBuilder, Vec<Stamp>)>,
+    moves: u64,
+    shape: Shape,
+    scale: f32,
+}
+
+impl ShapeBuild {
+    /// The stroke made along the shape: only its finished stamps (none made on the way), a dual
+    /// brush's second on a thread of its own meanwhile.
+    fn make(self) -> Made {
+        let ShapeBuild { first, second, samples, moves, shape, scale } = self;
+        let along = |mut builder: StrokeBuilder| {
+            builder.add_quietly(&samples);
+            let stamps = builder.finish();
+            (builder, stamps)
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            // (made here after the first where no thread can be had)
+            let second = second.map(|b| {
+                let spare = b.clone();
+                let thread = std::thread::Builder::new().name("procraft-shape-second".to_owned());
+                thread.spawn_scoped(scope, || along(b)).map_err(|_| Box::new(spare))
+            });
+            let first = along(first);
+            let second = second.and_then(|made| match made {
+                Ok(thread) => thread.join().ok(),
+                Err(spare) => Some(along(*spare)),
+            });
+            (first, second)
+        });
+        Made { first, second, moves, shape, scale }
+    }
 }
 
 impl ShapeEdit {
@@ -121,12 +198,62 @@ impl ShapeEdit {
         let first = shape.clone();
         let modes = initial_curve_modes(&shape);
         let (earlier, later) = (Vec::new(), Vec::new());
-        ShapeEdit { shape, first, earlier, later, choices, drawn, along, modes, held, stroke, stale: false }
+        ShapeEdit {
+            shape,
+            first,
+            earlier,
+            later,
+            choices,
+            drawn,
+            along,
+            modes,
+            held,
+            stroke,
+            stale: false,
+            replot: None,
+            moves: 0,
+            laid_moves: 0,
+            dragging: false,
+            plots: None,
+            moved_plots: false,
+            provisional: None,
+            provisional_refused: false,
+            unlaid: true,
+        }
+    }
+
+    /// Whether it is being moved about: held by the pen that drew it or on its outline, or dragged.
+    fn moving(&self) -> bool {
+        self.held.is_some() || self.dragging
+    }
+
+    /// It moved: its stroke is to be drawn again.
+    fn moved(&mut self) {
+        self.stale = true;
+        self.moves += 1;
+    }
+
+    /// Lets go of the stamps it was last laid with, as a shape opened again has none to move along
+    /// (for tests).
+    #[cfg(test)]
+    pub(crate) fn forget_plots(&mut self) {
+        self.plots = None;
+    }
+
+    /// How many of its moves the stroke laid trails behind (for tests).
+    #[cfg(test)]
+    pub(crate) fn moves_behind(&self) -> u64 {
+        self.moves.saturating_sub(self.laid_moves)
     }
 
     /// A drag undone can be done again.
     pub(crate) fn can_redo(&self) -> bool {
         !self.later.is_empty()
+    }
+
+    /// Whether it is still held: by the pen that drew it, or by a drag on its outline.
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.is_some()
     }
 
     /// The samples its stroke is drawn along: its outline, the pen doing as it did along the stroke
@@ -142,9 +269,116 @@ impl ShapeEdit {
         resample(&outline, &self.along)
     }
 
+    /// What its stroke's randomness is seeded with: the stroke's own, so that laid along the shape
+    /// (as it snaps, and again as it is edited) each stamp keeps what the stroke's stamp in its
+    /// place drew: its turn, size and colour, and the stroke's own turn and colour.
+    pub(crate) fn seed(&self) -> u32 {
+        self.stroke.as_ref().map_or(SHAPE_SEED, |s| s.seed)
+    }
+
     /// Its kind as a plugin is told it, and its nodes (canvas pixels).
     pub(crate) fn geometry(&self) -> (u8, Vec<Vec2>) {
         (u8::try_from(shape_number(self.shape.kind)).unwrap_or(0), self.shape.nodes.clone())
+    }
+}
+
+/// The two native stamp plots at the last rebuild, before applying symmetry.
+struct ShapePlots {
+    shape: Shape,
+    scale: f32,
+    primary: Vec<Stamp>,
+    secondary: Option<Vec<Stamp>>,
+}
+
+struct PlotMove {
+    from: Vec2,
+    to: Vec2,
+    basis: PlotBasis,
+}
+
+enum PlotBasis {
+    Similarity { factor: Vec2, turn: f32 },
+    Ellipse { from: [Vec2; 2], to: [Vec2; 2], determinant: f32 },
+}
+
+impl PlotMove {
+    #[cfg(test)]
+    fn between(from: &Shape, to: &Shape) -> Option<Self> {
+        Self::between_by(from, to, 1.25)
+    }
+
+    /// [`PlotMove::between`], the move grown or shrunk by up to `most` (and down to its inverse).
+    fn between_by(from: &Shape, to: &Shape, most: f32) -> Option<Self> {
+        if from.kind != to.kind || from.nodes.len() != to.nodes.len() {
+            return None;
+        }
+        let (start, end) = (*from.nodes.first()?, *to.nodes.first()?);
+        // Use the longest span from the first node to keep rounding errors small.
+        let (a, b) = from
+            .nodes
+            .iter()
+            .zip(&to.nodes)
+            .map(|(&a, &b)| (a - start, b - end))
+            .max_by(|(a, _), (b, _)| a.dot(*a).total_cmp(&b.dot(*b)))?;
+        let length = a.dot(a);
+        if length < 1.0 {
+            return None;
+        }
+        let in_range = |square: f32| (most.recip().powi(2)..=most.powi(2)).contains(&square);
+        let factor = Vec2::new(a.dot(b) / length, a.cross(b) / length);
+        let basis = PlotBasis::Similarity { factor, turn: factor.y.atan2(factor.x) };
+        let moved = Self { from: start, to: end, basis };
+        if in_range(factor.dot(factor))
+            && from.nodes.iter().zip(&to.nodes).all(|(&a, &b)| moved.place_point(a).0.distance(b) <= 0.002)
+        {
+            return Some(moved);
+        }
+        // An ellipse's handles can resize its axes independently. Keep the same points around
+        // its outline and turn each dab with its local tangent. Large changes refresh spacing.
+        if from.kind != ShapeKind::Ellipse {
+            return None;
+        }
+        let axes = |shape: &Shape, center| Some([*shape.nodes.get(1)? - center, *shape.nodes.get(2)? - center]);
+        let [a, b] = axes(from, start)?;
+        let [c, d] = axes(to, end)?;
+        let determinant = a.cross(b);
+        if determinant.abs() < 1.0
+            || determinant * c.cross(d) <= 0.0
+            || !in_range(c.dot(c) / a.dot(a))
+            || !in_range(d.dot(d) / b.dot(b))
+        {
+            return None;
+        }
+        Some(Self { from: start, to: end, basis: PlotBasis::Ellipse { from: [a, b], to: [c, d], determinant } })
+    }
+
+    fn place_point(&self, at: Vec2) -> (Vec2, f32) {
+        let p = at - self.from;
+        match self.basis {
+            PlotBasis::Similarity { factor, turn } => {
+                (self.to + Vec2::new(p.x * factor.x - p.y * factor.y, p.x * factor.y + p.y * factor.x), turn)
+            }
+            PlotBasis::Ellipse { from: [a, b], to: [c, d], determinant } => {
+                let u = p.cross(b) / determinant;
+                let v = a.cross(p) / determinant;
+                let before = b * u - a * v;
+                let after = d * u - c * v;
+                (self.to + c * u + d * v, before.cross(after).atan2(before.dot(after)))
+            }
+        }
+    }
+
+    fn place(&self, stamps: &[Stamp], builder: &StrokeBuilder) -> Vec<Stamp> {
+        let follow = builder.path_angle_share();
+        let grain = builder.brush().setting("grain_rotation");
+        stamps
+            .iter()
+            .map(|&stamp| {
+                let (center, turn) = self.place_point(stamp.center);
+                let turn = turn * follow;
+                Stamp { center, angle: stamp.angle + turn, grain_turn: stamp.grain_turn + turn * grain, ..stamp }
+            })
+            .collect()
     }
 }
 
@@ -168,15 +402,22 @@ pub(crate) struct SecondAgain {
     pub(crate) fresh: StrokeBuilder,
 }
 
-/// A shape kept, as it first snapped, or the stroke it gave way to: the canvas's undo steps once
-/// that was laid tell if it still stands.
+/// A shape kept, as it first snapped, or the stroke it gave way to: which stroke the canvas counts
+/// what was laid as (see `Canvas::step_of_stroke`) tells if it still stands.
 pub(crate) struct KeptShape {
     first: Shape,
     choices: Vec<ShapeKind>,
     drawn: Vec<Vec2>,
     along: StrokeAlong,
     stroke: DrawnStroke,
-    steps: u64,
+    laid_as: u64,
+    /// The shape as kept.
+    shape: Shape,
+    /// Kept as it was edited (dragged, or another kind chosen): the shape before its first edit,
+    /// which undo takes it back to, all its edits as one step.
+    before_edits: Option<Shape>,
+    /// Those edits undone: the shape as they left it, which redo puts back as one step.
+    edits_undone: Option<Shape>,
 }
 
 /// A snapped shape whose pen is still down: shown as worked out afresh from the shape as it
@@ -187,7 +428,8 @@ struct Held {
     /// grows about its pivot as the one goes to the other.
     from: Vec2,
     at: Vec2,
-    /// A finger is down: the kind as [`Shape::snapped`] makes it, the turn in whole steps.
+    /// A finger tapped it (an odd number of times): the kind as [`Shape::snapped`] makes it, the
+    /// turn in whole steps.
     finger: bool,
 }
 
@@ -233,9 +475,22 @@ impl LastStroke {
     }
 }
 
-/// What a shape's stroke's randomness is seeded with, and its second's (a dual brush's).
+/// What a shape's stroke's randomness is seeded with where it has no stroke of its own to take it
+/// from (see [`ShapeEdit::seed`]).
 pub(crate) const SHAPE_SEED: u32 = 0x5eed_1234;
-const SECOND_SHAPE_SEED: u32 = SHAPE_SEED ^ 0x5eed_0002;
+
+/// What a dual brush's second's randomness is seeded with, for a stroke seeded with `seed` (as a
+/// stroke drawn seeds it).
+fn second_seed(seed: u32) -> u32 {
+    seed ^ 0x5eed_0002
+}
+
+/// Whether stroke `number` (see [`Canvas::strokes_ended`]) made the last step: laid, or its end still
+/// queued for the frames to lay (an undo queued now takes it back once they have).
+fn last_step_is(canvas: &Canvas, number: u64) -> bool {
+    canvas.step_of_stroke(number) == Some(canvas.steps_made())
+        || (number == canvas.strokes_ended() && canvas.steps_a_queued_stroke(true))
+}
 
 /// Begins the canvas's stroke for `stroke` again, as it began: a dual brush's with its second.
 fn begin_again(canvas: &mut Canvas, stroke: &DrawnStroke) {
@@ -285,29 +540,112 @@ impl State {
         self.drawn_samples.extend_from_slice(samples);
     }
 
-    /// `edit`'s shape was just kept: undo can give back the stroke it was made of.
-    pub(crate) fn note_kept_shape(&mut self, edit: Option<ShapeEdit>) {
-        let Some(ShapeEdit { first, choices, drawn, along, stroke: Some(stroke), .. }) = edit else { return };
-        // its step is made now, so that a later change shows against it
-        self.flush();
+    /// `edit`'s shape was just kept: undo can take back its edits, all at once, then give back the
+    /// stroke it was made of.
+    pub(crate) fn note_kept_shape(&mut self, edit: Option<Box<ShapeEdit>>) {
+        let Some(ShapeEdit { shape, first, earlier, choices, drawn, along, stroke: Some(stroke), .. }) =
+            edit.map(|e| *e)
+        else {
+            return;
+        };
+        // (its step made by the frames as they lay it: made here, by a render that shows nothing,
+        // all of a heavy brush's shape still to lay went at once, holding the canvas for seconds)
         let Some(canvas) = self.canvas.as_ref() else { return };
-        let steps = canvas.steps_made();
-        self.kept_shape = Some(KeptShape { first, choices, drawn, along, stroke, steps });
+        let laid_as = canvas.strokes_ended();
+        let before_edits = earlier.into_iter().next();
+        self.kept_shape = Some(Box::new(KeptShape {
+            first,
+            choices,
+            drawn,
+            along,
+            stroke,
+            laid_as,
+            shape,
+            before_edits,
+            edits_undone: None,
+        }));
     }
 
-    /// Whether `kept` is still the last thing done, with nothing undone after it.
+    /// Whether `kept` is still the last thing done, with nothing undone after it: its step is the last
+    /// made (once it has been laid).
     fn still_stands(&self, kept: &KeptShape) -> bool {
-        self.canvas.as_ref().is_some_and(|c| c.steps_made() == kept.steps && !c.can_redo())
+        self.canvas.as_ref().is_some_and(|c| last_step_is(c, kept.laid_as) && !c.can_redo())
     }
 
-    /// There is a shape for redo to put back in place of the stroke it gave way to.
+    /// There is a shape for redo to put back: in place of the stroke it gave way to, or as it was
+    /// edited, in place of it as it was before.
     pub(crate) fn shape_to_redo(&self) -> bool {
+        self.unkept_stands()
+            || self.kept_shape.as_ref().is_some_and(|kept| kept.edits_undone.is_some() && self.still_stands(kept))
+    }
+
+    /// The stroke a shape gave way to is the last thing done.
+    fn unkept_stands(&self) -> bool {
         self.unkept_shape.as_ref().is_some_and(|kept| self.still_stands(kept))
+    }
+
+    /// The shape last kept, if it is the last thing done and was edited, goes back to how it was
+    /// before its first edit: all its edits (each drag) one step.
+    fn undo_edits(&mut self) -> bool {
+        if !self.frames_lay_elsewhere() {
+            self.flush();
+        }
+        let edited =
+            self.kept_shape.as_ref().is_some_and(|kept| kept.before_edits.is_some() && self.still_stands(kept));
+        let Some(mut kept) = self.kept_shape.take_if(|_| edited) else { return false };
+        let Some(before) = kept.before_edits.take() else { return false };
+        let edited = kept.shape.clone();
+        self.lay_kept(kept, before, None, Some(edited))
+    }
+
+    /// The edits [`State::undo_edits`] took back, if nothing has been done since, made again: the
+    /// shape as they left it, one step.
+    fn redo_edits(&mut self) -> bool {
+        if !self.frames_lay_elsewhere() {
+            self.flush();
+        }
+        let undone =
+            self.kept_shape.as_ref().is_some_and(|kept| kept.edits_undone.is_some() && self.still_stands(kept));
+        let Some(mut kept) = self.kept_shape.take_if(|_| undone) else { return false };
+        let Some(edited) = kept.edits_undone.take() else { return false };
+        let before = kept.shape.clone();
+        self.lay_kept(kept, edited, Some(before), None)
+    }
+
+    /// The shape `kept` stands for, its step the last made, laid again as `shape` in place of that
+    /// step, and kept: undo then takes it back to `before_edits` (if any), and redo puts
+    /// `edits_undone` (if any) in its place.
+    fn lay_kept(
+        &mut self,
+        kept: Box<KeptShape>,
+        shape: Shape,
+        before_edits: Option<Shape>,
+        edits_undone: Option<Shape>,
+    ) -> bool {
+        let Some(canvas) = self.canvas.as_mut() else { return false };
+        canvas.undo();
+        begin_again(canvas, &kept.stroke);
+        let KeptShape { first, choices, drawn, along, stroke, .. } = *kept;
+        self.stroke = Some(Box::new(stroke.builder.clone()));
+        self.second = None;
+        let mut edit = ShapeEdit::new(first, choices, drawn, along, None, Some(stroke));
+        edit.shape = shape;
+        self.shape = Some(Box::new(edit));
+        self.draw_shape();
+        self.finish_stroke();
+        if let Some(kept) = self.kept_shape.as_mut() {
+            kept.before_edits = before_edits;
+            kept.edits_undone = edits_undone;
+        }
+        true
     }
 
     /// The shape last kept, if it is the last thing done, gives way to the stroke it was made of.
     fn back_to_stroke(&mut self) -> bool {
-        self.flush();
+        // (a shape whose stroke the frames are still laying is undone behind it, as they lay it)
+        if !self.frames_lay_elsewhere() {
+            self.flush();
+        }
         let Some(mut kept) = self.kept_shape.take().filter(|kept| self.still_stands(kept)) else { return false };
         let Some(canvas) = self.canvas.as_mut() else { return false };
         canvas.undo();
@@ -319,83 +657,279 @@ impl State {
         let Some(canvas) = self.canvas.as_mut() else { return false };
         crate::draw_samples(canvas, &mut builder, second.as_mut(), &kept.stroke.samples, &guide, false);
         crate::close_stroke(canvas, builder, second, &guide);
-        self.flush();
-        kept.steps = self.canvas.as_ref().map_or(0, Canvas::steps_made);
+        // (laid by the frames, as a stroke drawn is: redo lays what is left first)
+        kept.laid_as = canvas.strokes_ended();
         self.unkept_shape = Some(kept);
         true
     }
 
-    /// The stroke a shape gave way to, if it is the last thing done, is that shape again, as it
-    /// first snapped.
+    /// The stroke a shape gave way to, if it is the last thing done, is that shape again, as it was
+    /// when it gave way (its edits, if undone, still there for redo).
     fn back_to_shape(&mut self) -> bool {
-        self.flush();
-        if !self.shape_to_redo() {
+        if !self.frames_lay_elsewhere() {
+            self.flush();
+        }
+        if !self.unkept_stands() {
             return false;
         }
-        let (Some(kept), Some(canvas)) = (self.unkept_shape.take(), self.canvas.as_mut()) else { return false };
-        canvas.undo();
-        begin_again(canvas, &kept.stroke);
-        self.stroke = Some(kept.stroke.builder.clone());
-        self.second = None;
-        self.shape = Some(ShapeEdit::new(kept.first, kept.choices, kept.drawn, kept.along, None, Some(kept.stroke)));
-        self.draw_shape();
-        self.finish_stroke();
-        true
+        let Some(mut kept) = self.unkept_shape.take() else { return false };
+        let (before, undone) = (kept.before_edits.take(), kept.edits_undone.take());
+        let shape = kept.shape.clone();
+        self.lay_kept(kept, shape, before, undone)
     }
 
-    /// Redraws the open stroke along the shape's outline.
+    /// Redraws the open stroke along the shape's outline, here and now (a stroke still being made
+    /// for it elsewhere is let go, and one shown from a smaller canvas laid here instead).
     fn draw_shape(&mut self) {
+        self.end_provisional_shape();
+        if let Some(build) = self.shape_build() {
+            let made = build.make();
+            self.lay_made(made);
+        }
+    }
+
+    /// The stroke along the shape's outline as it is to be made (see [`ShapeBuild`]); none without
+    /// a shape or a stroke. A stroke still being made for it elsewhere is let go.
+    fn shape_build(&mut self) -> Option<ShapeBuild> {
         if let Some(edit) = self.shape.as_mut() {
             edit.stale = false;
+            edit.replot = None;
         }
-        let (Some(edit), Some(old)) = (self.shape.as_ref(), self.stroke.as_ref()) else { return };
+        let (Some(edit), Some(old)) = (self.shape.as_ref(), self.stroke.as_ref()) else { return None };
+        let (moves, shape, seed) = (edit.moves, edit.shape.clone(), edit.seed());
+        // (the brush scaled as the stroke was, the canvas zoomed since or not)
+        let scale = old.scale();
         // the outline is the path: nothing smooths it, or round its corners
-        let builder = StrokeBuilder::with_seed(old.brush().clone(), old.diameter(), old.pointer(), SHAPE_SEED)
-            .scaled(self.brush_scale())
+        let builder = StrokeBuilder::with_seed(old.brush().clone(), old.diameter(), old.pointer(), seed)
+            .scaled(scale)
             .exact_path()
             .drawn_like(old);
         let builder = crate::pressure::pressed_like(builder, old);
         let samples = edit.samples();
         // a dual brush's second drawn along it too, as the stroke drew it
-        let scale = self.brush_scale();
-        let mut second = edit.stroke.as_ref().and_then(|s| s.second.as_ref()).map(|s| {
+        let second = edit.stroke.as_ref().and_then(|s| s.second.as_ref()).map(|s| {
             let fresh = &s.fresh;
             let builder =
-                StrokeBuilder::with_seed(fresh.brush().clone(), fresh.diameter(), fresh.pointer(), SECOND_SHAPE_SEED)
+                StrokeBuilder::with_seed(fresh.brush().clone(), fresh.diameter(), fresh.pointer(), second_seed(seed))
                     .scaled(scale)
                     .exact_path()
                     .drawn_like(fresh);
             crate::pressure::pressed_like(builder, fresh)
         });
-        let second_stamps = second.as_mut().map(|b| {
-            b.add(&samples);
-            b.finish()
-        });
         // a brush engine's stroke drawn by it along the shape
-        let mut builder = self.engine_again(builder, self.doc.current(), SHAPE_SEED);
-        builder.add(&samples);
-        let stamps = builder.finish();
-        // with a symmetry guide on, its copies too, as the stroke had them and as it is kept
-        let guide = self.doc.stroke_guide();
-        if let Some(canvas) = self.canvas.as_mut() {
-            // nothing drawn ahead of the pen before it snapped stays over the shape
-            canvas.set_prediction(&[]);
-            canvas.set_tip(&[]);
-            match &second_stamps {
-                Some(second) => canvas.replace_second_stamps(&crate::guide::mirrored(&guide, second)),
-                // (a brush engine's dual brush goes on as its first alone)
-                None => canvas.drop_second(),
-            }
-            canvas.replace_stamps(&crate::guide::mirrored(&guide, &stamps));
-        }
-        self.stroke = Some(builder);
-        self.second = second;
+        let first = self.engine_again(builder, self.doc.current(), seed);
+        Some(ShapeBuild { first, second, samples, moves, shape, scale })
     }
 
-    /// Redraws the open stroke along the shape if it moved since it was last drawn: as a frame is
-    /// drawn, and before it is kept (see [`ShapeEdit::stale`]).
+    /// Lays the stroke `made` along the shape as the open stroke.
+    fn lay_made(&mut self, made: Made) {
+        let Made { first: (builder, stamps), second, moves, shape, scale } = made;
+        if let Some(edit) = self.shape.as_mut() {
+            edit.laid_moves = moves;
+            edit.moved_plots = false;
+        }
+        let (second, second_stamps) = match second {
+            Some((builder, stamps)) => (Some(builder), Some(stamps)),
+            None => (None, None),
+        };
+        // (kept to be moved along with a drag; not a brush engine's, nor a plugin layer's)
+        let plots = (!builder.is_outside() && self.recording.is_none()).then(|| ShapePlots {
+            shape,
+            scale,
+            primary: stamps.clone(),
+            secondary: second_stamps.clone(),
+        });
+        self.lay_shape_stamps(stamps, second_stamps);
+        if let Some(edit) = self.shape.as_mut() {
+            edit.plots = plots;
+        }
+        self.stroke = Some(Box::new(builder));
+        self.second = second.map(Box::new);
+    }
+
+    /// The stamps last made for the shape moved along with it as it has moved since (see
+    /// [`PlotMove`]), its first's and a dual brush's second's: none where they can't be (no stamps
+    /// kept, the brush's size changed, or a move that isn't one).
+    fn moved_shape_stamps(&self) -> Option<(Vec<Stamp>, Option<Vec<Stamp>>)> {
+        self.moved_shape_stamps_by(1.25)
+    }
+
+    /// [`State::moved_shape_stamps`], the move grown or shrunk by up to `most`.
+    fn moved_shape_stamps_by(&self, most: f32) -> Option<(Vec<Stamp>, Option<Vec<Stamp>>)> {
+        let edit = self.shape.as_ref()?;
+        let plots =
+            edit.plots.as_ref().filter(|plots| plots.scale == self.stroke.as_ref().map_or(1.0, |s| s.scale()))?;
+        let moved = PlotMove::between_by(&plots.shape, &edit.shape, most)?;
+        let first = moved.place(&plots.primary, self.stroke.as_ref()?);
+        let second = match &plots.secondary {
+            Some(plot) => Some(moved.place(plot, self.second.as_ref()?)),
+            None => None,
+        };
+        Some((first, second))
+    }
+
+    /// Lays the shape's stroke as its stamps `first` and a dual brush's second's `second` make it, as
+    /// itself: a brush painting in place or with a second too, however long it takes to lay (the
+    /// frames lay it a share at a time, the picture held until it is laid, see [`State::draw_moved_shape`]).
+    fn lay_shape_stamps(&mut self, first: Vec<Stamp>, second: Option<Vec<Stamp>>) {
+        // with a symmetry guide on, its copies too, as the stroke had them and as it is kept
+        let guide = self.doc.stroke_guide();
+        let Some(canvas) = self.canvas.as_mut() else { return };
+        // nothing drawn ahead of the pen before it snapped stays over the shape
+        canvas.set_prediction(&[]);
+        canvas.set_tip(&[]);
+        // (a brush engine's dual brush goes on as its first alone)
+        let second_copies = second.as_ref().map(|second| crate::guide::mirrored(&guide, second));
+        let first = crate::guide::mirrored(&guide, &first);
+        // the shape's first stroke goes in place of the stroke as drawn, which no longer shows
+        // while it is laid
+        if self.shape.as_mut().is_some_and(|e| std::mem::replace(&mut e.unlaid, false)) {
+            canvas.replace_drawn_with_shape(&first, second_copies.as_deref());
+        } else {
+            canvas.replace_shape_stamps(&first, second_copies.as_deref());
+        }
+        // (all of it shown: nothing more is to come of its last display frame)
+        canvas.lay_held();
+    }
+
+    /// The shape stops moving (see [`ShapeEdit::moving`]): stamps moved along with the drag are made
+    /// afresh for where it stopped, and a move still to be laid is laid, by the next frames.
+    fn stopped_moving(&mut self) {
+        let Some(edit) = self.shape.as_ref() else { return };
+        if !edit.moving() && (edit.stale || edit.replot.is_some() || edit.moved_plots) {
+            self.needs_frame = true;
+        }
+    }
+
+    /// Redraws the open stroke along the shape if it moved since it was last drawn, as a frame is
+    /// drawn (see [`ShapeEdit::stale`]). The stroke is made on a thread of its own, the frames going
+    /// on meanwhile, and laid by the first frame to find it made; one moved since is made again then.
+    /// Made in the frame, a big shape held each frame of its drag for as long as its stroke took to
+    /// make (a third of a second for a wet brush round a whole canvas). A brush engine's (a plugin's)
+    /// is made here.
     pub(crate) fn draw_moved_shape(&mut self) {
-        if self.shape.as_ref().is_some_and(|edit| edit.stale) {
+        // a heavy shape moved about: shown from a smaller canvas (see `provisional.rs`)
+        if self.provisional_frame() {
+            return;
+        }
+        let busy = self.canvas.as_ref().is_some_and(|canvas| canvas.relaying() || canvas.catching_up());
+        // stamps moved along with a drag now over are made afresh for where it stopped
+        if let Some(edit) = self.shape.as_mut()
+            && edit.moved_plots
+            && !edit.moving()
+        {
+            edit.stale = true;
+        }
+        // while it is moved about, its stroke still being laid is laid to its end before the next is
+        // given, the latest move then: begun again at each move, a heavy brush's shape (wet paint, a
+        // second, big) that takes a slow GPU longer than a frame to lay never showed where it was
+        // dragged. So it shows as itself, at the pace the GPU lays it. What is made meanwhile waits.
+        let wait = busy && self.shape.as_ref().is_some_and(|edit| edit.moving());
+        if wait && self.shape.as_ref().is_some_and(|edit| edit.replot.is_some()) {
+            self.needs_frame = true;
+            return;
+        }
+        let waited = self.shape.as_ref().and_then(|e| e.replot.as_ref()).map(|r| r.made.try_recv());
+        match waited {
+            // (made for a move gone past once the shape has stopped: made again at once below, not
+            // laid only to be laid again)
+            Some(Ok(made)) if self.shape.as_ref().is_some_and(|e| !e.moving() && e.moves != made.moves) => {}
+            Some(Ok(made)) => self.lay_made(made),
+            // (still being made: the stamps made before moved along meanwhile, where they can be)
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                if !self.shape.as_ref().is_some_and(|e| e.stale && e.moving()) || !self.lay_moved_shape() {
+                    self.needs_frame = true;
+                    return;
+                }
+            }
+            // (made nowhere: made here)
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                if let Some(edit) = self.shape.as_mut() {
+                    edit.stale = true;
+                }
+            }
+            None => {}
+        }
+        if let Some(edit) = self.shape.as_mut() {
+            edit.replot = None;
+        }
+        let Some(edit) = self.shape.as_ref().filter(|edit| edit.stale) else { return };
+        // moved about, the stamps made before moved along with it rather than made again (laid once
+        // the canvas has laid what it was given before)
+        if edit.moving() && self.moved_shape_stamps().is_some() {
+            if wait {
+                self.needs_frame = true;
+            } else {
+                self.lay_moved_shape();
+            }
+            return;
+        }
+        if let Some(made) = self.make_shape_elsewhere() {
+            self.lay_made(made);
+        }
+    }
+
+    /// The stroke along the shape's outline made on a thread of its own, laid by the first frame to
+    /// find it made (see [`State::draw_moved_shape`]); made here, and given, where it can't be (a brush
+    /// engine's, which draws it here, or no thread to be had).
+    fn make_shape_elsewhere(&mut self) -> Option<Made> {
+        let build = self.shape_build()?;
+        if build.first.is_outside() {
+            return Some(build.make());
+        }
+        let moves = build.moves;
+        let (send, made) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().name("procraft-shape-stroke".to_owned());
+        match thread.spawn(move || {
+            // (nothing waits for it once the shape is gone, or drawn here since)
+            let _ = send.send(build.make());
+        }) {
+            Ok(_) => {
+                if let Some(edit) = self.shape.as_mut() {
+                    edit.replot = Some(Replot { moves, made });
+                }
+                self.needs_frame = true;
+                None
+            }
+            Err(e) => {
+                log::warn!("making a shape's stroke elsewhere: {e}");
+                self.shape_build().map(ShapeBuild::make)
+            }
+        }
+    }
+
+    /// Lays the stamps last made for the shape moved along with it (see
+    /// [`State::moved_shape_stamps`]), a stroke still being made for it let go. Whether it could.
+    fn lay_moved_shape(&mut self) -> bool {
+        let Some((first, second)) = self.moved_shape_stamps() else { return false };
+        self.lay_shape_stamps(first, second);
+        if let Some(edit) = self.shape.as_mut() {
+            edit.stale = false;
+            edit.replot = None;
+            edit.laid_moves = edit.moves;
+            edit.moved_plots = true;
+        }
+        true
+    }
+
+    /// The open stroke along the shape as it is now, laid before this returns: the stroke being made
+    /// for it elsewhere waited for, or one made here if it has moved since (before it is kept).
+    pub(crate) fn draw_shape_now(&mut self) {
+        // (shown from a smaller canvas: laid as itself, here)
+        let ended = self.end_provisional_shape();
+        let pending = self.shape.as_mut().and_then(|e| e.replot.take().map(|r| (r, e.moves, e.stale)));
+        let waited = pending.is_some();
+        if let Some((replot, moves, stale)) = pending
+            && replot.moves == moves
+            && !stale
+        {
+            match replot.made.recv() {
+                Ok(made) => self.lay_made(made),
+                Err(_) => self.draw_shape(),
+            }
+            return;
+        }
+        if ended || waited || self.shape.as_ref().is_some_and(|edit| edit.stale || edit.moved_plots) {
             self.draw_shape();
         }
     }
@@ -421,15 +955,18 @@ impl State {
             return false;
         }
         edit.shape = shape;
-        edit.stale = true;
+        edit.moved();
         true
     }
 
-    /// The pen that drew the snapped shape lifted: it stays where it is, open to be edited.
+    /// The pen that drew the snapped shape lifted, or a drag on its outline was let go: it stays
+    /// where it is, open to be edited.
     pub(crate) fn let_go_shape(&mut self) {
         if let Some(edit) = self.shape.as_mut() {
             edit.held = None;
+            edit.dragging = false;
         }
+        self.stopped_moving();
     }
 
     /// The stroke just kept is remembered, for QuickShape on the last stroke. It is laid by the next
@@ -451,7 +988,7 @@ impl State {
         if self.drawn_moving > 0.0 && way > 0.0 { way / self.drawn_moving as f32 } else { SAMPLE_PACE }
     }
 
-    fn shape_info(&self) -> Option<QuickShapeInfo> {
+    pub(crate) fn shape_info(&self) -> Option<QuickShapeInfo> {
         let edit = self.shape.as_ref()?;
         let view = self.view?;
         let to_screen = view.to_screen();
@@ -574,7 +1111,7 @@ fn refresh_corners(shape: &mut Shape, modes: &[Anchor]) {
 fn along_ellipse(nodes: &[Vec2], drawn: &[Vec2]) -> Option<Vec<Vec2>> {
     let frame = |n: &[Vec2]| Some((*n.first()?, *n.get(1)? - *n.first()?, *n.get(2)? - *n.first()?));
     let (c, a, b) = frame(nodes)?;
-    let (fc, fa, fb) = frame(&fit_ellipse(drawn).nodes)?;
+    let (fc, fa, fb) = frame(&fit_round(drawn).nodes)?;
     let det = fa.x * fb.y - fa.y * fb.x;
     if det.abs() < 1e-6 || a.x * b.y - a.y * b.x == 0.0 || drawn.len() < 2 {
         return None;
@@ -713,21 +1250,16 @@ fn resample(outline: &[Vec2], along: &StrokeAlong) -> Vec<Sample> {
     out
 }
 
-/// The outline (x and y in turn) of the shape a path of points (x and y in turn) looks like, if
-/// any: a freehand selection held still snaps to it.
-#[uniffi::export]
-pub fn quickshape_outline(points: Vec<f32>) -> Option<Vec<f32>> {
-    let path: Vec<Vec2> = points.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
-    let shape = recognise(&path).into_iter().next()?;
-    Some(shape.outline().into_iter().flat_map(|p| [p.x, p.y]).collect())
-}
-
 #[uniffi::export]
 impl CanvasSession {
     /// The stroke being drawn has been held still: it snaps to the shape it looks like, if any.
     pub fn quickshape_hold(&self) -> Option<QuickShapeInfo> {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        // the pen's input that came while a frame held the canvas is the stroke's too: fitted
+        // without it, a heavy brush's loop (whose frames hold the canvas long) snapped to a part
+        // of itself, or to nothing
+        self.shared.take_queued_input(st);
         if st.stroke.is_none() || st.shape.is_some() {
             return None;
         }
@@ -740,7 +1272,7 @@ impl CanvasSession {
         let held = st.drawn.last().map(|&at| Held { snapped: first.clone(), from: at, at, finger: false });
         let (drawn, along) = (line, StrokeAlong::of(&st.drawn_samples, st.pace()));
         let stroke = st.began.take().and_then(|began| began.laid_again(st.drawn_samples.clone()));
-        st.shape = Some(ShapeEdit::new(first, choices, drawn, along, held, stroke));
+        st.shape = Some(Box::new(ShapeEdit::new(first, choices, drawn, along, held, stroke)));
         st.draw_shape();
         self.shared.frame(st);
         st.shape_info()
@@ -755,14 +1287,17 @@ impl CanvasSession {
         if st.stroke.is_some() || st.shape.is_some() {
             return None;
         }
-        st.flush();
+        // (a stroke the frames are still laying is undone behind it, as they lay it)
+        if !st.frames_lay_elsewhere() {
+            st.flush();
+        }
         let last = st.last_stroke.take()?;
         if st.plugin_layer_kind(last.layer).is_some() {
             return None;
         }
         let line = st.without_end_hook(last.shape_line(&last.samples, &last.drawn));
         let canvas = st.canvas.as_mut()?;
-        if canvas.step_of_stroke(last.stroke) != Some(canvas.steps_made()) || canvas.can_redo() {
+        if !last_step_is(canvas, last.stroke) || canvas.can_redo() {
             return None;
         }
         let found = st.recognised(&line);
@@ -774,23 +1309,27 @@ impl CanvasSession {
             Some(second) => canvas.begin_dual_stroke(last.layer, last.style, second.stroke),
             None => canvas.begin_stroke(last.layer, last.style),
         }
-        let scale = st.brush_scale();
+        // (the brush scaled as the stroke was)
+        let scale = last.line.scale();
         let stroke = last.laid_again(last.samples.clone());
         let along = StrokeAlong::of(&last.samples, last.pace);
-        let builder = StrokeBuilder::with_seed(last.brush, last.diameter, last.pointer.into(), SHAPE_SEED)
+        let builder = StrokeBuilder::with_seed(last.brush, last.diameter, last.pointer.into(), last.seed)
             .scaled(scale)
             .drawn_like(&last.line);
-        st.stroke = Some(crate::pressure::pressed_like(builder, &last.line));
+        st.stroke = Some(Box::new(crate::pressure::pressed_like(builder, &last.line)));
         st.second = None;
-        st.shape = Some(ShapeEdit::new(first, choices, line, along, None, stroke));
+        st.shape = Some(Box::new(ShapeEdit::new(first, choices, line, along, None, stroke)));
         st.draw_shape();
         self.shared.frame(st);
         st.shape_info()
     }
 
     /// The snapped shape, while there is one.
+    ///
+    /// Asked each frame while the view settles, it never waits long on the canvas (see
+    /// [`crate::Shared::read_seen`]).
     pub fn quickshape_info(&self) -> Option<QuickShapeInfo> {
-        self.shared.lock().shape_info()
+        self.shared.read_seen(crate::State::shape_info, |seen| &mut seen.shape)
     }
 
     /// Shows the snapped shape as `kind` instead.
@@ -837,11 +1376,24 @@ impl CanvasSession {
         if let Some(edit) = self.shared.lock().shape.as_mut() {
             edit.earlier.push(edit.shape.clone());
             edit.later.clear();
+            edit.dragging = true;
         }
     }
 
+    /// The drag of the snapped shape begun with [`CanvasSession::quickshape_step`] ends: stamps moved
+    /// along with it are made afresh for where it stopped (see [`State::stopped_moving`]).
+    pub(crate) fn quickshape_drag_end(&self) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some(edit) = st.shape.as_mut() else { return };
+        edit.dragging = false;
+        st.stopped_moving();
+        self.shared.frame(st);
+    }
+
     /// Undo where a shape is the last thing done: one still edited goes back a drag; with none
-    /// left, or once kept, it gives way to the stroke it was made of, which the next undo takes.
+    /// left it gives way to the stroke it was made of, which the next undo takes. Once kept, its
+    /// edits go back first, all of them one step (each drag a step only while it is edited).
     /// True if that was the step.
     pub(crate) fn quickshape_undo(&self) -> bool {
         let mut guard = self.shared.lock();
@@ -858,7 +1410,7 @@ impl CanvasSession {
             }
             st.finish_stroke();
         }
-        let back = st.back_to_stroke();
+        let back = st.undo_edits() || st.back_to_stroke();
         if back {
             st.revision += 1;
             self.shared.frame(st);
@@ -868,9 +1420,9 @@ impl CanvasSession {
         back
     }
 
-    /// Redo where a shape was undone: a drag still open to it, or the shape back in place of its
-    /// stroke (as it snapped: its drags went with it). A shape open has nothing else to redo.
-    /// True if there is no more to it.
+    /// Redo where a shape was undone: a drag still open to it; or, kept, the shape back in place of
+    /// its stroke (as it was before its edits), then its edits back, all of them one step. A shape
+    /// open has nothing else to redo. True if there is no more to it.
     pub(crate) fn quickshape_redo(&self) -> bool {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
@@ -883,7 +1435,7 @@ impl CanvasSession {
             }
             return true;
         }
-        let back = st.back_to_shape();
+        let back = st.redo_edits() || st.back_to_shape();
         if back {
             st.revision += 1;
             self.shared.frame(st);
@@ -911,7 +1463,7 @@ impl CanvasSession {
             edit.shape.move_handle(index, to);
         }
         refresh_corners(&mut edit.shape, &edit.modes);
-        edit.stale = true;
+        edit.moved();
         self.shared.frame(st);
         st.shape_info()
     }
@@ -951,15 +1503,16 @@ impl CanvasSession {
         st.shape_info()
     }
 
-    /// A finger put down (`down`) or lifted while the pen still holds the snapped shape: while
-    /// it is down the shape is shown as [`Shape::snapped`] makes it, its turn in whole steps;
-    /// lifted, as before. Whatever shows when the pen lifts is kept.
+    /// A finger put down (`down`) or lifted while the pen still holds the snapped shape: each one
+    /// put down switches the shape between as it was snapped and as [`Shape::snapped`] makes it
+    /// (an ellipse a circle, a rectangle a square, a line's turn in whole steps), and it stays so
+    /// as the finger lifts, until the next. Whatever shows when the pen lifts is kept.
     pub fn quickshape_finger(&self, down: bool) -> Option<QuickShapeInfo> {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let changed = match st.shape.as_mut()?.held.as_mut() {
-            Some(held) if held.finger != down => {
-                held.finger = down;
+            Some(held) if down => {
+                held.finger = !held.finger;
                 true
             }
             _ => false,
@@ -997,8 +1550,11 @@ impl CanvasSession {
     /// The drag on the outline (or the pen) let go: the shape stays as it shows.
     pub fn quickshape_unpin(&self) -> Option<QuickShapeInfo> {
         let mut guard = self.shared.lock();
-        guard.let_go_shape();
-        guard.shape_info()
+        let st = &mut *guard;
+        st.let_go_shape();
+        // (stamps moved along with the drag made afresh, by the frames)
+        self.shared.frame(st);
+        st.shape_info()
     }
 
     /// The edited shape dragged from window point (`fx`, `fy`) to (`tx`, `ty`): it moves along.
@@ -1010,7 +1566,7 @@ impl CanvasSession {
         let edit = st.shape.as_mut()?;
         edit.held = None;
         edit.shape = edit.shape.translated(by);
-        edit.stale = true;
+        edit.moved();
         self.shared.frame(st);
         st.shape_info()
     }
@@ -1032,8 +1588,48 @@ impl CanvasSession {
 #[cfg(test)]
 mod tests {
     use procraft_engine::input::Pointer;
+    use procraft_engine::quickshape::fit_ellipse;
 
     use super::*;
+
+    #[test]
+    fn a_shape_move_places_both_stamp_plots_with_their_own_tip_dynamics() {
+        let from = Shape { kind: ShapeKind::Line, nodes: vec![Vec2::ZERO, Vec2::new(100.0, 0.0)] };
+        let to = Shape { kind: ShapeKind::Line, nodes: vec![Vec2::new(10.0, 20.0), Vec2::new(10.0, 130.0)] };
+        let moved = PlotMove::between(&from, &to).unwrap();
+        let mut follows = Brush::round_pen();
+        follows.set_setting("shape_rotation", 1.0);
+        let primary = StrokeBuilder::new(follows, 12.0, Pointer::Finger);
+        let secondary = StrokeBuilder::new(Brush::round_pen(), 5.0, Pointer::Finger);
+        for (x, y, builder, turn) in [(20.0, 42.0, &primary, PI / 2.0), (40.0, 64.0, &secondary, 0.0)] {
+            let stamp =
+                Stamp { time_ms: 70.0, distance: x, ..Stamp::round(Vec2::new(x, 0.0), builder.diameter() * 0.5, 0.4) };
+            let placed = moved.place(&[stamp], builder);
+            assert_eq!(placed, [Stamp { center: Vec2::new(10.0, y), angle: turn, ..stamp }]);
+        }
+        let stretched = Shape { kind: ShapeKind::Line, nodes: vec![Vec2::ZERO, Vec2::new(150.0, 0.0)] };
+        assert!(PlotMove::between(&from, &stretched).is_none());
+    }
+
+    #[test]
+    fn an_ellipse_axis_edit_reuses_dabs_and_follows_the_new_tangent() {
+        let ellipse =
+            |x, y| Shape { kind: ShapeKind::Ellipse, nodes: vec![Vec2::ZERO, Vec2::new(x, 0.0), Vec2::new(0.0, y)] };
+        let moved = PlotMove::between(&ellipse(100.0, 80.0), &ellipse(120.0, 68.0)).unwrap();
+        let mut brush = Brush::round_pen();
+        brush.set_setting("shape_rotation", 1.0);
+        let builder = StrokeBuilder::new(brush, 10.0, Pointer::Finger);
+        let original = Stamp::round(Vec2::new(60.0, 64.0), 5.0, 0.7);
+        let placed = moved.place(&[original], &builder);
+        let stamp = placed.first().unwrap();
+        let turn = Vec2::new(-80.0, 48.0);
+        let next = Vec2::new(-96.0, 40.8);
+        let expected =
+            Stamp { center: Vec2::new(72.0, 54.4), angle: turn.cross(next).atan2(turn.dot(next)), ..original };
+        assert!(stamp.center.distance(expected.center) < 0.0001);
+        assert!((stamp.angle - expected.angle).abs() < 0.0001);
+        assert_eq!(Stamp { center: expected.center, angle: expected.angle, ..*stamp }, expected);
+    }
 
     /// A hand's circle about (500, 400) from its right: `round` times round, a little off true.
     fn circle(round: f32, step_ms: f64) -> Vec<Sample> {
@@ -1095,7 +1691,7 @@ mod tests {
         {
             let mut st = s.shared.lock();
             st.view = Some(procraft_engine::view::View::fit((1000, 800), (1000, 800)));
-            st.stroke = Some(StrokeBuilder::new(brush, 8.0, Pointer::Stylus));
+            st.stroke = Some(Box::new(StrokeBuilder::new(brush, 8.0, Pointer::Stylus)));
             st.remember_input(samples);
         }
         assert!(s.quickshape_hold().is_some());

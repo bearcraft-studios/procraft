@@ -3,10 +3,11 @@
 //! Smoothing). Rows the desktop can't do yet show dimmed, as the Android app's own rows still to
 //! come do. Share writes the artwork to a file.
 
+use crate::scroll::ScrollArea;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use egui::{Align2, Color32, Id, Order, Painter, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use egui::{Align2, Color32, Id, Order, Painter, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use procraft_core::{
     PanelRow, PluginAction, PluginControl, PluginInfo, PluginPanel, PluginSlider, PluginSource, Plugins,
     plugin_slider_along, plugin_slider_at, plugin_slider_choice, plugin_slider_choices, plugin_slider_chosen,
@@ -103,6 +104,8 @@ pub enum Act {
     /// then [`Showing::plugin_actions`]: a switch flipped, a setting named at every step moved to
     /// the next, an action run.
     PluginPlaced(u8),
+    /// Edit Layout, while a plugin lets the bars move: their handles show.
+    EditLayout,
     GestureControls,
     CanvasInfo,
     AnimationAssist,
@@ -283,6 +286,8 @@ pub struct Showing {
     /// The controls and actions plugins put in the Canvas tab, after its own rows.
     pub plugin_controls: Vec<PluginControl>,
     pub plugin_actions: Vec<PluginAction>,
+    /// A plugin lets the bars move: Edit Layout follows those rows.
+    pub edit_layout: bool,
 }
 
 /// The rows of what plugins put in the Canvas tab: each control as its card shows it, then each
@@ -302,6 +307,8 @@ fn plugin_placed_rows(showing: &Showing) -> Vec<Row> {
             Slid::Plugin(0),
         ),
         PluginControl::File { control } => Row::Button(kept_label(&control.label), None, None),
+        PluginControl::Texture { control } => Row::Button(kept_label(&control.label), None, None),
+        PluginControl::Folder { control } => Row::Button(kept_label(&control.label), None, None),
     });
     let actions = showing.plugin_actions.iter().map(|action| Row::Button(kept_label(&action.label), None, None));
     // each by its place, as far as a number counts
@@ -387,6 +394,8 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
         .into_iter()
         // what plugins put here
         .chain(Some(plugin_placed_rows(showing)).filter(|rows| !rows.is_empty()))
+        // and Edit Layout, while a plugin lets the bars move
+        .chain(showing.edit_layout.then(|| vec![Button("Edit Layout", None, Some(Act::EditLayout))]))
         .collect(),
         2 => vec![
             vec![
@@ -557,8 +566,12 @@ pub struct Actions {
     /// A plugin's choice menu, and the setting it picks for.
     plugin_menu: Menu,
     plugin_choice: Option<PluginChoice>,
+    /// A plugin's texture row clicked: the control's key, for the Textures sheet (interface 15).
+    textures_asked: Option<String>,
     /// Remove tapped on a plugin's card: the question it asks, and the plugin's id.
     removing: Alert,
+    /// Restricted mode being turned off: the warning it asks first.
+    restricting: Alert,
     remove_what: Option<String>,
     /// A press on a plugin card's head, followed until let go.
     card_press: Option<CardPress>,
@@ -640,7 +653,7 @@ impl Actions {
                 let to = plugin_slider_choice(control.clone(), next);
                 prefs.plugins.set_slider(control.key.clone(), to).is_some()
             }
-            PluginControl::File { .. } => false,
+            PluginControl::File { .. } | PluginControl::Texture { .. } | PluginControl::Folder { .. } => false,
         };
         changed.then_some(Act::Prefs)
     }
@@ -648,6 +661,11 @@ impl Actions {
     /// The key of the plugin action last tapped, once ([`Act::PluginAction`]).
     pub fn take_plugin_action(&mut self) -> Option<String> {
         self.plugin_action.take()
+    }
+
+    /// The key of the texture control whose row was last clicked, once: its Textures sheet opens.
+    pub fn take_textures_asked(&mut self) -> Option<String> {
+        self.textures_asked.take()
     }
 
     /// Shows the panel hanging from `button`; returns where it is (points) and what a row asked. A setting changed in `prefs` returns
@@ -720,7 +738,9 @@ impl Actions {
                         let cards: f32 = list.iter().map(|p| plugin_height(&painter, p, ACTIONS_WIDTH - 24.0)).sum();
                         let gaps = GROUP_GAP * list.len().saturating_sub(1) as f32;
                         let rows = if list.is_empty() { PLUGINS_EMPTY } else { cards + gaps };
-                        header + 8.0 + (rows + 13.0).min(MOST_ROWS)
+                        // Restricted mode's card above them
+                        let restricted = restricted_height(&painter, prefs.plugins.restricted(), ACTIONS_WIDTH - 24.0);
+                        header + 8.0 + (restricted + GROUP_GAP + rows + 13.0).min(MOST_ROWS)
                     }
                 }
         };
@@ -742,12 +762,13 @@ impl Actions {
         }
         let height = content.min(screen.bottom() - BOTTOM_MARGIN - top);
         let rect = Rect::from_min_size(pos2(left, top), vec2(ACTIONS_WIDTH, height));
+        let rect = panel::hung_rect(ctx, rect, content, BOTTOM_MARGIN);
         let mut tapped = None;
         let page = self.page;
         panel::area(ctx, Id::unique("actions panel"), rect).show(ctx, |ui| {
             ui.allocate_rect(rect, Sense::click());
             panel::frame(ui, look, "actions frame", rect, arrow_x, backdrops);
-            let body = panel::body(rect);
+            let body = panel::body_in(ui.ctx(), rect);
             ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
                 ui.set_clip_rect(body.intersect(ui.clip_rect()));
                 let width = body.width();
@@ -844,6 +865,9 @@ impl Actions {
         if self.remove_question(ctx, look, prefs) {
             act = Some(Act::Prefs);
         }
+        if self.restricted_question(ctx, look, prefs) {
+            act = Some(Act::Prefs);
+        }
         if self.page != Page::Pressure {
             self.curve.close();
         }
@@ -909,7 +933,11 @@ impl Actions {
 
     /// One of its menus is open: a press elsewhere only closes it.
     pub fn modal(&self) -> bool {
-        self.scaling.is_open() || self.plugin_menu.is_open() || self.curve.menu_open() || self.removing.is_open()
+        self.scaling.is_open()
+            || self.plugin_menu.is_open()
+            || self.curve.menu_open()
+            || self.removing.is_open()
+            || self.restricting.is_open()
     }
 
     /// The panel's pages go back to the tabs (as it closes).
@@ -1061,6 +1089,18 @@ impl Actions {
         }
     }
 
+    /// The warning turning Restricted mode off asks, while it is up: answered Turn Off, plugins from
+    /// outside the app may run. True when it was turned off.
+    fn restricted_question(&mut self, ctx: &egui::Context, look: &mut Look, prefs: &mut Prefs) -> bool {
+        match self.restricting.show(ctx, look) {
+            Some(Answer::Action) => {
+                prefs.plugins.set_restricted(false);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Asks before `plugin` goes, its name in the question.
     fn ask_remove(&mut self, plugin: &PluginInfo) {
         self.remove_what = Some(plugin.id.clone());
@@ -1149,6 +1189,17 @@ impl Actions {
                 })
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    // Restricted mode, at the top: on, it turns off only once its warning is answered
+                    if restricted_card(ui, &prefs.plugins) {
+                        if prefs.plugins.restricted() {
+                            let warning = prefs.plugins.full_access_warning();
+                            self.restricting.open("Turn off Restricted mode?", &warning, "Turn Off", None);
+                        } else {
+                            prefs.plugins.set_restricted(true);
+                            changed = true;
+                        }
+                    }
+                    ui.add_space(GROUP_GAP);
                     if shown.is_empty() {
                         let width = ui.available_width();
                         let (area, _) = ui.allocate_exact_size(vec2(width, PLUGINS_EMPTY), Sense::hover());
@@ -1176,6 +1227,7 @@ impl Actions {
                                     &mut self.plugin_moved,
                                     &mut self.plugin_action,
                                     &mut self.plugin_choice,
+                                    &mut self.textures_asked,
                                     &mut remove,
                                 )
                             })
@@ -1429,6 +1481,36 @@ fn controls_show(plugin: &PluginInfo) -> bool {
     plugin.on && plugin.problem.is_none()
 }
 
+/// A feature's head on a card (interface 16): its padding above and below, its name's height, and
+/// the room its words leave for its switch.
+const FEATURE_PAD: f32 = 10.0;
+const FEATURE_NAME: f32 = 21.0;
+const FEATURE_ROOM: f32 = 16.0 + 8.0 + 63.0 + 12.0;
+
+/// How tall `feature`'s head is on a card `width` wide.
+fn feature_head_height(painter: &Painter, feature: &procraft_core::PluginFeature, width: f32) -> f32 {
+    let said = if feature.description.is_empty() {
+        0.0
+    } else {
+        4.0 + wrapped(painter, &feature.description, 14.0, Weight::Regular, Color32::WHITE, width - FEATURE_ROOM)
+            .size()
+            .y
+    };
+    2.0 * FEATURE_PAD + FEATURE_NAME + said
+}
+
+/// How tall `control` is as a card's row, its line above it with it.
+fn control_height(control: &PluginControl) -> f32 {
+    match control {
+        PluginControl::Switch { .. }
+        | PluginControl::File { .. }
+        | PluginControl::Texture { .. }
+        | PluginControl::Folder { .. } => 1.0 + ROW_HEIGHT,
+        PluginControl::Slider { control } if !plugin_slider_choices(control.clone()).is_empty() => 1.0 + ROW_HEIGHT,
+        PluginControl::Slider { .. } => 1.0 + SLIDE_HEIGHT,
+    }
+}
+
 /// A row under a card's controls.
 #[derive(Clone, Copy)]
 enum CardRow {
@@ -1442,7 +1524,9 @@ enum CardRow {
 /// What can be done with `plugin`: what it does when tapped, once it's on; it is on or off; and
 /// what was imported can go.
 fn card_rows(plugin: &PluginInfo) -> Vec<CardRow> {
-    let actions = (0..plugin.actions.len()).filter(|_| controls_show(plugin)).map(CardRow::Action);
+    // (a plugin of features has its actions under them)
+    let flat = controls_show(plugin) && plugin.features.is_empty();
+    let actions = (0..plugin.actions.len()).filter(|_| flat).map(CardRow::Action);
     let mut rows: Vec<CardRow> = actions.collect();
     rows.push(if plugin.on { CardRow::TurnOff } else { CardRow::TurnOn });
     if plugin.source == PluginSource::File {
@@ -1456,16 +1540,19 @@ fn plugin_height(painter: &Painter, plugin: &PluginInfo, width: f32) -> f32 {
     let inside = width - 2.0 * PLUGIN_INSET;
     let said = wrapped(painter, &plugin.description, 14.0, Weight::Regular, Color32::WHITE, inside);
     let problem = if plugin.problem.is_some() { PLUGIN_PROBLEM } else { 0.0 };
-    let controls: f32 = plugin
-        .controls
-        .iter()
-        .filter(|_| controls_show(plugin))
-        .map(|c| match c {
-            PluginControl::Switch { .. } | PluginControl::File { .. } => 1.0 + ROW_HEIGHT,
-            PluginControl::Slider { control } if !plugin_slider_choices(control.clone()).is_empty() => 1.0 + ROW_HEIGHT,
-            PluginControl::Slider { .. } => 1.0 + SLIDE_HEIGHT,
-        })
-        .sum();
+    let controls: f32 = if !controls_show(plugin) {
+        0.0
+    } else if plugin.features.is_empty() {
+        plugin.controls.iter().map(control_height).sum()
+    } else {
+        let under = |f: &procraft_core::PluginFeature| {
+            let rows: f32 = f.controls.iter().map(control_height).sum();
+            if f.control.on { rows + f.actions.len() as f32 * (1.0 + ROW_HEIGHT) } else { 0.0 }
+        };
+        // its own controls at the top (a folder of the whole plugin's), then each feature
+        let top: f32 = plugin.top.iter().map(control_height).sum();
+        top + plugin.features.iter().map(|f| 1.0 + feature_head_height(painter, f, width) + under(f)).sum::<f32>()
+    };
     let rows = card_rows(plugin).len() as f32 * (1.0 + ROW_HEIGHT);
     PLUGIN_HEAD + said.size().y + problem + PLUGIN_FOOT + controls + rows
 }
@@ -1478,6 +1565,48 @@ fn plugin_height(painter: &Painter, plugin: &PluginInfo, width: f32) -> f32 {
 /// asked about. Returns whether a value changed, its head (its name and words, held to lift the
 /// card) and where it is.
 #[allow(clippy::too_many_arguments)]
+/// What Restricted mode's card says under its name, on (`on`) or off.
+fn restricted_words(on: bool) -> &'static str {
+    if on {
+        "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else."
+    } else {
+        "Plugins from anywhere else can run. They can do anything ProCraft can do."
+    }
+}
+
+/// How tall Restricted mode's card is, `width` wide.
+fn restricted_height(painter: &Painter, on: bool, width: f32) -> f32 {
+    let said =
+        wrapped(painter, restricted_words(on), 14.0, Weight::Regular, Color32::WHITE, width - 2.0 * PLUGIN_INSET);
+    PLUGIN_HEAD + said.size().y + 12.0
+}
+
+/// Restricted mode's card at the top of the Plugins page: its switch, and what it means now. True
+/// when it was clicked.
+fn restricted_card(ui: &mut Ui, plugins: &Plugins) -> bool {
+    let on = plugins.restricted();
+    let width = ui.available_width();
+    let inside = width - 2.0 * PLUGIN_INSET;
+    let said = wrapped(ui.painter(), restricted_words(on), 14.0, Weight::Regular, argb(ACTIONS_ROW), inside);
+    let (area, response) =
+        ui.allocate_exact_size(vec2(width, restricted_height(ui.painter(), on, width)), Sense::click());
+    let painter = ui.painter().clone();
+    painter.rect_filled(area, 22, argb(ACTIONS_GROUP));
+    let left = area.left() + PLUGIN_INSET;
+    text(
+        &painter,
+        pos2(left, area.top() + 12.0),
+        Align2::LEFT_TOP,
+        "Restricted mode",
+        17.0,
+        Weight::SemiBold,
+        argb(PANEL_TITLE),
+    );
+    painter.galley(pos2(left, area.top() + PLUGIN_HEAD), said, argb(ACTIONS_ROW));
+    crate::transform::switch(ui, pos2(area.right() - PLUGIN_INSET - 63.0, area.top() + 8.0), on, "restricted mode");
+    response.clicked()
+}
+
 fn plugin_card(
     ui: &mut Ui,
     plugin: &PluginInfo,
@@ -1486,6 +1615,7 @@ fn plugin_card(
     moved: &mut Option<(String, f32)>,
     action: &mut Option<String>,
     choice: &mut Option<PluginChoice>,
+    textures: &mut Option<String>,
     remove: &mut Option<PluginInfo>,
 ) -> (bool, egui::Response, Rect) {
     let width = ui.available_width();
@@ -1509,97 +1639,64 @@ fn plugin_card(
     let head = ui.interact(head_rect, ui.scope_id().with(("plugin head", g)), Sense::click());
     let line = |y: f32| Rect::from_min_size(pos2(area.left(), y), vec2(width, 1.0));
     let mut changed = false;
-    for (i, control) in plugin.controls.iter().enumerate().filter(|_| controls_show(plugin)) {
-        painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
-        y += 1.0;
-        match control {
-            PluginControl::Switch { control } => {
-                let cell = Rect::from_min_size(pos2(area.left(), y), vec2(width, ROW_HEIGHT));
+    if controls_show(plugin) && !plugin.features.is_empty() {
+        // its own, under none of its features (a folder of the whole plugin's)
+        for (i, control) in plugin.top.iter().enumerate() {
+            painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
+            y += 1.0;
+            changed |= card_control(ui, &painter, area, &mut y, (g, 90 + i), control, plugins, moved, choice, textures);
+        }
+        // made of features: each a heading with its switch, what comes under it while it is on
+        for (f, feature) in plugin.features.iter().enumerate() {
+            painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
+            y += 1.0;
+            let tall = feature_head_height(&painter, feature, width);
+            let cell = Rect::from_min_size(pos2(area.left(), y), vec2(width, tall));
+            let switch = &feature.control;
+            let name_at = pos2(cell.left() + 16.0, cell.top() + FEATURE_PAD);
+            text(&painter, name_at, Align2::LEFT_TOP, &switch.label, 17.0, Weight::SemiBold, argb(PANEL_TITLE));
+            if !feature.description.is_empty() {
+                let said = wrapped(
+                    &painter,
+                    &feature.description,
+                    14.0,
+                    Weight::Regular,
+                    argb(ACTIONS_ROW),
+                    width - FEATURE_ROOM,
+                );
+                painter.galley(pos2(cell.left() + 16.0, name_at.y + FEATURE_NAME + 4.0), said, argb(ACTIONS_ROW));
+            }
+            let switch_at = pos2(cell.right() - 8.0 - 63.0, cell.center().y - 14.0);
+            crate::transform::switch(ui, switch_at, switch.on, &switch.key);
+            if ui.interact(cell, ui.scope_id().with(("plugin feature", g, f)), Sense::click()).clicked() {
+                changed |= plugins.set_switch(switch.key.clone(), !switch.on);
+            }
+            y += tall;
+            if !switch.on {
+                continue;
+            }
+            for (i, control) in feature.controls.iter().enumerate() {
+                painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
+                y += 1.0;
+                let at = (g, (f + 1) * 100 + i);
+                changed |= card_control(ui, &painter, area, &mut y, at, control, plugins, moved, choice, textures);
+            }
+            for (a, act) in feature.actions.iter().enumerate() {
+                painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
+                let cell = Rect::from_min_size(pos2(area.left(), y + 1.0), vec2(width, ROW_HEIGHT));
                 let at = pos2(cell.left() + 16.0, cell.center().y);
-                text(&painter, at, Align2::LEFT_CENTER, &control.label, 17.0, Weight::Regular, argb(ACTIONS_ROW));
-                let switch_at = pos2(cell.right() - 8.0 - 63.0, cell.center().y - 14.0);
-                crate::transform::switch(ui, switch_at, control.on, &control.key);
-                if ui.interact(cell, ui.scope_id().with(("plugin switch", g, i)), Sense::click()).clicked() {
-                    changed |= plugins.set_switch(control.key.clone(), !control.on);
+                text(&painter, at, Align2::LEFT_CENTER, &act.label, 17.0, Weight::Regular, argb(pc::ACCENT));
+                if ui.interact(cell, ui.scope_id().with(("plugin feature action", g, f, a)), Sense::click()).clicked() {
+                    *action = Some(act.key.clone());
                 }
-                y += ROW_HEIGHT;
+                y += 1.0 + ROW_HEIGHT;
             }
-            PluginControl::Slider { control } if !plugin_slider_choices(control.clone()).is_empty() => {
-                // its label, the one chosen in blue; a click opens a menu of them
-                let cell = Rect::from_min_size(pos2(area.left(), y), vec2(width, ROW_HEIGHT));
-                let at = pos2(cell.left() + 16.0, cell.center().y);
-                text(&painter, at, Align2::LEFT_CENTER, &control.label, 17.0, Weight::Regular, argb(ACTIONS_ROW));
-                let right = pos2(cell.right() - 16.0, cell.center().y);
-                let shown = plugin_slider_shown(control.clone(), control.value);
-                text(&painter, right, Align2::RIGHT_CENTER, &shown, 17.0, Weight::Regular, argb(pc::ACCENT));
-                let clicked = ui.interact(cell, ui.scope_id().with(("plugin choice", g, i)), Sense::click()).clicked();
-                if clicked || choice.as_ref().is_some_and(|c| c.slider.key == control.key) {
-                    let clicked = clicked || choice.as_ref().is_some_and(|c| c.clicked);
-                    *choice = Some(PluginChoice { slider: control.clone(), row: cell, clicked });
-                }
-                y += ROW_HEIGHT;
-            }
-            PluginControl::Slider { control } => {
-                let cell = Rect::from_min_size(pos2(area.left(), y), vec2(width, SLIDE_HEIGHT));
-                let held = moved.as_ref().filter(|(key, _)| *key == control.key).map(|(_, value)| *value);
-                let value = held.unwrap_or(control.value);
-                let shown = plugin_slider_shown(control.clone(), value);
-                let along = plugin_slider_along(control.clone(), value);
-                if let Some(at) = slide_row(ui, cell, &control.label, &shown, along, (g, i)) {
-                    let to = plugin_slider_at(control.clone(), at);
-                    if control.live {
-                        changed |= plugins.set_slider(control.key.clone(), to).is_some();
-                    } else {
-                        *moved = Some((control.key.clone(), to));
-                    }
-                }
-                y += SLIDE_HEIGHT;
-            }
-            PluginControl::File { control } => {
-                // its label; the name of what was picked and Clear, or Import; a click picks another
-                let cell = Rect::from_min_size(pos2(area.left(), y), vec2(width, ROW_HEIGHT));
-                let at = pos2(cell.left() + 16.0, cell.center().y);
-                text(&painter, at, Align2::LEFT_CENTER, &control.label, 17.0, Weight::Regular, argb(ACTIONS_ROW));
-                let right = pos2(cell.right() - 16.0, cell.center().y);
-                let clear = control.chosen.as_ref().map(|chosen| {
-                    let clear =
-                        text(&painter, right, Align2::RIGHT_CENTER, "Clear", 17.0, Weight::Regular, argb(pc::ACCENT));
-                    let shown: String = if chosen.chars().count() > 28 {
-                        chosen.chars().take(27).chain(['\u{2026}']).collect()
-                    } else {
-                        chosen.clone()
-                    };
-                    let name_at = pos2(clear.left() - 12.0, cell.center().y);
-                    text(&painter, name_at, Align2::RIGHT_CENTER, &shown, 15.0, Weight::Regular, argb(SLIDE_VALUE));
-                    clear
-                });
-                if clear.is_none() {
-                    text(&painter, right, Align2::RIGHT_CENTER, "Import", 17.0, Weight::Regular, argb(pc::ACCENT));
-                }
-                let response = ui.interact(cell, ui.scope_id().with(("plugin file", g, i)), Sense::click());
-                if response.clicked() {
-                    let on_clear =
-                        clear.zip(response.interact_pointer_pos()).is_some_and(|(c, at)| c.expand(8.0).contains(at));
-                    if on_clear {
-                        changed |= plugins.clear_file(control.key.clone());
-                    } else if control.accepts == procraft_core::PluginFileKind::Picture {
-                        if let Some((bytes, name)) = crate::files::pick_control_picture(&control.label) {
-                            if plugins.set_picture_file(control.key.clone(), name, bytes) {
-                                changed = true;
-                            } else {
-                                crate::files::say("This picture couldn't be used. Pick a PNG or a JPEG.");
-                            }
-                        }
-                    } else if let Some((bytes, name)) = crate::files::pick_sound(&control.label) {
-                        if plugins.set_sound_file(control.key.clone(), name, bytes) {
-                            changed = true;
-                        } else {
-                            crate::files::say("This sound couldn't be used. On the computer, pick a WAV file.");
-                        }
-                    }
-                }
-                y += ROW_HEIGHT;
-            }
+        }
+    } else {
+        for (i, control) in plugin.controls.iter().enumerate().filter(|_| controls_show(plugin)) {
+            painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
+            y += 1.0;
+            changed |= card_control(ui, &painter, area, &mut y, (g, i), control, plugins, moved, choice, textures);
         }
     }
     for (r, row) in card_rows(plugin).into_iter().enumerate() {
@@ -1627,11 +1724,172 @@ fn plugin_card(
     (changed, head, area)
 }
 
+/// One of a plugin card's controls, whatever it is, drawn at `y` (moved past it), `at` its card's
+/// place and its own for what it is told, as [`plugin_card`] has it: whether a value changed.
+#[allow(clippy::too_many_arguments)]
+fn card_control(
+    ui: &mut Ui,
+    painter: &Painter,
+    area: Rect,
+    y: &mut f32,
+    (g, i): (usize, usize),
+    control: &PluginControl,
+    plugins: &Plugins,
+    moved: &mut Option<(String, f32)>,
+    choice: &mut Option<PluginChoice>,
+    textures: &mut Option<String>,
+) -> bool {
+    let width = area.width();
+    let mut changed = false;
+    match control {
+        PluginControl::Switch { control } => {
+            let cell = Rect::from_min_size(pos2(area.left(), *y), vec2(width, ROW_HEIGHT));
+            let at = pos2(cell.left() + 16.0, cell.center().y);
+            text(painter, at, Align2::LEFT_CENTER, &control.label, 17.0, Weight::Regular, argb(ACTIONS_ROW));
+            let switch_at = pos2(cell.right() - 8.0 - 63.0, cell.center().y - 14.0);
+            crate::transform::switch(ui, switch_at, control.on, &control.key);
+            if ui.interact(cell, ui.scope_id().with(("plugin switch", g, i)), Sense::click()).clicked() {
+                changed |= plugins.set_switch(control.key.clone(), !control.on);
+            }
+            *y += ROW_HEIGHT;
+        }
+        PluginControl::Slider { control } if !plugin_slider_choices(control.clone()).is_empty() => {
+            // its label, the one chosen in blue; a click opens a menu of them
+            let cell = Rect::from_min_size(pos2(area.left(), *y), vec2(width, ROW_HEIGHT));
+            let at = pos2(cell.left() + 16.0, cell.center().y);
+            text(painter, at, Align2::LEFT_CENTER, &control.label, 17.0, Weight::Regular, argb(ACTIONS_ROW));
+            let right = pos2(cell.right() - 16.0, cell.center().y);
+            let shown = plugin_slider_shown(control.clone(), control.value);
+            text(painter, right, Align2::RIGHT_CENTER, &shown, 17.0, Weight::Regular, argb(pc::ACCENT));
+            let clicked = ui.interact(cell, ui.scope_id().with(("plugin choice", g, i)), Sense::click()).clicked();
+            if clicked || choice.as_ref().is_some_and(|c| c.slider.key == control.key) {
+                let clicked = clicked || choice.as_ref().is_some_and(|c| c.clicked);
+                *choice = Some(PluginChoice { slider: control.clone(), row: cell, clicked });
+            }
+            *y += ROW_HEIGHT;
+        }
+        PluginControl::Slider { control } => {
+            let cell = Rect::from_min_size(pos2(area.left(), *y), vec2(width, SLIDE_HEIGHT));
+            let held = moved.as_ref().filter(|(key, _)| *key == control.key).map(|(_, value)| *value);
+            let value = held.unwrap_or(control.value);
+            let shown = plugin_slider_shown(control.clone(), value);
+            let along = plugin_slider_along(control.clone(), value);
+            if let Some(at) = slide_row(ui, cell, &control.label, &shown, along, (g, i)) {
+                let to = plugin_slider_at(control.clone(), at);
+                if control.live {
+                    changed |= plugins.set_slider(control.key.clone(), to).is_some();
+                } else {
+                    *moved = Some((control.key.clone(), to));
+                }
+            }
+            *y += SLIDE_HEIGHT;
+        }
+        PluginControl::Texture { control } => {
+            // its label, the texture chosen in blue; a click opens the Textures sheet
+            let cell = Rect::from_min_size(pos2(area.left(), *y), vec2(width, ROW_HEIGHT));
+            let at = pos2(cell.left() + 16.0, cell.center().y);
+            text(painter, at, Align2::LEFT_CENTER, &control.label, 17.0, Weight::Regular, argb(ACTIONS_ROW));
+            let right = pos2(cell.right() - 16.0, cell.center().y);
+            let shown = crate::textures::chosen_name(plugins, control);
+            text(painter, right, Align2::RIGHT_CENTER, &shown, 17.0, Weight::Regular, argb(pc::ACCENT));
+            if ui.interact(cell, ui.scope_id().with(("plugin texture", g, i)), Sense::click()).clicked() {
+                *textures = Some(control.key.clone());
+            }
+            *y += ROW_HEIGHT;
+        }
+        PluginControl::Folder { control } => {
+            // its label; the folder's name and Clear, or Choose; a click picks another
+            let cell = Rect::from_min_size(pos2(area.left(), *y), vec2(width, ROW_HEIGHT));
+            let at = pos2(cell.left() + 16.0, cell.center().y);
+            text(painter, at, Align2::LEFT_CENTER, &control.label, 17.0, Weight::Regular, argb(ACTIONS_ROW));
+            let right = pos2(cell.right() - 16.0, cell.center().y);
+            let clear = control.chosen.as_ref().map(|chosen| {
+                let clear =
+                    text(painter, right, Align2::RIGHT_CENTER, "Clear", 17.0, Weight::Regular, argb(pc::ACCENT));
+                let shown: String = if chosen.chars().count() > 28 {
+                    chosen.chars().take(27).chain(['\u{2026}']).collect()
+                } else {
+                    chosen.clone()
+                };
+                let name_at = pos2(clear.left() - 12.0, cell.center().y);
+                text(painter, name_at, Align2::RIGHT_CENTER, &shown, 15.0, Weight::Regular, argb(SLIDE_VALUE));
+                clear
+            });
+            if clear.is_none() {
+                text(painter, right, Align2::RIGHT_CENTER, "Choose", 17.0, Weight::Regular, argb(pc::ACCENT));
+            }
+            let response = ui.interact(cell, ui.scope_id().with(("plugin folder", g, i)), Sense::click());
+            if response.clicked() {
+                let on_clear =
+                    clear.zip(response.interact_pointer_pos()).is_some_and(|(c, at)| c.expand(8.0).contains(at));
+                if on_clear {
+                    changed |= plugins.clear_file(control.key.clone());
+                } else if let Some((location, name)) = crate::files::pick_plugin_folder(&control.label) {
+                    if plugins.set_folder(control.key.clone(), location, name) {
+                        changed = true;
+                    } else {
+                        crate::files::say("This folder couldn't be used.");
+                    }
+                }
+            }
+            *y += ROW_HEIGHT;
+        }
+        PluginControl::File { control } => {
+            // its label; the name of what was picked and Clear, or Import; a click picks another
+            let cell = Rect::from_min_size(pos2(area.left(), *y), vec2(width, ROW_HEIGHT));
+            let at = pos2(cell.left() + 16.0, cell.center().y);
+            text(painter, at, Align2::LEFT_CENTER, &control.label, 17.0, Weight::Regular, argb(ACTIONS_ROW));
+            let right = pos2(cell.right() - 16.0, cell.center().y);
+            let clear = control.chosen.as_ref().map(|chosen| {
+                let clear =
+                    text(painter, right, Align2::RIGHT_CENTER, "Clear", 17.0, Weight::Regular, argb(pc::ACCENT));
+                let shown: String = if chosen.chars().count() > 28 {
+                    chosen.chars().take(27).chain(['\u{2026}']).collect()
+                } else {
+                    chosen.clone()
+                };
+                let name_at = pos2(clear.left() - 12.0, cell.center().y);
+                text(painter, name_at, Align2::RIGHT_CENTER, &shown, 15.0, Weight::Regular, argb(SLIDE_VALUE));
+                clear
+            });
+            if clear.is_none() {
+                text(painter, right, Align2::RIGHT_CENTER, "Import", 17.0, Weight::Regular, argb(pc::ACCENT));
+            }
+            let response = ui.interact(cell, ui.scope_id().with(("plugin file", g, i)), Sense::click());
+            if response.clicked() {
+                let on_clear =
+                    clear.zip(response.interact_pointer_pos()).is_some_and(|(c, at)| c.expand(8.0).contains(at));
+                if on_clear {
+                    changed |= plugins.clear_file(control.key.clone());
+                } else if control.accepts == procraft_core::PluginFileKind::Picture {
+                    if let Some((bytes, name)) = crate::files::pick_control_picture(&control.label) {
+                        if plugins.set_picture_file(control.key.clone(), name, bytes) {
+                            changed = true;
+                        } else {
+                            crate::files::say("This picture couldn't be used. Pick a PNG or a JPEG.");
+                        }
+                    }
+                } else if let Some((bytes, name)) = crate::files::pick_sound(&control.label) {
+                    if plugins.set_sound_file(control.key.clone(), name, bytes) {
+                        changed = true;
+                    } else {
+                        crate::files::say("This sound couldn't be used. On the computer, pick a WAV file.");
+                    }
+                }
+            }
+            *y += ROW_HEIGHT;
+        }
+    }
+    changed
+}
+
 /// What a plugin's panel was asked.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PanelTouch {
     /// Row `.0` touched with `.1` (a slider's, a switch's 1 or 0, a choice's place, 1 for a button).
     Touch(u32, f32),
+    /// A row of the plugin's texture control kept under `.0` clicked: its Textures sheet opens.
+    Textures(String),
     Close,
 }
 
@@ -1777,9 +2035,11 @@ pub fn plugin_ring(ctx: &egui::Context, panel: &PluginPanel, strokes: &Strokes) 
 /// on a card as the Actions panel's are. A slider moved is told as it lets go (`held` keeps where it
 /// is meanwhile); anything else at once. Returns what was asked. It shows at the size a plugin
 /// gives floating panels, its top right corner where it stays.
+#[allow(clippy::too_many_arguments)]
 pub fn plugin_panel(
     ctx: &egui::Context,
     look: &mut Look,
+    plugins: &Plugins,
     panel: &PluginPanel,
     held: &mut Option<(usize, f32)>,
     backdrops: &mut Vec<f32>,
@@ -1999,6 +2259,40 @@ pub fn plugin_panel(
                                     asked = Some(PanelTouch::Touch(row_at, 1.0));
                                 }
                             }
+                            // one of its texture controls, as its card shows it (others show nothing)
+                            PanelRow::Control { key } => {
+                                let texture =
+                                    plugins.plugins().into_iter().flat_map(|p| p.controls).find_map(|c| match c {
+                                        PluginControl::Texture { control } if control.key == *key => Some(control),
+                                        _ => None,
+                                    });
+                                if let Some(control) = texture {
+                                    let ink = argb(ACTIONS_ROW);
+                                    text(
+                                        &painter,
+                                        label_at,
+                                        Align2::LEFT_CENTER,
+                                        &control.label,
+                                        17.0,
+                                        Weight::Regular,
+                                        ink,
+                                    );
+                                    let right = pos2(cell.right() - 16.0, cell.center().y);
+                                    let shown = crate::textures::chosen_name(plugins, &control);
+                                    text(
+                                        &painter,
+                                        right,
+                                        Align2::RIGHT_CENTER,
+                                        &shown,
+                                        17.0,
+                                        Weight::Regular,
+                                        argb(pc::ACCENT),
+                                    );
+                                    if tapped(ui) {
+                                        asked = Some(PanelTouch::Textures(key.clone()));
+                                    }
+                                }
+                            }
                         }
                         y += h;
                     }
@@ -2009,7 +2303,7 @@ pub fn plugin_panel(
     if !ctx.input(|i| i.pointer.any_down())
         && let Some((row, value)) = held.take()
     {
-        asked = asked.or(Some(PanelTouch::Touch(row as u32, value)));
+        asked = asked.take().or(Some(PanelTouch::Touch(row as u32, value)));
     }
     asked
 }
@@ -2354,8 +2648,15 @@ mod tests {
             };
             let mut output = ctx.clone().run_ui(raw, |ui| {
                 panel::put_part_scales(ui.ctx(), [scale, 1.0, 1.0, 1.0, 1.0]);
-                asked =
-                    asked.or(plugin_panel(ui.ctx(), &mut look, &panel, &mut held, &mut Vec::new(), &Strokes::new()));
+                asked = asked.take().or(plugin_panel(
+                    ui.ctx(),
+                    &mut look,
+                    &Plugins::new(),
+                    &panel,
+                    &mut held,
+                    &mut Vec::new(),
+                    &Strokes::new(),
+                ));
             });
             output.textures_delta.clear();
         }
@@ -2432,8 +2733,15 @@ mod tests {
                 ..RawInput::default()
             };
             let mut output = ctx.clone().run_ui(raw, |ui| {
-                asked =
-                    asked.or(plugin_panel(ui.ctx(), &mut look, &panel, &mut held, &mut Vec::new(), &Strokes::new()));
+                asked = asked.take().or(plugin_panel(
+                    ui.ctx(),
+                    &mut look,
+                    &Plugins::new(),
+                    &panel,
+                    &mut held,
+                    &mut Vec::new(),
+                    &Strokes::new(),
+                ));
             });
             output.textures_delta.clear();
         }
@@ -2479,7 +2787,7 @@ mod tests {
                 ..RawInput::default()
             };
             let mut output = ctx.clone().run_ui(raw, |ui| {
-                asked = asked.or(plugin_ring(ui.ctx(), &panel, &Strokes::new()));
+                asked = asked.take().or(plugin_ring(ui.ctx(), &panel, &Strokes::new()));
             });
             output.textures_delta.clear();
         }
@@ -2645,10 +2953,11 @@ mod tests {
             self.prefs.plugins.plugins()
         }
 
-        /// Each card's top and bottom on the page.
+        /// Each card's top and bottom on the page, below Restricted mode's card.
         fn cards(&self) -> Vec<(f32, f32)> {
             let painter = self.ctx.layer_painter(egui::LayerId::background());
-            let mut top = body().top() + 12.0 + 44.0 + 8.0;
+            let restricted = restricted_height(&painter, self.prefs.plugins.restricted(), ACTIONS_WIDTH - 24.0);
+            let mut top = body().top() + 12.0 + 44.0 + 8.0 + restricted + GROUP_GAP;
             let mut cards = Vec::new();
             for plugin in self.list() {
                 let bottom = top + plugin_height(&painter, &plugin, ACTIONS_WIDTH - 24.0);
@@ -2867,16 +3176,22 @@ mod tests {
 
     #[test]
     fn finger_pressure_s_card_shows_its_sliders_once_it_is_on() {
-        const ID: &str = "io.github.artcraftandroid.finger-pressure";
+        const ID: &str = "io.github.artcraftandroid.brush-extras";
         let dir = std::env::temp_dir().join(format!("procraft-actions-finger-pressure-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut page = Page::new();
         page.prefs.plugins = Plugins::with_bundled(dir.to_string_lossy().into_owned());
         assert!(page.list().iter().any(|p| p.id == ID && !p.on), "it comes with the app, off");
         let shapes = page.run(Vec::new()).1;
-        assert!(drawn(&shapes, "Finger pressure").is_some());
-        assert!(drawn(&shapes, "Speed influence").is_none(), "off, its sliders don't show");
+        assert!(drawn(&shapes, "Brush extras").is_some());
+        assert!(drawn(&shapes, "Finger pressure").is_none(), "off, its features don't show");
         assert!(page.prefs.plugins.set_on(ID.to_owned(), true));
+        page.frame(Vec::new());
+        // on: a heading for each feature, Finger pressure's sliders once it is on
+        let shapes = page.run(Vec::new()).1;
+        assert!(drawn(&shapes, "Finger pressure").is_some() && drawn(&shapes, "Touch position offset").is_some());
+        assert!(drawn(&shapes, "Speed influence").is_none(), "its feature off, its sliders don't show");
+        assert!(page.prefs.plugins.set_switch(format!("{ID}.finger_pressure"), true));
         page.frame(Vec::new());
         let shapes = page.run(Vec::new()).1;
         let rows = [
@@ -2909,7 +3224,7 @@ mod tests {
     #[ignore]
     fn dump_finger_pressure_card() {
         use procraft_gpu::wgpu;
-        const ID: &str = "io.github.artcraftandroid.finger-pressure";
+        const ID: &str = "io.github.artcraftandroid.brush-extras";
         let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
         let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
         let dir = std::env::temp_dir().join(format!("procraft-actions-finger-dump-{}", std::process::id()));
@@ -2921,6 +3236,7 @@ mod tests {
             assert!(page.prefs.plugins.remove(other.id).is_some());
         }
         assert!(page.prefs.plugins.set_on(ID.to_owned(), true));
+        assert!(page.prefs.plugins.set_switch(format!("{ID}.finger_pressure"), true));
         page.frame(Vec::new());
         page.frame(Vec::new());
         let (_, bottom) = page.cards()[0];
@@ -3083,9 +3399,8 @@ mod tests {
 
     #[test]
     fn the_plugins_page_scrolls_with_a_pen_dragged_up_it_as_a_touch_or_as_the_mouse_pointer() {
-        // how far up a pen dragged 200 points up the first card takes the second card's name, the
-        // interface told it is on a touch screen first if `told` (egui drags a list only once it
-        // has had a touch, from the frame after)
+        // How far a 200 point drag on the first card takes the second card's name, with or
+        // without the input layer first marking the device as a touch screen.
         let scrolled = |touches: bool, told: bool| {
             let (mut page, dir) = with_store(&format!("scroll-{touches}-{told}"));
             page.prefs.plugins = Plugins::with_bundled(dir.to_string_lossy().into_owned());
@@ -3111,8 +3426,8 @@ mod tests {
         // the system's pen, which has touched before: its touches drag the list
         let by_touch = scrolled(true, true);
         assert!(by_touch > 150.0, "{by_touch}");
-        // a tablet's pen moving the mouse pointer: egui drags a list only on a touch screen
-        assert_eq!(scrolled(false, false), 0.0, "the mouse pointer alone");
+        let by_mouse = scrolled(false, false);
+        assert!(by_mouse > 150.0, "mouse drag only moved the list {by_mouse} points");
         let by_pointer = scrolled(false, true);
         assert!(by_pointer > 150.0, "{by_pointer}");
     }
@@ -3121,6 +3436,9 @@ mod tests {
     #[test]
     fn a_plugin_nothing_answers_to_draws_and_does_nothing() {
         let stranger = PluginInfo {
+            features: Vec::new(),
+            top: Vec::new(),
+            api: 0,
             brush_controls: Vec::new(),
             actions: Vec::new(),
             kinds: Vec::new(),
@@ -3178,7 +3496,7 @@ mod tests {
                 ..RawInput::default()
             };
             let mut output = ctx.clone().run_ui(raw, |ui| {
-                assert!(!plugin_card(ui, &stranger, 0, &plugins, moved, &mut None, &mut None, &mut None).0);
+                assert!(!plugin_card(ui, &stranger, 0, &plugins, moved, &mut None, &mut None, &mut None, &mut None).0);
             });
             output.textures_delta.clear();
         };

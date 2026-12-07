@@ -117,6 +117,28 @@ fn fs_up(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return kept(i, textureSampleLevel(src, smp, uv, 0.0));
 }
 
+// a Gaussian blur painted on, from the pyramid in src's mip levels (a.y of them, each blurred wider
+// than the last): a.x × how much is painted picks how far up it reads (between two levels, mixed),
+// and for the least only part of the lowest level is mixed into the copy
+@fragment
+fn fs_pyramid(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let i = vec2<i32>(pos.xy);
+    let levels = max(fu.a.y, 1.0);
+    let t = clamp(fu.a.x * taken(i), 0.0, 1.0);
+    let up = (levels + 1.0) * t;
+    let level = max(up - 1.0, 0.0);
+    let low = min(floor(level), levels - 1.0);
+    let high = min(low + 1.0, levels - 1.0);
+    let uv = pos.xy / fu.size.xy;
+    let blurred = mix(
+        textureSampleLevel(src, smp, uv, low),
+        textureSampleLevel(src, smp, uv, high),
+        clamp(level - floor(level), 0.0, 1.0),
+    );
+    let was = textureLoad(before, i, 0);
+    return mix(was, on_alpha(was, blurred), min(up, 1.0));
+}
+
 // copy pixel i moved by o, held at the edges
 fn near(i: vec2<i32>, o: vec2<i32>) -> vec4<f32> {
     let dims = vec2<i32>(textureDimensions(src));
@@ -170,32 +192,41 @@ fn shaped_noise(p: vec2<f32>, seed: f32) -> f32 {
     return n;
 }
 
-// fractal noise at p for channel seed s: a.y frequency per pixel, a.z octaves, a.w turbulence
+// fractal noise at p (in units of its coarsest lumps) for channel seed s: a.z octaves, each twice
+// as fine as the one before and half as strong
 fn fractal(p: vec2<f32>, s: f32) -> f32 {
     var total = 0.0;
     var weight = 1.0;
     var sum = 0.0;
-    var freq = fu.a.y;
+    var at = p;
     let octaves = i32(fu.a.z);
     for (var o = 0; o < octaves; o++) {
-        total += shaped_noise(p * freq, f32(o) + s) * weight;
+        total += shaped_noise(at, f32(o) + s) * weight;
         sum += weight;
-        weight *= 0.5 + fu.a.w;
-        freq *= 2.0;
+        weight *= 0.5;
+        at *= 2.0;
     }
     return total / max(sum, 1e-4);
 }
 
-// fractal noise over the colour: a.x amount; b.x the kind, b.y 1 for each channel its own, b.z 1
-// to add it (else mixed in)
+// fractal noise over the colour: a.x amount, a.y frequency per pixel, a.w turbulence (how far a
+// noise of its own, twice as fine, moves where each pixel's noise is read from, in lumps); b.x
+// the kind, b.y 1 for each channel its own, b.z 1 to add it (else mixed in)
 @fragment
 fn fs_noise(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let i = vec2<i32>(pos.xy);
     let c = textureLoad(src, i, 0);
-    let one = fractal(pos.xy, 0.0);
+    var p = pos.xy * fu.a.y;
+    if (fu.a.w > 0.0) {
+        // turbulence: where each pixel's noise is read from moved by a noise of its own, twice as
+        // fine, as far as a.w says (that noise, about 0.7 at most either way, made about 1)
+        let swirl = vec2<f32>(lattice_noise(p * 2.0, 101.0), lattice_noise(p * 2.0, 211.0));
+        p += swirl * 1.4 * fu.a.w;
+    }
+    let one = fractal(p, 0.0);
     var n = vec3<f32>(one);
     if (fu.b.y > 0.5) {
-        n = vec3<f32>(one, fractal(pos.xy, 17.0), fractal(pos.xy, 31.0));
+        n = vec3<f32>(one, fractal(p, 17.0), fractal(p, 31.0));
     }
     // billows and ridges are 0..1: centred, so adding them both lightens and darkens
     if (fu.b.x > 0.5) {
@@ -399,7 +430,12 @@ fn fs_balance(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 
 // liquify: the copy from as far away as the field says, a.x of it; the field is a.yz of the canvas
-// across and down, read between its pixels
+// across and down, read between its pixels. Where nothing moves it, its own pixel as it is: a
+// filtered read at a pixel's middle comes out a level off it on some GPUs (an Adreno 750's, its
+// weights in 256ths: the middle worked out a hair short of it took 1/256 of the pixel beside), so
+// a layer Liquify had moved nothing of showed changed along every soft edge. Both reads of the
+// copy are made here, one after the other, and one is chosen: a Mali-G715's Vulkan compiler
+// crashed on them in a helper that returned early from the one (see `spirv_shapes.rs`)
 @fragment
 fn fs_liquified(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let i = vec2<i32>(pos.xy);
@@ -412,7 +448,9 @@ fn fs_liquified(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let top = mix(textureLoad(table, a, 0).xy, textureLoad(table, vec2<i32>(b.x, a.y), 0).xy, t.x);
     let bottom = mix(textureLoad(table, vec2<i32>(a.x, b.y), 0).xy, textureLoad(table, b, 0).xy, t.x);
     let offset = mix(top, bottom, t.y) * fu.a.x;
-    return kept(i, textureSampleLevel(src, smp, (pos.xy + offset) / fu.size.xy, 0.0));
+    let moved = textureSampleLevel(src, smp, (pos.xy + offset) / fu.size.xy, 0.0);
+    let still = textureLoad(src, i, 0);
+    return kept(i, select(moved, still, all(offset == vec2<f32>(0.0))));
 }
 
 // liquify on a GPU that can't draw into floats, its field kept as integers holding each float's
@@ -423,6 +461,7 @@ fn table_bits_at(q: vec2<i32>) -> vec2<f32> {
     return bitcast<vec2<f32>>(textureLoad(table_bits, q, 0).xy);
 }
 
+// (its reads of the copy as `fs_liquified` makes them)
 @fragment
 fn fs_liquified_bits(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let i = vec2<i32>(pos.xy);
@@ -435,7 +474,9 @@ fn fs_liquified_bits(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32
     let top = mix(table_bits_at(a), table_bits_at(vec2<i32>(b.x, a.y)), t.x);
     let bottom = mix(table_bits_at(vec2<i32>(a.x, b.y)), table_bits_at(b), t.x);
     let offset = mix(top, bottom, t.y) * fu.a.x;
-    return kept(i, textureSampleLevel(src, smp, (pos.xy + offset) / fu.size.xy, 0.0));
+    let moved = textureSampleLevel(src, smp, (pos.xy + offset) / fu.size.xy, 0.0);
+    let still = textureLoad(src, i, 0);
+    return kept(i, select(moved, still, all(offset == vec2<f32>(0.0))));
 }
 
 // clone: the copy from a.xy (pixels) away

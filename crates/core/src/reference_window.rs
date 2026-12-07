@@ -203,6 +203,16 @@ pub fn reference_window_size(width: f32, height: f32, screen_width: f32, screen_
     ReferenceSize { width, height }
 }
 
+/// The size a window shows at until it is sized, on a canvas `canvas_width` x `canvas_height`
+/// pixels: 350 wide, and as tall with its bars as the canvas's shape makes it, so the canvas fills
+/// it (within the window's least and most); its width and its picture's height between the bars,
+/// points, as [`reference_window_size`] takes them.
+#[uniffi::export]
+pub fn reference_window_first_size(canvas_width: u32, canvas_height: u32) -> ReferenceSize {
+    let [width, height] = procraft_engine::reference_window::first_size([canvas_width, canvas_height]);
+    ReferenceSize { width, height }
+}
+
 /// Where a window `width` x `tall` at (`x`, `y`) goes in a screen `screen_width` x `screen_height`,
 /// so that it can be reached: all of it shown (the top left of it, if it is bigger). An artwork
 /// may have left it on a screen of another shape.
@@ -270,9 +280,12 @@ impl CanvasSession {
     /// cost no more reads. None before the canvas exists. Read once the frames have laid what
     /// they lay a share at a time (the stroke's end it is read after), which the read would
     /// otherwise lay at once, frames and touches waiting on it: not from the thread that draws
-    /// (the desktop asks [`CanvasSession::lays_over_frames`] first).
+    /// (both apps read it on a thread of their own).
+    ///
+    /// Frames still laying the stroke's end after a while ([`crate::FRAMES_LAY_MOST`]) are left to
+    /// it: the picture is the canvas as it last showed, not kept for the edits it reads (none if it
+    /// has never shown).
     pub fn reference_canvas(&self, max_side: u32) -> Option<crate::ThumbnailImage> {
-        let _ = self.shared.await_frames_laid();
         let edits = self.edits();
         {
             let st = self.shared.lock();
@@ -282,8 +295,26 @@ impl CanvasSession {
                 return Some(picture.as_ref().clone());
             }
         }
-        let picture = self.canvas_thumbnail(max_side)?;
-        self.shared.lock().reference_canvas = Some((edits, max_side, Arc::new(picture.clone())));
+        let (pending, laid) = {
+            let (mut guard, laid) = self.shared.lock_beside_frames();
+            let st = &mut *guard;
+            // (none rather than a composite never made: a canvas made anew, its first frame to come)
+            if !laid && !st.composite_shown() {
+                return None;
+            }
+            let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return None };
+            let pending = if laid {
+                canvas.start_composite_thumbnail_without(gpu, &mut st.doc, max_side, &[])
+            } else {
+                canvas.start_composite_thumbnail_as_laid(gpu, max_side)
+            };
+            (pending, laid)
+        };
+        let t = pending.pixels().ok()?;
+        let picture = crate::ThumbnailImage { width: t.width, height: t.height, rgba: t.rgba };
+        if laid {
+            self.shared.lock().reference_canvas = Some((edits, max_side, Arc::new(picture.clone())));
+        }
         Some(picture)
     }
 

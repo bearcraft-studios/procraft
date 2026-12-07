@@ -9,6 +9,13 @@ use std::time::{Duration, Instant};
 /// A wait on a lock longer than this goes in the log, with what held it.
 pub(crate) const LONG_WAIT: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many times this thread has taken a lock told to a [`Holder`] (the canvas's): for the
+    /// tests' look at what the app's thread takes.
+    pub(crate) static TAKEN_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where a lock was last taken, on which thread, and when.
 #[derive(Default)]
 pub(crate) struct Holder {
@@ -25,8 +32,15 @@ struct Taken {
 impl Holder {
     /// The lock was just taken at `at`, on this thread.
     pub(crate) fn took(&self, at: &'static Location<'static>) {
+        #[cfg(test)]
+        TAKEN_HERE.with(|n| n.set(n.get() + 1));
         let thread = THREAD.with(Arc::clone);
         *self.last.lock() = Some(Taken { at, thread, since: Instant::now() });
+    }
+
+    /// How long ago the lock was last taken (not knowing whether it has been let go since).
+    pub(crate) fn taken_ago(&self) -> Option<Duration> {
+        self.last.lock().as_ref().map(|t| t.since.elapsed())
     }
 
     /// The thread that took the lock last (the tests put a wait on it down to that thread).
@@ -53,6 +67,30 @@ pub(crate) fn place(at: &Location<'_>) -> String {
 std::thread_local! {
     /// This thread's name, read once.
     static THREAD: Arc<str> = Arc::from(thread_name());
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// This thread's longest wait on the canvas since it was last taken (see [`take_longest_wait`]).
+    static LONGEST: std::cell::Cell<Option<(Duration, &'static Location<'static>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// This thread waited `long` for the canvas at `at` (kept for the tests' look at what the app's
+/// thread waits on: see [`take_longest_wait`]).
+#[cfg_attr(not(test), allow(unused_variables))]
+pub(crate) fn waited(at: &'static Location<'static>, long: Duration) {
+    #[cfg(test)]
+    LONGEST.with(|most| {
+        if most.get().is_none_or(|(was, _)| long > was) {
+            most.set(Some((long, at)));
+        }
+    });
+}
+
+/// This thread's longest wait on the canvas since this was last asked, and where it waited.
+#[cfg(test)]
+pub(crate) fn take_longest_wait() -> Option<(Duration, &'static Location<'static>)> {
+    LONGEST.with(std::cell::Cell::take)
 }
 
 /// The calling thread's name, as the log says it: the system's name for it where there is one

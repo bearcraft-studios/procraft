@@ -1,6 +1,5 @@
 package io.github.artcraftandroid.procraft.ui
 
-import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -32,9 +31,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -49,7 +50,6 @@ import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -95,6 +95,7 @@ fun SourceEditor(vm: CanvasViewModel) {
     var shipped by remember(kind) { mutableStateOf<Int?>(null) }
     var importing by remember { mutableStateOf(false) }
     var library by remember { mutableStateOf(false) }
+    var picked by remember(kind) { mutableStateOf<Int?>(null) }
     // Auto repeat and its settings
     var repeating by remember { mutableStateOf(false) }
     var scale by remember { mutableFloatStateOf(0f) }
@@ -120,8 +121,8 @@ fun SourceEditor(vm: CanvasViewModel) {
     val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { scope.launch { take(vm.decodeSource(it)) } } }
     val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let { scope.launch { take(vm.decodeSource(it)) } } }
     BackHandler { vm.sourceEditing = null }
-    // landscape: a page sliding over the studio from the right, its pages' card still showing
-    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    // laid side by side: a page sliding over the studio from the right, its pages' card still showing
+    val landscape = LocalStudioSideBySide.current
     Box(Modifier.fillMaxSize().pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }) {
         Box(
             Modifier.fillMaxSize()
@@ -202,12 +203,21 @@ fun SourceEditor(vm: CanvasViewModel) {
                 onScale = { scale = it }, onRotate = { rotate = it }, onOverlap = { overlap = it }, onHardness = { hardness = it },
                 onMirror = { mirror = it }, onPyramid = { pyramid = it },
             )
-            if (library) SourceLibrary(vm, grain, onPick = { i ->
-                image = vm.librarySource(grain, i)
-                shipped = vm.shippedOf(grain, i)
+            if (library) SourceLibrary(vm, grain, onPick = { picked = it }) {
+                picked = null
                 library = false
-            }) { library = false }
+            }
         }
+    }
+    LaunchedEffect(picked) {
+        val index = picked ?: return@LaunchedEffect
+        val pixels = vm.librarySource(grain, index)
+        if (pixels.isNotEmpty()) {
+            image = pixels
+            shipped = index
+            library = false
+        }
+        picked = null
     }
 }
 
@@ -346,8 +356,9 @@ private fun SimpleSlider(value: Float, onChange: (Float) -> Unit, modifier: Modi
 private fun SourceLibrary(vm: CanvasViewModel, grain: Boolean, onPick: (Int) -> Unit, onCancel: () -> Unit) {
     var showGrains by remember { mutableStateOf(grain) }
     var query by remember { mutableStateOf("") }
-    val all: List<Pair<String, ImageBitmap?>> = if (showGrains) vm.grainLibrary else vm.shapeLibrary
-    val shown = all.withIndex().filter { query.isBlank() || it.value.first.contains(query.trim(), ignoreCase = true) }
+    val tab = showGrains
+    val all = if (tab) vm.studioGrainLibrary else vm.studioShapeLibrary
+    val shown = all.withIndex().filter { query.isBlank() || it.value.contains(query.trim(), ignoreCase = true) }
     // over the whole window, the studio's pages dimmed too, the sheet in the window's middle
     val atOrigin = remember {
         object : androidx.compose.ui.window.PopupPositionProvider {
@@ -384,14 +395,18 @@ private fun SourceLibrary(vm: CanvasViewModel, grain: Boolean, onPick: (Int) -> 
                 horizontalArrangement = Arrangement.spacedBy(53.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
                 modifier = Modifier.fillMaxSize(),
+                flingBehavior = rememberScrollFling(),
+                overscrollEffect = rememberScrollEdges(),
             ) {
-                items(shown.size) { k ->
-                    val (i, item) = shown[k]
-                    val (name, image) = item
+                items(shown.size, key = { k -> "$tab:${shown[k].index}" }) { k ->
+                    val (i, name) = shown[k]
+                    val image by produceState<ImageBitmap?>(null, tab, i) {
+                        value = vm.libraryThumbnail(tab, i)
+                    }
                     Column(
                         Modifier.width(147.dp).tap {
                             // each kind takes its own: a grain picked in the shape editor is not taken
-                            if (showGrains == grain) onPick(i)
+                            if (tab == grain) onPick(i)
                         },
                     ) {
                         Box(Modifier.size(147.dp, 146.dp).clip(RoundedCornerShape(8.dp)).background(Color.Black).border(1.dp, LibraryEdge, RoundedCornerShape(8.dp))) {

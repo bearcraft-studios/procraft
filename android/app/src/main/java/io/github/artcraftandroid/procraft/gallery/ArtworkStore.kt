@@ -60,6 +60,9 @@ class ArtworkStore(val root: File) {
 
     fun newFolder(at: File = root): File = File(core.newFolder(folder(at)))
 
+    /** What the [plugins] bring in from a folder of theirs as the gallery opens (a long call, not for the main thread). */
+    fun bringIn(plugins: io.github.artcraftandroid.procraft.core.Plugins): io.github.artcraftandroid.procraft.core.FolderBroughtIn = plugins.galleryOpened(core)
+
     fun delete(a: Artwork) = core.delete(a.dir.path)
 
     /** A copy under the same name, right after the original. */
@@ -114,6 +117,9 @@ class ArtworkStore(val root: File) {
 
     /** Puts artworks the gallery can't show in a new stack, Recovered Artworks; how many it found. */
     fun recoverLost(): Int = core.recoverLostArtworks().toInt()
+
+    /** What to tell of artworks kept here that the gallery can't show (a newer version's, or damaged), once; they are kept as they are. */
+    fun takeUnreadableSaid(): String? = core.takeUnreadableSaid()
 
     fun renameStack(s: Stack, name: String) = core.renameStack(s.dir.path, name)
 

@@ -10,7 +10,8 @@
 //! - Smudges, wet paint and paint laid in place: the compute passes' work done a fragment a cell,
 //!   plot texel or pixel ([`Canvas::lay_window_in_fragments`]), in a window of textures as the
 //!   compute passes' is of buffers, and what the brush carries in integer textures ([`Held`]).
-//! - Liquify: its stamps' sums and its field in integers ([`LiquifyBits`]).
+//! - Liquify: its stamps' sums and its field in integers ([`LiquifyBits`]); also where the GPU draws
+//!   into floats but reads them back wrong (see `float_reads.rs`).
 
 use procraft_engine::geom::IRect;
 
@@ -30,9 +31,10 @@ pub(super) const BUILT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Ui
 /// passes: see `smudge.rs`): past it, the work goes in windows of its own.
 pub(super) const WINDOW_MOST: u64 = 16 << 20;
 
-/// Liquify on a GPU that can't draw into floats (see `liquify.wgsl`): its stamps' sums, a lot of
-/// stamps at a time, and the field carried along by them, both kept in integers holding each
-/// float's bits; and the adjustment's last pass showing the layer through that field.
+/// Liquify on a GPU that can't draw into floats, or can't read back 32-bit floats (see
+/// `liquify.wgsl`): its stamps' sums, a lot of stamps at a time, and the field carried along by
+/// them, both kept in integers holding each float's bits; and the adjustment's last pass showing
+/// the layer through that field.
 pub(super) struct LiquifyBits {
     sums: wgpu::RenderPipeline,
     sums_layout: wgpu::BindGroupLayout,
@@ -64,12 +66,12 @@ const RULE_ROW: u32 = 1024;
 /// The pipelines such a GPU lays strokes with in place of the compute passes: the rule's, and a
 /// smudge's and wet paint's (see `smudge_frag.wgsl`), each with what it is given.
 pub(crate) struct FragmentPipelines {
-    rule: wgpu::RenderPipeline,
+    /// The rule's pass for each rule, which it takes as a constant (see `stamp_rule_frag.wgsl`):
+    /// over, gradual, towards the transfer, the strongest.
+    rule: [wgpu::RenderPipeline; 4],
     rule_layout: wgpu::BindGroupLayout,
     /// What strokes are in: 8 bits a channel (their half floats kept beside them), or half floats.
     stroke_format: wgpu::TextureFormat,
-    /// Liquify's, where the GPU can't draw into floats.
-    pub(super) liquify: Option<LiquifyBits>,
     pub(super) smudge_layout: wgpu::BindGroupLayout,
     pub(super) smudge_carry_layout: wgpu::BindGroupLayout,
     pub(super) carry: wgpu::RenderPipeline,
@@ -141,15 +143,12 @@ pub(super) const CARRY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32
 pub(super) const AMOUNT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
 impl FragmentPipelines {
-    /// The pipelines for strokes in `stroke_format`, liquify's too where it can't run in floats
-    /// (`liquify`: the layouts and module its passes take besides their own: the uniforms', the
-    /// adjustments' first group, and their shaders).
+    /// The pipelines for strokes in `stroke_format`.
     pub(super) fn new(
         device: &wgpu::Device,
         kept: Option<&wgpu::PipelineCache>,
         brush_layout: &wgpu::BindGroupLayout,
         stroke_format: wgpu::TextureFormat,
-        liquify: Option<(&wgpu::BindGroupLayout, &wgpu::BindGroupLayout, &wgpu::ShaderModule)>,
     ) -> FragmentPipelines {
         let module = |label, source: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -158,34 +157,37 @@ impl FragmentPipelines {
             })
         };
         let eight = stroke_format == LAYER_FORMAT;
-        let constants = [("EIGHT", if eight { 1.0 } else { 0.0 })];
+        let eight_constant = ("EIGHT", if eight { 1.0 } else { 0.0 });
         let pipeline_with = |label,
                              layout: &wgpu::PipelineLayout,
                              module: &wgpu::ShaderModule,
                              (vs, fs): (&str, &str),
                              targets: &[Option<wgpu::ColorTargetState>],
                              constants: &[(&str, f64)]| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(vs),
-                    compilation_options: Default::default(),
-                    buffers: &[],
+            crate::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some(vs),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some(fs),
+                        compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+                        targets,
+                    }),
+                    multiview_mask: None,
+                    cache: kept,
                 },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(fs),
-                    compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
-                    targets,
-                }),
-                multiview_mask: None,
-                cache: kept,
-            })
+            )
         };
         let pipeline = |label, layout, module, entries, targets: &[Option<wgpu::ColorTargetState>]| {
             pipeline_with(label, layout, module, entries, targets, &[])
@@ -216,14 +218,17 @@ impl FragmentPipelines {
                 include_str!("../shaders/stamp_rule_frag.wgsl")
             ),
         );
-        let rule = pipeline_with(
-            "stamp rule in fragments",
-            &layout("stamp rule in fragments", &[Some(&rule_layout), Some(brush_layout)]),
-            &rule_module,
-            ("vs_rule", "fs_stamp_rule"),
-            &[target(stroke_format), if eight { target(BUILT_FORMAT) } else { None }],
-            &constants,
-        );
+        let rule_groups = layout("stamp rule in fragments", &[Some(&rule_layout), Some(brush_layout)]);
+        let rule = [0u32, 1, 2, 3].map(|rule| {
+            pipeline_with(
+                "stamp rule in fragments",
+                &rule_groups,
+                &rule_module,
+                ("vs_rule", "fs_stamp_rule"),
+                &[target(stroke_format), if eight { target(BUILT_FORMAT) } else { None }],
+                &[eight_constant, ("RULE", f64::from(rule))],
+            )
+        });
         // a smudge's: the uniforms, the window as it stands, a dual brush's second, the layer as it
         // was, as the last pass left it and the image as last shown (see the shader); the brush
         // images; and what the brush carries
@@ -240,6 +245,8 @@ impl FragmentPipelines {
                 loaded(8, FLOAT),
                 loaded(9, FLOAT),
                 loaded(10, UINT),
+                // the paper's tile, which wet paint takes (filtered, as a stroke's paper is)
+                loaded(11, wgpu::TextureSampleType::Float { filterable: true }),
             ],
         });
         let smudge_carry_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -266,62 +273,10 @@ impl FragmentPipelines {
         };
         let deposit = |amount, shown| deposit_by("fs_deposit", amount, shown);
         let deposit_run = |amount, shown| deposit_by("fs_deposit_run", amount, shown);
-        let liquify = liquify.map(|(uniform_layout, transform_layout, filter_module)| {
-            let liquify_module = module("liquify in integers", include_str!("../shaders/liquify.wgsl"));
-            let sums_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("liquify sums in integers"),
-                entries: &[uniform_entry(3, LIQUIFY_LOT_BYTES, false), loaded(4, UINT)],
-            });
-            let step_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("liquify step in integers"),
-                entries: &[loaded(2, FLOAT), loaded(4, UINT), loaded(5, UINT)],
-            });
-            let shown_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("liquified in integers"),
-                entries: &[loaded(0, FLOAT), loaded(2, UINT)],
-            });
-            let sums_pipeline_layout = layout("liquify sums in integers", &[Some(uniform_layout), Some(&sums_layout)]);
-            let step_pipeline_layout = layout("liquify step in integers", &[Some(uniform_layout), Some(&step_layout)]);
-            let shown_pipeline_layout =
-                layout("liquified in integers", &[Some(transform_layout), Some(uniform_layout), Some(&shown_layout)]);
-            let sums = ("vs_step", "fs_sums_bits");
-            let step = ("vs_step", "fs_step_bits");
-            let shown = ("vs_filter", "fs_liquified_bits");
-            LiquifyBits {
-                sums: pipeline_with(
-                    "liquify sums in integers",
-                    &sums_pipeline_layout,
-                    &liquify_module,
-                    sums,
-                    &[target(LIQUIFY_SUMS_FORMAT)],
-                    &[],
-                ),
-                step: pipeline_with(
-                    "liquify step in integers",
-                    &step_pipeline_layout,
-                    &liquify_module,
-                    step,
-                    &[target(LIQUIFY_FIELD_FORMAT)],
-                    &[],
-                ),
-                shown: pipeline_with(
-                    "liquified in integers",
-                    &shown_pipeline_layout,
-                    filter_module,
-                    shown,
-                    &[target(LAYER_FORMAT)],
-                    &[],
-                ),
-                sums_layout,
-                step_layout,
-                shown_layout,
-            }
-        });
         FragmentPipelines {
             rule,
             rule_layout,
             stroke_format,
-            liquify,
             carry: pass("smudge carry", "fs_carry", &carried),
             dull_part: pass("smudge dull part", "fs_dull_part", &carried),
             dull: pass("smudge dull", "fs_dull", &carried),
@@ -337,6 +292,103 @@ impl FragmentPipelines {
             wet_carried: pass("smudge wet carried", "fs_wet_carried", &carried),
             smudge_layout,
             smudge_carry_layout,
+        }
+    }
+}
+
+impl LiquifyBits {
+    /// Liquify's passes in integers: its own, and the adjustment's last pass from `filter_module`,
+    /// laid out with the uniforms' group and the adjustments' first (`uniform_layout`,
+    /// `transform_layout`).
+    pub(super) fn new(
+        device: &wgpu::Device,
+        kept: Option<&wgpu::PipelineCache>,
+        uniform_layout: &wgpu::BindGroupLayout,
+        transform_layout: &wgpu::BindGroupLayout,
+        filter_module: &wgpu::ShaderModule,
+    ) -> LiquifyBits {
+        let layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: groups,
+                immediate_size: 0,
+            })
+        };
+        let pipeline = |label: &str,
+                        layout: &wgpu::PipelineLayout,
+                        module: &wgpu::ShaderModule,
+                        (vs, fs): (&str, &str),
+                        format: wgpu::TextureFormat| {
+            crate::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some(vs),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some(fs),
+                        compilation_options: Default::default(),
+                        targets: &[target(format)],
+                    }),
+                    multiview_mask: None,
+                    cache: kept,
+                },
+            )
+        };
+        let liquify_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("liquify in integers"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/liquify.wgsl").into()),
+        });
+        let sums_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("liquify sums in integers"),
+            entries: &[uniform_entry(3, LIQUIFY_LOT_BYTES, false), loaded(4, UINT)],
+        });
+        let step_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("liquify step in integers"),
+            entries: &[loaded(2, FLOAT), loaded(4, UINT), loaded(5, UINT)],
+        });
+        let shown_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("liquified in integers"),
+            entries: &[loaded(0, FLOAT), loaded(2, UINT)],
+        });
+        let sums_pipeline_layout = layout("liquify sums in integers", &[Some(uniform_layout), Some(&sums_layout)]);
+        let step_pipeline_layout = layout("liquify step in integers", &[Some(uniform_layout), Some(&step_layout)]);
+        let shown_pipeline_layout =
+            layout("liquified in integers", &[Some(transform_layout), Some(uniform_layout), Some(&shown_layout)]);
+        LiquifyBits {
+            sums: pipeline(
+                "liquify sums in integers",
+                &sums_pipeline_layout,
+                &liquify_module,
+                ("vs_step", "fs_sums_bits"),
+                LIQUIFY_SUMS_FORMAT,
+            ),
+            step: pipeline(
+                "liquify step in integers",
+                &step_pipeline_layout,
+                &liquify_module,
+                ("vs_step", "fs_step_bits"),
+                LIQUIFY_FIELD_FORMAT,
+            ),
+            shown: pipeline(
+                "liquified in integers",
+                &shown_pipeline_layout,
+                filter_module,
+                ("vs_filter", "fs_liquified_bits"),
+                LAYER_FORMAT,
+            ),
+            sums_layout,
+            step_layout,
+            shown_layout,
         }
     }
 }
@@ -361,7 +413,12 @@ pub(super) struct Fragments {
     /// `super::RuleLists`), taken in turn from the next.
     pub(super) rule_lists: Vec<RuleList>,
     rule_next: usize,
+    /// The bytes of the lists taken since the work last went to the GPU (see
+    /// `super::RULE_LISTS_AT_ONCE`).
+    pub(super) rule_taken: u64,
     tip_backup: Option<wgpu::Texture>,
+    /// The build-up under a dual brush's tip in its second.
+    second_tip_backup: Option<wgpu::Texture>,
     spares: Option<Spares>,
 }
 
@@ -390,19 +447,49 @@ impl Fragments {
     pub(super) fn textures(&self) -> Vec<&wgpu::Texture> {
         let outs = self.rule_out.iter().flat_map(|pair| pair.iter().map(|(t, _)| t));
         let lists = self.rule_lists.iter().map(|l| &l.tiles.texture);
-        self.built.iter().map(|b| &b.texture).chain(outs).chain(lists).chain(self.tip_backup.as_ref()).collect()
+        self.built
+            .iter()
+            .map(|b| &b.texture)
+            .chain(outs)
+            .chain(lists)
+            .chain(self.tip_backup.as_ref())
+            .chain(self.second_tip_backup.as_ref())
+            .collect()
     }
 
     /// A render begins: the rule's lists free for its work again, as many kept as are to be.
     pub(super) fn rule_lists_begin(&mut self) {
         self.rule_lists.truncate(RULE_LISTS_KEPT);
         self.rule_next = 0;
+        self.rule_taken = 0;
+    }
+
+    /// Lets go of the rule's lists that take more than `most` bytes (see
+    /// `Canvas::let_go_of_work_past`), and the bind groups of those kept, which hold what they
+    /// bind.
+    pub(super) fn let_go_of_lists_past(&mut self, most: u64) {
+        self.rule_lists.retain(|list| list.bytes() <= most);
+        for list in &mut self.rule_lists {
+            list.bind = None;
+        }
+    }
+
+    /// What the rule's lists take, bytes.
+    pub(super) fn list_bytes(&self) -> u64 {
+        self.rule_lists.iter().map(RuleList::bytes).sum()
+    }
+}
+
+impl RuleList {
+    /// What it takes, bytes: its words' texture and its stamps' buffer.
+    fn bytes(&self) -> u64 {
+        super::textures_bytes(std::slice::from_ref(&self.tiles.texture)) + self.stamps.size()
     }
 }
 
 impl Canvas {
     /// The build-up of the stroke texture `of` (see [`BuiltUp`]), made (clear) if it has none.
-    fn built_up(&mut self, device: &wgpu::Device, of: &wgpu::Texture) -> Option<&BuiltUp> {
+    fn built_up(&mut self, gpu: &Gpu, of: &wgpu::Texture) -> Option<&BuiltUp> {
         let kept = &mut self.fragments.built;
         let fits = |b: &BuiltUp| b.of == *of && b.texture.size() == of.size();
         if let Some(i) = kept.iter().position(fits) {
@@ -414,7 +501,7 @@ impl Canvas {
             if kept.len() >= BUILT_KEPT {
                 kept.remove(0);
             }
-            let texture = texture(device, "stroke built up", of.width(), of.height(), BUILT_FORMAT);
+            let texture = texture(gpu, "stroke built up", of.width(), of.height(), BUILT_FORMAT);
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             kept.push(BuiltUp { of: of.clone(), texture, view });
         }
@@ -434,8 +521,14 @@ impl Canvas {
         }
     }
 
+    /// Lets go of what the build-ups under a stroke's tips were kept in (its stroke ended).
+    pub(super) fn let_go_of_tip_built_up(&mut self) {
+        self.fragments.tip_backup = None;
+        self.fragments.second_tip_backup = None;
+    }
+
     /// Keeps the stroke's build-up under `rect`, as the stroke's own is kept under its tip.
-    pub(super) fn save_tip_built_up(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, rect: IRect) {
+    pub(super) fn save_tip_built_up(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, rect: IRect) {
         let Some(built) = self.fragments.built.iter().find(|b| b.of == self.stroke) else { return };
         let (width, height) = (rect.width(), rect.height());
         let roomy = self.fragments.tip_backup.as_ref().is_some_and(|b| b.width() >= width && b.height() >= height);
@@ -443,10 +536,11 @@ impl Canvas {
             let room = |n: u32, most: u32| n.max(1).next_multiple_of(256).min(most);
             let (w, h) = self.fragments.tip_backup.as_ref().map_or((0, 0), |b| (b.width(), b.height()));
             let size = (room(width.max(w), self.width), room(height.max(h), self.height));
-            self.fragments.tip_backup = Some(texture(device, "tip built up", size.0, size.1, BUILT_FORMAT));
+            self.fragments.tip_backup = Some(texture(gpu, "tip built up", size.0, size.1, BUILT_FORMAT));
         }
         if let Some(backup) = &self.fragments.tip_backup {
-            encoder.copy_texture_to_texture(
+            gpu.copy_texture_to_texture(
+                encoder,
                 copy_at(&built.texture, rect.x0, rect.y0),
                 copy_at(backup, 0, 0),
                 extent(width, height),
@@ -454,11 +548,65 @@ impl Canvas {
         }
     }
 
+    /// Keeps the build-up of a dual brush's second (`of`) under `rect`, as the second is kept under
+    /// its tip (see [`Canvas::set_dual_tip`]). Made first where the second has none yet (as cleared,
+    /// as the second is before its first stamps), so that the tip's comes off with it.
+    pub(super) fn save_second_tip_built_up(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        of: &wgpu::Texture,
+        rect: IRect,
+    ) {
+        if self.pipelines.fragments.is_none() {
+            return;
+        }
+        let (width, height) = (rect.width(), rect.height());
+        let roomy =
+            self.fragments.second_tip_backup.as_ref().is_some_and(|b| b.width() >= width && b.height() >= height);
+        if !roomy {
+            let room = |n: u32, most: u32| n.max(1).next_multiple_of(256).min(most);
+            let (w, h) = self.fragments.second_tip_backup.as_ref().map_or((0, 0), |b| (b.width(), b.height()));
+            let size = (room(width.max(w), self.width), room(height.max(h), self.height));
+            self.fragments.second_tip_backup = Some(texture(gpu, "second tip built up", size.0, size.1, BUILT_FORMAT));
+        }
+        let Some(built) = self.built_up(gpu, of).map(|b| b.texture.clone()) else { return };
+        if let Some(backup) = &self.fragments.second_tip_backup {
+            gpu.copy_texture_to_texture(
+                encoder,
+                copy_at(&built, rect.x0, rect.y0),
+                copy_at(backup, 0, 0),
+                extent(width, height),
+            );
+        }
+    }
+
+    /// Puts the build-up of a dual brush's second (`of`) under `rect` back as it was kept (see
+    /// [`Canvas::save_second_tip_built_up`]).
+    pub(super) fn untip_second_built_up(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        of: &wgpu::Texture,
+        rect: IRect,
+    ) {
+        let Some(built) = self.fragments.built.iter().find(|b| b.of == *of) else { return };
+        if let Some(backup) = &self.fragments.second_tip_backup {
+            gpu.copy_texture_to_texture(
+                encoder,
+                copy_at(backup, 0, 0),
+                copy_at(&built.texture, rect.x0, rect.y0),
+                extent(rect.width(), rect.height()),
+            );
+        }
+    }
+
     /// Puts the stroke's build-up under `rect` back as it was kept (see [`Canvas::save_tip_built_up`]).
-    pub(super) fn untip_built_up(&self, encoder: &mut wgpu::CommandEncoder, rect: IRect) {
+    pub(super) fn untip_built_up(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, rect: IRect) {
         let Some(built) = self.fragments.built.iter().find(|b| b.of == self.stroke) else { return };
         if let Some(backup) = &self.fragments.tip_backup {
-            encoder.copy_texture_to_texture(
+            gpu.copy_texture_to_texture(
+                encoder,
                 copy_at(backup, 0, 0),
                 copy_at(&built.texture, rect.x0, rect.y0),
                 extent(rect.width(), rect.height()),
@@ -495,10 +643,11 @@ impl Canvas {
         let device = &gpu.device;
         let pipelines = std::sync::Arc::clone(&self.pipelines);
         let Some(fragments) = pipelines.fragments.as_ref() else { return };
+        let Some(rule_pass) = usize::try_from(rule).ok().and_then(|r| fragments.rule.get(r)) else { return };
         let part = super::RULE_PART;
         let outs = self.fragments.rule_out.get_or_insert_with(|| {
             [fragments.stroke_format, BUILT_FORMAT].map(|format| {
-                let t = super::texture(device, "stamp rule", part, part, format);
+                let t = super::texture(gpu, "stamp rule", part, part, format);
                 let v = t.create_view(&wgpu::TextureViewDescriptor::default());
                 (t, v)
             })
@@ -507,12 +656,12 @@ impl Canvas {
         // its half floats beside it, where it is in 8 bits (else a stand-in, not read)
         let eight = fragments.stroke_format == LAYER_FORMAT;
         let built = if eight {
-            let Some(built) = self.built_up(device, texture) else { return };
+            let Some(built) = self.built_up(gpu, texture) else { return };
             Some((built.texture.clone(), built.view.clone()))
         } else {
             None
         };
-        let spare = self.spares(device).word.view.clone();
+        let spare = self.spares(gpu).word.view.clone();
         let binds = RuleBinds {
             uniforms: self.uniform_buffer.clone(),
             shown: shown.clone(),
@@ -559,15 +708,21 @@ impl Canvas {
                             multiview_mask: None,
                         });
                         pass.set_scissor_rect(0, 0, rect.width(), rect.height());
-                        pass.set_pipeline(&fragments.rule);
+                        pass.set_pipeline(rule_pass);
                         pass.set_bind_group(0, &bind, &[uniform]);
                         pass.set_bind_group(1, brush, &[]);
                         pass.draw(0..3, 0..1);
                         drop(pass);
                         let size = extent(rect.width(), rect.height());
-                        encoder.copy_texture_to_texture(copy_at(&out8, 0, 0), copy_at(texture, rect.x0, rect.y0), size);
+                        gpu.copy_texture_to_texture(
+                            encoder,
+                            copy_at(&out8, 0, 0),
+                            copy_at(texture, rect.x0, rect.y0),
+                            size,
+                        );
                         if let Some((built, _)) = &built {
-                            encoder.copy_texture_to_texture(
+                            gpu.copy_texture_to_texture(
+                                encoder,
                                 copy_at(&out16, 0, 0),
                                 copy_at(built, rect.x0, rect.y0),
                                 size,
@@ -600,7 +755,7 @@ impl Canvas {
             let tall =
                 rows.next_power_of_two().max(RULE_ROWS_LEAST).min(device.limits().max_texture_dimension_2d).max(rows);
             let list = self.made_or_told(device, |device| RuleList {
-                tiles: Tex::new(device, "stamp rule tiles", RULE_ROW, tall, wgpu::TextureFormat::R32Uint),
+                tiles: Tex::new(gpu, "stamp rule tiles", RULE_ROW, tall, wgpu::TextureFormat::R32Uint),
                 stamps: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("stamp rule stamps"),
                     size: RULE_STAMPS_BYTES,
@@ -616,9 +771,12 @@ impl Canvas {
         }
         self.fragments.rule_next += 1;
         let list = self.fragments.rule_lists.get_mut(at)?;
+        // (and the bytes its words and stamps are staged in on their way)
+        let staged = u64::from(rows * RULE_ROW) * 4 + stamps.len() as u64;
+        self.fragments.rule_taken = self.fragments.rule_taken.saturating_add(list.bytes().saturating_add(staged));
         let mut padded = words.to_vec();
         padded.resize((rows * RULE_ROW) as usize, 0);
-        gpu.queue.write_texture(
+        gpu.write_texture(
             copy_at(&list.tiles.texture, 0, 0),
             bytemuck::cast_slice(&padded),
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(RULE_ROW * 4), rows_per_image: Some(rows) },
@@ -664,8 +822,8 @@ pub(super) struct Tex {
 }
 
 impl Tex {
-    pub(super) fn new(device: &wgpu::Device, label: &str, width: u32, height: u32, format: wgpu::TextureFormat) -> Tex {
-        let texture = texture(device, label, width, height, format);
+    pub(super) fn new(gpu: &Gpu, label: &str, width: u32, height: u32, format: wgpu::TextureFormat) -> Tex {
+        let texture = texture(gpu, label, width, height, format);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Tex { texture, view }
     }
@@ -686,19 +844,19 @@ pub(super) enum Held {
 }
 
 impl Held {
-    pub(super) fn new(device: &wgpu::Device, wet_paint: bool) -> Held {
+    pub(super) fn new(gpu: &Gpu, wet_paint: bool) -> Held {
         if wet_paint {
-            let carried = |label| Tex::new(device, label, CARRIED_ROW, CARRIED_ROW, CARRY_FORMAT);
+            let carried = |label| Tex::new(gpu, label, CARRIED_ROW, CARRIED_ROW, CARRY_FORMAT);
             let rows = (WET_PLOTS_TEXELS as u32).div_ceil(PLOTS_ROW);
             Held::Wet {
                 carried: [carried("wet carried"), carried("wet carried")],
-                plots: Tex::new(device, "wet plots", PLOTS_ROW, rows, CARRY_FORMAT),
+                plots: Tex::new(gpu, "wet plots", PLOTS_ROW, rows, CARRY_FORMAT),
             }
         } else {
             Held::Smudge {
-                carry: Tex::new(device, "smudge carry", SMUDGE_GRID, 3 * SMUDGE_GRID, CARRY_FORMAT),
-                scratch: Tex::new(device, "smudge carry scratch", SMUDGE_GRID, SMUDGE_GRID, CARRY_FORMAT),
-                dull: Tex::new(device, "smudge dull", 2 * DULL_PARTS, 1, CARRY_FORMAT),
+                carry: Tex::new(gpu, "smudge carry", SMUDGE_GRID, 3 * SMUDGE_GRID, CARRY_FORMAT),
+                scratch: Tex::new(gpu, "smudge carry scratch", SMUDGE_GRID, SMUDGE_GRID, CARRY_FORMAT),
+                dull: Tex::new(gpu, "smudge dull", 2 * DULL_PARTS, 1, CARRY_FORMAT),
             }
         }
     }
@@ -714,6 +872,7 @@ impl Held {
 /// Hands the stroke's carry textures `held` from copy `out` (what of its carry is kept goes aside) to
 /// copy `into` (what of its carry its piece reads comes back), as `smudge::hand_over` does buffers.
 fn hand_over(
+    gpu: &Gpu,
     encoder: &mut wgpu::CommandEncoder,
     held: &Held,
     carries: &[Carry],
@@ -740,10 +899,10 @@ fn hand_over(
     if let Some((copy, kept)) = out
         && let (Some(aside), Some((tex, rect))) = (aside(copy), kept_in(kept))
     {
-        copy_rect(encoder, tex, aside, rect, 0);
+        copy_rect(gpu, encoder, tex, aside, rect, 0);
     }
     if let (Some(aside), Some((tex, rect))) = (aside(into), kept_in(needs)) {
-        copy_rect(encoder, aside, tex, rect, 0);
+        copy_rect(gpu, encoder, aside, tex, rect, 0);
     }
 }
 
@@ -764,14 +923,14 @@ pub(super) struct FragWindow {
 }
 
 impl FragWindow {
-    fn new(device: &wgpu::Device, (width, height): (u32, u32), keeps: smudge::Keeps) -> FragWindow {
-        let pair = |label, format| [0, 1].map(|_| Tex::new(device, label, width, height, format));
+    fn new(gpu: &Gpu, (width, height): (u32, u32), keeps: smudge::Keeps) -> FragWindow {
+        let pair = |label, format| [0, 1].map(|_| Tex::new(gpu, label, width, height, format));
         FragWindow {
             work: pair("smudge layer", LAYER_FORMAT),
             grained: keeps.grained.then(|| pair("smudge grained", LAYER_FORMAT)),
             amount: keeps.amount.then(|| pair("smudge amount", AMOUNT_FORMAT)),
             shown: keeps.shown.then(|| pair("smudge shown", AMOUNT_FORMAT)),
-            before: Tex::new(device, "smudge window", width, height, LAYER_FORMAT),
+            before: Tex::new(gpu, "smudge window", width, height, LAYER_FORMAT),
         }
     }
 
@@ -834,11 +993,12 @@ fn draw_in(
 }
 
 /// `rect` of `from` copied into `to` at the same place, moved down by `down` rows there.
-fn copy_rect(encoder: &mut wgpu::CommandEncoder, from: &Tex, to: &Tex, rect: IRect, down: i32) {
+fn copy_rect(gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, from: &Tex, to: &Tex, rect: IRect, down: i32) {
     if rect.is_empty() {
         return;
     }
-    encoder.copy_texture_to_texture(
+    gpu.copy_texture_to_texture(
+        encoder,
         copy_at(&from.texture, rect.x0, rect.y0),
         copy_at(&to.texture, rect.x0, rect.y0 + down),
         extent(rect.width(), rect.height()),
@@ -860,11 +1020,11 @@ fn part_corners(part: u32) -> [u32; 4] {
 
 impl Canvas {
     /// The stand-ins bound where a pass reads nothing, made the first time.
-    fn spares(&mut self, device: &wgpu::Device) -> &Spares {
+    fn spares(&mut self, gpu: &Gpu) -> &Spares {
         self.fragments.spares.get_or_insert_with(|| Spares {
-            eight: Tex::new(device, "spare", 1, 1, LAYER_FORMAT),
-            word: Tex::new(device, "spare", 1, 1, AMOUNT_FORMAT),
-            words: Tex::new(device, "spare", 1, 1, CARRY_FORMAT),
+            eight: Tex::new(gpu, "spare", 1, 1, LAYER_FORMAT),
+            word: Tex::new(gpu, "spare", 1, 1, AMOUNT_FORMAT),
+            words: Tex::new(gpu, "spare", 1, 1, CARRY_FORMAT),
         })
     }
 
@@ -880,6 +1040,8 @@ impl Canvas {
         (brush, second): (&wgpu::BindGroup, Option<&wgpu::TextureView>),
     ) -> bool {
         let device = &gpu.device;
+        // the paper as it is now, which each wet stamp takes as it lays
+        let paper = self.paper_look();
         let reach = if reach.is_empty() { IRect::new(0, 0, 1, 1) } else { reach }.intersect(self.full());
         if reach.is_empty() || !self.fits_window(reach) {
             log::error!("smudging: {} by {} pixels is past what a window holds", reach.width(), reach.height());
@@ -890,9 +1052,10 @@ impl Canvas {
         let (work, kept) = pieces.iter().fold((false, false), |(w, k), p| (w || p.work, k || p.kept));
         let count: usize = pieces.iter().map(|p| p.uniforms.len()).sum();
         self.smudge_uniform_room(gpu, params, count);
-        // the layer as it was is read by a glaze and paint put together, else not filled in
+        // the layer as it was is read by a glaze, paint laid apart and paint put together, else
+        // not filled in
         let before = pieces.iter().any(|p| {
-            p.uniforms.iter().any(|u| u.source_before == 1)
+            p.uniforms.iter().any(|u| u.source_before == 1 || u.laid_apart == 2)
                 || p.dispatches.iter().any(|d| matches!(d.0, smudge::Pipe::Synthesize))
         });
         if !self.window_in_fragments(gpu, encoder, (reach, before), &each) {
@@ -901,7 +1064,7 @@ impl Canvas {
         let from_image = pieces.iter().any(|p| p.uniforms.iter().any(|u| u.source_image == 1));
         let pipelines = std::sync::Arc::clone(&self.pipelines);
         let Some(f) = pipelines.fragments.as_ref() else { return false };
-        let spares = self.spares(device);
+        let spares = self.spares(gpu);
         let (spare8, spare_word, spare_words) =
             (spares.eight.view.clone(), spares.word.view.clone(), spares.words.view.clone());
         let Some(smudge) = self.smudge.as_ref() else { return false };
@@ -939,6 +1102,8 @@ impl Canvas {
                 // the image as last shown, for a stroke that picks up from it (else anything)
                 view(9, if from_image { &self.composite_view } else { before_view }),
                 view(10, &first(&window.shown).unwrap_or_else(|| spare_word.clone())),
+                // the paper's tile, which wet paint takes
+                view(11, &self.paper_view),
             ],
         });
         let carry_bind = |carry: &wgpu::TextureView, plots: &wgpu::TextureView| {
@@ -973,13 +1138,13 @@ impl Canvas {
         let grid = SMUDGE_GRID as i32;
         for (k, piece) in pieces.iter().enumerate() {
             if let Some((_, out, into)) = overs.next_if(|o| o.0 == k) {
-                hand_over(encoder, held, &smudge.carries, out, into);
+                hand_over(gpu, encoder, held, &smudge.carries, out, into);
             }
             let laid: Vec<(u32, SmudgeUniform)> = piece
                 .uniforms
                 .iter()
                 .map(|u| {
-                    let u = SmudgeUniform { origin, stride, rows: reach.height(), ..*u };
+                    let u = SmudgeUniform { origin, stride, rows: reach.height(), paper, ..*u };
                     (params.push(&u), u)
                 })
                 .collect();
@@ -991,14 +1156,14 @@ impl Canvas {
                     (smudge::Pipe::Carry, Held::Smudge { carry, scratch, .. }) => {
                         let rect = cells(u.half, part_corners(u.part));
                         draw_in(encoder, "smudge carry", &f.carry, &[Some(&scratch.view)], rect, binds(&main));
-                        copy_rect(encoder, scratch, carry, rect, 0);
+                        copy_rect(gpu, encoder, scratch, carry, rect, 0);
                     }
                     (smudge::Pipe::Dull, Held::Smudge { carry, scratch, dull }) => {
                         let parts = IRect::new(0, 0, 2 * DULL_PARTS as i32, 1);
                         draw_in(encoder, "smudge dull part", &f.dull_part, &[Some(&dull.view)], parts, binds(&parted));
                         let one = IRect::new(0, 0, 1, 1);
                         draw_in(encoder, "smudge dull", &f.dull, &[Some(&scratch.view)], one, binds(&main));
-                        copy_rect(encoder, scratch, carry, one, 2 * grid);
+                        copy_rect(gpu, encoder, scratch, carry, one, 2 * grid);
                     }
                     (smudge::Pipe::BlurDown | smudge::Pipe::BlurAcross, Held::Smudge { carry, scratch, .. }) => {
                         let rect = cells(u.half, part_corners(smudge::WHOLE));
@@ -1007,7 +1172,7 @@ impl Canvas {
                             _ => (&f.blur_across, 2 * grid),
                         };
                         draw_in(encoder, "smudge blur", pipeline, &[Some(&scratch.view)], rect, binds(&main));
-                        copy_rect(encoder, scratch, carry, rect, down);
+                        copy_rect(gpu, encoder, scratch, carry, rect, down);
                     }
                     (smudge::Pipe::Deposit | smudge::Pipe::DepositRun, _) => {
                         let rect = in_window(bbox);
@@ -1026,16 +1191,16 @@ impl Canvas {
                         };
                         let targets = [Some(&next.view), amount.map(|[_, n]| &n.view), shown.map(|[_, n]| &n.view)];
                         draw_in(encoder, "smudge deposit", pipeline, &targets, rect, binds(&main));
-                        copy_rect(encoder, next, was, rect, 0);
+                        copy_rect(gpu, encoder, next, was, rect, 0);
                         for [was, next] in [amount, shown].into_iter().flatten() {
-                            copy_rect(encoder, next, was, rect, 0);
+                            copy_rect(gpu, encoder, next, was, rect, 0);
                         }
                     }
                     (smudge::Pipe::Synthesize, _) => {
                         let rect = in_window(bbox);
                         let [was, next] = &window.work;
                         draw_in(encoder, "smudge synthesize", &f.synthesize, &[Some(&next.view)], rect, binds(&main));
-                        copy_rect(encoder, next, was, rect, 0);
+                        copy_rect(gpu, encoder, next, was, rect, 0);
                     }
                     (smudge::Pipe::WetPlots, Held::Wet { carried, plots }) => {
                         let Some(from) = plots_from.as_ref().and_then(|p| p.get(u.index as usize)) else { continue };
@@ -1069,7 +1234,7 @@ impl Canvas {
         if let Some(smudge) = self.smudge.as_mut() {
             smudge.resident = resident;
         }
-        self.window_out_fragments(encoder, reach, writes, (work, kept));
+        self.window_out_fragments(gpu, encoder, reach, writes, (work, kept));
         true
     }
 
@@ -1110,12 +1275,13 @@ impl Canvas {
             let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
             // grown in steps, so a stroke that reaches further doesn't make them every frame
             let side = |n: u32, of: u32| n.next_multiple_of(256).min(of).max(n);
-            let window = small.then(|| FragWindow::new(device, (side(width, canvas_w), side(height, canvas_h)), keeps));
-            let tile = |label, format| texture(device, label, tile_side, tile_side, format);
+            let window = small.then(|| FragWindow::new(gpu, (side(width, canvas_w), side(height, canvas_h)), keeps));
+            let tile = |label, format| texture(gpu, label, tile_side, tile_side, format);
             let made: Vec<((u32, u32), smudge::Tile)> = missing
                 .iter()
                 .map(|&at| {
                     let tile = smudge::Tile {
+                        origin: [0, 0],
                         before: tile("smudge before", LAYER_FORMAT),
                         grained: keeps.grained.then(|| tile("smudge grained", LAYER_FORMAT)),
                         amount: keeps.amount.then(|| tile("smudge amount", AMOUNT_FORMAT)),
@@ -1147,7 +1313,8 @@ impl Canvas {
                     .chain(tile.grained.iter().map(|g| (&layer.texture, g)))
                     .chain(also.iter().copied().zip(&tile.more));
                 for (from, into) in kept {
-                    encoder.copy_texture_to_texture(
+                    gpu.copy_texture_to_texture(
+                        encoder,
                         copy_at(from, r.x0, r.y0),
                         copy_at(into, 0, 0),
                         extent(r.width(), r.height()),
@@ -1162,7 +1329,7 @@ impl Canvas {
         // the layer as the stroke has left it, and as it was where the stroke hasn't been
         let from_layer = copy_at(&layer.texture, reach.x0, reach.y0);
         let mut from_layer_into =
-            |to: &Tex| encoder.copy_texture_to_texture(from_layer, copy_at(&to.texture, 0, 0), size);
+            |to: &Tex| gpu.copy_texture_to_texture(encoder, from_layer, copy_at(&to.texture, 0, 0), size);
         from_layer_into(&window.work[0]);
         if before {
             from_layer_into(&window.before);
@@ -1189,7 +1356,8 @@ impl Canvas {
             let (x, y, size) = (r.x0 - t.x0, r.y0 - t.y0, extent(r.width(), r.height()));
             let (wx, wy) = (r.x0 - reach.x0, r.y0 - reach.y0);
             if before {
-                encoder.copy_texture_to_texture(
+                gpu.copy_texture_to_texture(
+                    encoder,
                     copy_at(&tile.before, x, y),
                     copy_at(&window.before.texture, wx, wy),
                     size,
@@ -1198,7 +1366,7 @@ impl Canvas {
             let kept = [(&tile.grained, &window.grained), (&tile.amount, &window.amount), (&tile.shown, &window.shown)];
             for (kept, pair) in kept {
                 if let (Some(kept), Some([to, _])) = (kept, pair) {
-                    encoder.copy_texture_to_texture(copy_at(kept, x, y), copy_at(&to.texture, wx, wy), size);
+                    gpu.copy_texture_to_texture(encoder, copy_at(kept, x, y), copy_at(&to.texture, wx, wy), size);
                 }
             }
         }
@@ -1210,6 +1378,7 @@ impl Canvas {
     /// into the stroke's tiles if they changed what it keeps (`kept`).
     fn window_out_fragments(
         &mut self,
+        gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         reach: IRect,
         changed: IRect,
@@ -1224,7 +1393,8 @@ impl Canvas {
             copy_at(&w.texture, r.x0 - reach.x0, r.y0 - reach.y0)
         }
         if work {
-            encoder.copy_texture_to_texture(
+            gpu.copy_texture_to_texture(
+                encoder,
                 from(&window.work[0], changed, reach),
                 copy_at(&layer.texture, changed.x0, changed.y0),
                 extent(changed.width(), changed.height()),
@@ -1245,7 +1415,7 @@ impl Canvas {
             let kept = [(&tile.grained, &window.grained), (&tile.amount, &window.amount), (&tile.shown, &window.shown)];
             for (kept, pair) in kept {
                 if let (Some(kept), Some([w, _])) = (kept, pair) {
-                    encoder.copy_texture_to_texture(from(w, r, reach), copy_at(kept, x, y), size);
+                    gpu.copy_texture_to_texture(encoder, from(w, r, reach), copy_at(kept, x, y), size);
                 }
             }
         }
@@ -1264,7 +1434,7 @@ pub(super) struct LiquifyBitsScratch {
 impl Canvas {
     /// Whether liquify works in integers here (see [`LiquifyBits`]).
     pub(super) fn liquifies_in_integers(&self) -> bool {
-        self.pipelines.liquify.is_none() && self.pipelines.fragments.as_ref().is_some_and(|f| f.liquify.is_some())
+        self.pipelines.liquify.is_none() && self.pipelines.liquify_bits.is_some()
     }
 
     /// The edit's copy and liquify's field `field` (in integers) bound as the adjustment's last
@@ -1274,7 +1444,7 @@ impl Canvas {
         device: &wgpu::Device,
         field: &wgpu::TextureView,
     ) -> Option<wgpu::BindGroup> {
-        let bits = self.pipelines.fragments.as_ref()?.liquify.as_ref()?;
+        let bits = self.pipelines.liquify_bits.as_ref()?;
         let fallback;
         let copy = match &self.transforming {
             Some(t) => {
@@ -1310,7 +1480,7 @@ impl Canvas {
         let chosen = self.selection.as_ref().map_or_else(|| self.everything.clone(), |s| s.view.clone());
         let selected = self.selection.is_some();
         let pipelines = std::sync::Arc::clone(&self.pipelines);
-        let Some(bits) = pipelines.fragments.as_ref().and_then(|f| f.liquify.as_ref()) else { return };
+        let Some(bits) = pipelines.liquify_bits.as_ref() else { return };
         let uniform_bind = self.uniform_bind.clone();
         let Some(field) = self.liquify.as_mut() else { return };
         let (width, height) = (field.texture.width(), field.texture.height());
@@ -1326,12 +1496,12 @@ impl Canvas {
                 // each way up to the next size a little over, to do this seldom
                 let wide = old.as_ref().map_or(0, |s| s.width).max(area_w.next_multiple_of(128)).min(width);
                 let high = old.as_ref().map_or(0, |s| s.height).max(area_h.next_multiple_of(128)).min(height);
-                let sums = |_| Tex::new(device, "liquify sums", wide, high, LIQUIFY_SUMS_FORMAT);
+                let sums = |_| Tex::new(gpu, "liquify sums", wide, high, LIQUIFY_SUMS_FORMAT);
                 LiquifyBitsScratch {
                     width: wide,
                     height: high,
                     sums: [0, 1].map(sums),
-                    next: Tex::new(device, "liquify step", wide, high, LIQUIFY_FIELD_FORMAT),
+                    next: Tex::new(gpu, "liquify step", wide, high, LIQUIFY_FIELD_FORMAT),
                 }
             }
         };
@@ -1391,7 +1561,8 @@ impl Canvas {
             ],
         });
         pass(encoder, "liquify step", &bits.step, &scratch.next, &reads);
-        encoder.copy_texture_to_texture(
+        gpu.copy_texture_to_texture(
+            encoder,
             scratch.next.texture.as_image_copy(),
             wgpu::TexelCopyTextureInfo {
                 texture: &field.texture,

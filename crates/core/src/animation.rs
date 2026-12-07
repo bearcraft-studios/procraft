@@ -100,7 +100,8 @@ impl CanvasSession {
     /// off the main thread.
     pub fn draw_without_window(&self) -> bool {
         crate::device::warm_gpu();
-        let gpu = crate::device::kept().clone();
+        // (one lost draws nothing)
+        let gpu = crate::device::kept().clone().filter(|g| !g.is_lost());
         let mut st = self.shared.lock();
         st.gpu = gpu;
         st.ensure_canvas();
@@ -140,7 +141,34 @@ impl CanvasSession {
         per_frame_palette: bool,
         transparent: bool,
     ) -> Result<(), MobileError> {
+        let run = self.begin_export("animated GIF");
+        let made = self.write_gif(&run, &path, max_side, fps, dither, per_frame_palette, transparent);
+        run.end(made, |_| crate::project::file_said(&path))
+    }
+
+    /// The animation as a looping animated PNG at `path`, `fps` frames a second, scaled to fit
+    /// `max_side` (0: full size), `transparent` leaving the background out.
+    pub fn export_apng(&self, path: String, max_side: u32, fps: f32, transparent: bool) -> Result<(), MobileError> {
+        let run = self.begin_export("animated PNG");
+        let made = self.write_apng(&run, &path, max_side, fps, transparent);
+        run.end(made, |_| crate::project::file_said(&path))
+    }
+}
+
+impl CanvasSession {
+    #[allow(clippy::too_many_arguments)]
+    fn write_gif(
+        &self,
+        run: &crate::export_run::ExportRun<'_>,
+        path: &str,
+        max_side: u32,
+        fps: f32,
+        dither: bool,
+        per_frame_palette: bool,
+        transparent: bool,
+    ) -> Result<(), MobileError> {
         let units = sequence(&self.shared.lock().doc);
+        run.say(&format!("{} frames, {} at most", units.len(), max_side));
         let delay = (100.0 / fps.clamp(0.1, 100.0)).round() as u16;
         // the frames made take it to 0.95 (sharing a palette, its look at them to 0.45 first), the
         // file written to 1
@@ -148,13 +176,14 @@ impl CanvasSession {
         let (mut gif, start): (Option<GifWriter>, f32) = if per_frame_palette {
             (None, 0.0)
         } else {
-            (self.shared_palette_gif(&units, transparent, max_side)?, 0.45)
+            (self.shared_palette_gif(run, &units, transparent, max_side)?, 0.45)
         };
         // drawn a few at a time (a frame to a core, as many as fit in GIF_BATCH_BYTES), each few
         // made into the GIF's frames side by side, then added in order
         let mut next = 0;
         let mut few = 1;
         while next < units.len() {
+            run.stage("drawing and encoding frames", format!("{} of {}", next + 1, units.len()))?;
             let frames = units
                 .iter()
                 .skip(next)
@@ -178,16 +207,24 @@ impl CanvasSession {
             }
             self.exported(start + (0.95 - start) * next as f32 / units.len() as f32);
         }
+        run.stage("finishing the file", "")?;
         let bytes = gif.ok_or_else(|| file_error("saving", "there are no frames"))?.finish();
-        write_atomically(Path::new(&path), |f| fs::write(f, &bytes).map_err(|e| file_error("saving", e)))?;
+        run.stage("writing", "")?;
+        write_atomically(Path::new(path), |f| crate::storage::write(f, &bytes).map_err(|e| file_error("saving", e)))?;
         self.exported(1.0);
         Ok(())
     }
 
-    /// The animation as a looping animated PNG at `path`, `fps` frames a second, scaled to fit
-    /// `max_side` (0: full size), `transparent` leaving the background out.
-    pub fn export_apng(&self, path: String, max_side: u32, fps: f32, transparent: bool) -> Result<(), MobileError> {
+    fn write_apng(
+        &self,
+        run: &crate::export_run::ExportRun<'_>,
+        path: &str,
+        max_side: u32,
+        fps: f32,
+        transparent: bool,
+    ) -> Result<(), MobileError> {
         let units = sequence(&self.shared.lock().doc);
+        run.say(&format!("{} frames, {} at most", units.len(), max_side));
         let count = u32::try_from(units.len()).unwrap_or(u32::MAX);
         let Some((&first, rest)) = units.split_first() else {
             return Err(file_error("saving", "there are no frames"));
@@ -195,10 +232,11 @@ impl CanvasSession {
         // as the GIF's: the frames to 0.95, the file to 1
         self.exported(0.0);
         let made = |k: usize| self.exported(0.95 * k as f32 / count.max(1) as f32);
+        run.stage("drawing and writing frames", format!("1 of {count}"))?;
         let (w, h, rgba) = self.render_frame(first, transparent, max_side)?;
         // a frame lasts 1/fps seconds, in thousandths
         let delay = (1000.0 / fps.clamp(0.1, 1000.0)).round().clamp(1.0, 65535.0) as u16;
-        write_atomically(Path::new(&path), |f| {
+        write_atomically(Path::new(path), |f| {
             let out = fs::File::create(f).map_err(|e| file_error("saving", e))?;
             let mut encoder = png::Encoder::new(BufWriter::new(out), w, h);
             encoder.set_color(png::ColorType::Rgba);
@@ -210,6 +248,7 @@ impl CanvasSession {
             writer.write_image_data(&rgba).map_err(|e| file_error("saving", e))?;
             made(1);
             for (k, &unit) in rest.iter().enumerate() {
+                run.stage("drawing and writing frames", format!("{} of {count}", k + 2))?;
                 let (fw, fh, frame) = self.render_frame(unit, transparent, max_side)?;
                 if (fw, fh) != (w, h) {
                     return Err(file_error("saving", "the frames differ in size"));
@@ -229,6 +268,7 @@ impl CanvasSession {
     /// (each drawn once for it); none when there are no frames.
     fn shared_palette_gif(
         &self,
+        run: &crate::export_run::ExportRun<'_>,
         units: &[LayerId],
         transparent: bool,
         max_side: u32,
@@ -241,6 +281,7 @@ impl CanvasSession {
         let mut samples: Vec<[u8; 4]> = Vec::new();
         let mut size = None;
         for (k, &unit) in units.iter().enumerate() {
+            run.stage("making the palette", format!("{} of {}", k + 1, units.len()))?;
             let (w, h, rgba) = self.render_frame(unit, transparent, max_side)?;
             size.get_or_insert((w, h));
             let pixels = rgba.as_chunks::<4>().0;
@@ -444,22 +485,65 @@ impl CanvasSession {
     }
 
     /// Frame `id`'s picture over the whole canvas, fitted to `max_side` (premultiplied), for the
-    /// timeline; none for a group with nothing showing or before the canvas exists.
+    /// timeline; none for a group with nothing showing or when there is none yet (see
+    /// [`CanvasSession::frame_picture`], which tells the two apart).
     pub fn frame_thumbnail(&self, id: u64, max_side: u32) -> Option<ThumbnailImage> {
-        let mut guard = self.shared.lock();
-        let st = &mut *guard;
-        let id = LayerId(id);
-        let group = st.doc.layer(id)?.kind == LayerKind::Group;
-        let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return None };
+        match self.frame_picture(id, max_side) {
+            FramePicture::Shown { picture } => Some(picture),
+            FramePicture::Blank | FramePicture::NotYet => None,
+        }
+    }
+
+    /// Frame `id`'s picture for the timeline, as [`CanvasSession::frame_thumbnail`] makes it; or
+    /// that nothing of it shows; or that there is none yet: the artwork just opened, its canvas not
+    /// made yet, or what was drawn still being laid. A picture asked for as the artwork opens comes
+    /// before the canvas does: taken for none, the timeline stayed blank until the layers next
+    /// changed (#445). The apps keep the picture they have and ask again shortly.
+    pub fn frame_picture(&self, id: u64, max_side: u32) -> FramePicture {
+        // each copy started under the lock and waited for once it is let go, so touches and frames
+        // go on meanwhile (read after every stroke); beside the frames, once they have laid a heavy
+        // stroke's end rather than all of it at once
+        let (group, pending) = {
+            let (mut guard, laid) = self.shared.lock_beside_frames();
+            // (still laying it after a while, not yet: its layers are part laid, perhaps half laid
+            // again, a picture that never showed)
+            if !laid {
+                return FramePicture::NotYet;
+            }
+            let st = &mut *guard;
+            let id = LayerId(id);
+            let Some(layer) = st.doc.layer(id) else { return FramePicture::Blank };
+            let group = layer.kind == LayerKind::Group;
+            let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else {
+                return FramePicture::NotYet;
+            };
+            canvas.render(gpu, &mut st.doc, None);
+            let layers = if group { showing_in(&st.doc, id, 1.0) } else { vec![(id, 1.0)] };
+            if layers.is_empty() {
+                return FramePicture::Blank;
+            }
+            let mut pending = Vec::with_capacity(layers.len());
+            for (layer, opacity) in layers {
+                match canvas.start_layer_picture_as_laid(gpu, layer, max_side) {
+                    Ok(p) => pending.push((p, opacity)),
+                    Err(_) => return FramePicture::NotYet,
+                }
+            }
+            (group, pending)
+        };
         if !group {
-            let t = canvas.layer_picture(gpu, &mut st.doc, id, max_side).ok()?;
-            return Some(ThumbnailImage { width: t.width, height: t.height, rgba: t.rgba });
+            return match pending.into_iter().next().map(|(p, _)| p.pixels()) {
+                Some(Ok(t)) => {
+                    FramePicture::Shown { picture: ThumbnailImage { width: t.width, height: t.height, rgba: t.rgba } }
+                }
+                _ => FramePicture::NotYet,
+            };
         }
         // a group's layers laid over one another at this size, with no regard to their blend
         // modes: rendering the group alone would composite the whole canvas twice for each frame
         let mut picture: Option<ThumbnailImage> = None;
-        for (layer, opacity) in showing_in(&st.doc, id, 1.0) {
-            let t = canvas.layer_picture(gpu, &mut st.doc, layer, max_side).ok()?;
+        for (layer, opacity) in pending {
+            let Ok(t) = layer.pixels() else { return FramePicture::NotYet };
             let p = picture.get_or_insert_with(|| ThumbnailImage {
                 width: t.width,
                 height: t.height,
@@ -469,7 +553,7 @@ impl CanvasSession {
                 lay_over(&mut p.rgba, &t.rgba, opacity);
             }
         }
-        picture
+        picture.map_or(FramePicture::Blank, |picture| FramePicture::Shown { picture })
     }
 
     /// How many more frames the frame of layer `id` is held.
@@ -548,6 +632,18 @@ fn lay_over(under: &mut [u8], top: &[u8], opacity: f32) {
     }
 }
 
+/// A frame's picture for the timeline ([`CanvasSession::frame_picture`]).
+#[derive(Clone, Debug, PartialEq, uniffi::Enum)]
+pub enum FramePicture {
+    /// Its picture.
+    Shown { picture: ThumbnailImage },
+    /// Nothing of it shows: no picture.
+    Blank,
+    /// None yet (the canvas not made, or what was drawn still being laid): the picture shown kept,
+    /// and asked for again shortly.
+    NotYet,
+}
+
 /// A step of playing: the place in the sequence shown next, and the way it is going (1 forward,
 /// -1 back).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
@@ -574,6 +670,18 @@ pub fn animation_next_step(playback: AnimationPlayback, len: u32, at: u32, step:
         }
         _ => None,
     }
+}
+
+/// When the frame after one due at `due` is due while playing at `fps` frames a second, now being
+/// `now` (both milliseconds on one clock): a frame's time after it, keeping the beat however late
+/// the frame due came, or from now once it fell a whole frame behind (a hold-up then skips ahead
+/// rather than rushing frames to catch up). Playing went from frame to frame a frame's time after
+/// each was shown, so every frame shown late put the rest off and the beat wandered (#445).
+#[uniffi::export]
+pub fn animation_next_due(due: f64, now: f64, fps: u32) -> f64 {
+    let frame = 1000.0 / f64::from(fps.max(1));
+    let next = due + frame;
+    if !next.is_finite() || !now.is_finite() || next <= now { now + frame } else { next }
 }
 
 /// The animated exports' frame rate slider: 0.1 to 60 frames a second, the rate growing as the

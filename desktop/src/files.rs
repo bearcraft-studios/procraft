@@ -8,7 +8,7 @@ use procraft_core::{
     CanvasPreset, CanvasSession, KeptGestures, ModelFile, PagesOutcome, PsdOutcome, ThumbnailImage, export_file_name,
     import_pages, import_psd, preset_height, preset_width,
 };
-use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use rfd::{FileDialog, MessageDialog, MessageLevel};
 
 use crate::ui::Interface;
 
@@ -310,6 +310,15 @@ pub fn pick_sound(title: &str) -> Option<(Vec<u8>, String)> {
     }
 }
 
+/// A folder the user picks (titled `title`) for a plugin's folder control: where it is, and its
+/// name.
+pub fn pick_plugin_folder(title: &str) -> Option<(String, String)> {
+    let path = dialog().set_title(title).pick_folder()?;
+    let name =
+        path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+    Some((path.to_string_lossy().into_owned(), name))
+}
+
 /// A picture the user picks (titled `title`), a PNG or a JPEG, read whole, with its name.
 pub fn pick_control_picture(title: &str) -> Option<(Vec<u8>, String)> {
     let path = dialog().set_title(title).add_filter("Pictures", &["png", "jpg", "jpeg"]).pick_file()?;
@@ -379,29 +388,6 @@ pub fn keep_gestures(kept: &KeptGestures) {
     keep_text("gestures", &(lines.join("\n") + "\n"));
 }
 
-/// The brush colour and the one masks paint with as they were last left (hue, saturation and
-/// brightness, 0..1), if they were kept.
-pub fn kept_colours() -> Option<([f32; 3], [f32; 3])> {
-    let text = std::fs::read_to_string(app_dir().join("colour")).ok()?;
-    let v: Vec<f32> = text
-        .split_whitespace()
-        .filter_map(|t| t.parse::<f32>().ok())
-        .filter(|x| x.is_finite())
-        .map(|x| x.clamp(0.0, 1.0))
-        .collect();
-    match v[..] {
-        [h, s, b, mh, ms, mb] => Some(([h, s, b], [mh, ms, mb])),
-        [h, s, b] => Some(([h, s, b], [0.0; 3])),
-        _ => None,
-    }
-}
-
-pub fn keep_colours(brush: [f32; 3], mask: [f32; 3]) {
-    let [h, s, b] = brush;
-    let [mh, ms, mb] = mask;
-    keep_text("colour", &format!("{h} {s} {b} {mh} {ms} {mb}"));
-}
-
 /// The QuickMenu's buttons kept, as the core writes them.
 pub fn kept_quick_menu() -> Option<String> {
     std::fs::read_to_string(app_dir().join("quick_menu")).ok().map(|s| s.trim().to_owned())
@@ -432,8 +418,20 @@ pub fn keep_text(name: &str, text: &str) {
 /// renamed over it, so a write cut short leaves the last one.
 pub fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let next = path.with_extension("next");
-    std::fs::write(&next, bytes)?;
-    std::fs::rename(&next, path)
+    // (one cut short, the disk full, goes: it would only take room)
+    std::fs::write(&next, bytes).and_then(|()| std::fs::rename(&next, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&next);
+    })
+}
+
+/// The file `from` copied to `to` whole or not at all: beside it first, then renamed over it, so
+/// a copy cut short (the disk full) leaves nothing (or what was there) rather than a file that
+/// looks made.
+pub fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+    let part = PathBuf::from(format!("{}.part", to.to_string_lossy()));
+    std::fs::copy(from, &part).and_then(|_| std::fs::rename(&part, to)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })
 }
 
 /// A new artwork as `preset` says: its size, DPI, background and colour profile.
@@ -454,6 +452,23 @@ pub fn keep_preset_time_lapse(preset: &CanvasPreset, dir: &str) {
     });
 }
 
+/// A new artwork saved into its gallery folder `dir` at once, on a thread of its own, as the
+/// tablets save one: it is in the gallery from the moment it is made, not only from its first
+/// change (the app may be ended before that is kept). One opened from the gallery is there
+/// already: nothing is done. The thread, if one was started.
+pub fn keep_new_artwork(session: &Arc<CanvasSession>, dir: &str) -> Option<std::thread::JoinHandle<()>> {
+    if Path::new(dir).join("artwork.json").exists() {
+        return None;
+    }
+    let (session, dir) = (Arc::clone(session), dir.to_owned());
+    let started = std::thread::Builder::new().name("first save".into()).spawn(move || {
+        if let Err(e) = session.save(dir) {
+            log::error!("saving a new artwork: {e}");
+        }
+    });
+    started.inspect_err(|e| log::error!("saving a new artwork: {e}")).ok()
+}
+
 /// A colour profile the user picks (an .icc file), added to those a canvas can be in; its name, or
 /// none (said so) if it isn't one.
 pub fn import_profile() -> Option<String> {
@@ -465,16 +480,19 @@ pub fn import_profile() -> Option<String> {
     name
 }
 
+/// What a plugin file's name ends with: `.craft-plugin`, the names the other Craft apps gave it
+/// (read as the same), and ProCraft's old one.
+const PLUGIN_EXTENSIONS: [&str; 4] = ["craft-plugin", "procraft-plugin", "tooncraft-plugin", "procraftplugin"];
+
 /// Whether the file at `path` is a plugin, by its name.
 pub fn is_plugin_file(path: &Path) -> bool {
-    // (the old name too, from before the hyphen)
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("procraft-plugin") || e.eq_ignore_ascii_case("procraftplugin"))
+    // (the format's every name, and the old one from before the hyphen)
+    path.extension().is_some_and(|e| PLUGIN_EXTENSIONS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
 }
 
 /// A plugin file the user picks.
 pub fn pick_plugin() -> Option<PathBuf> {
-    dialog().set_title("Import").add_filter("ProCraft plugins", &["procraft-plugin", "procraftplugin"]).pick_file()
+    dialog().set_title("Import").add_filter("Plugins", &PLUGIN_EXTENSIONS).pick_file()
 }
 
 /// A picture the user picks (PNG, JPEG, WebP, GIF, BMP or TIFF), to make a new artwork of
@@ -779,7 +797,23 @@ pub fn dialogs_over(window: &Arc<winit::window::Window>) {
 /// thread could wait on that thread while it waits on the dialog.
 #[cfg(windows)]
 fn dialog_parent() -> Option<&'static winit::window::Window> {
-    DIALOG_PARENT.get().filter(|(_, thread)| *thread == std::thread::current().id()).map(|(window, _)| &**window)
+    let (window, thread) = DIALOG_PARENT.get()?;
+    if *thread != std::thread::current().id() {
+        // unowned, it may open behind the window (full screen most of all): said, to be found
+        log::warn!("a dialog opened off the window's thread belongs to no window");
+        return None;
+    }
+    Some(&**window)
+}
+
+/// The app's window as Windows names it, if this is the thread that runs it: what a shell
+/// operation asks (the Recycle Bin's, see `trash.rs`) opens over it.
+#[cfg(windows)]
+pub fn dialog_window() -> Option<windows::Win32::Foundation::HWND> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window = dialog_parent()?;
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else { return None };
+    Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut core::ffi::c_void))
 }
 
 /// A file dialog. On Windows it belongs to the app's window, so it opens in front of it (full
@@ -794,32 +828,18 @@ pub fn dialog() -> FileDialog {
     dialog
 }
 
-/// Whether to open the artwork in gallery folder `dir`: at once, unless the app ended while opening
-/// it last time (stopped for memory, or crashed); then only if the person says so, so that it can't
-/// take the app down each time it is picked (the gallery stays as it is, the artwork in it).
-pub fn open_anyway(dir: &str) -> bool {
-    if !procraft_core::opening_ended_app(dir.to_owned()) {
-        return true;
-    }
-    log::warn!("the app ended while opening {dir} last time: asking before opening it again");
-    // nothing to ask with (Linux without its dialogs' program): opened as before
-    if cfg!(target_os = "linux") && !has_program("zenity") {
-        return true;
-    }
-    let action = "Open Anyway".to_owned();
-    let answer = message()
-        .set_level(MessageLevel::Warning)
-        .set_title("This artwork closed the app")
-        .set_description(
-            "ProCraft closed while this artwork was opening last time, perhaps for want of memory. Closing other programs first may help.",
-        )
-        .set_buttons(MessageButtons::OkCancelCustom(action.clone(), "Cancel".to_owned()))
-        .show();
-    // (Windows without its newer dialogs shows OK and Cancel)
-    match answer {
-        MessageDialogResult::Ok | MessageDialogResult::Yes => true,
-        MessageDialogResult::Custom(chosen) => chosen == action,
-        _ => false,
+/// Shows the file at `path` in the system's file manager (its folder, on Linux), for the person to
+/// send it on.
+pub fn reveal(path: &Path) {
+    let shown = if cfg!(windows) {
+        std::process::Command::new("explorer").arg("/select,").arg(path).spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg("-R").arg(path).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn()
+    };
+    if let Err(e) = shown {
+        log::warn!("showing the log: {e}");
     }
 }
 
@@ -869,14 +889,16 @@ pub fn export(
     };
     let path = with_extension(path, format.extension());
     let artwork = dir.map(str::to_owned);
-    let time_lapse = dir.map(crate::timelapse::for_package);
     writing(session, card, "Can't export", move |session| {
         // written beside it first, so a cancelled export leaves what was there as it was
         let part = PathBuf::from(format!("{}.part", path.to_string_lossy()));
         let at = part.to_string_lossy().into_owned();
         match format {
             Format::ModelArtwork => session.export_model_artwork(artwork.unwrap_or_default(), at),
-            Format::Procraft | Format::Package => session.export_package(at, seed(), time_lapse),
+            Format::Procraft | Format::Package => {
+                let time_lapse = artwork.as_deref().map(crate::timelapse::for_package);
+                session.export_package(at, seed(), time_lapse)
+            }
             Format::Psd => session.export_psd(at),
             Format::Pdf => session.export_pdf(at, false, pdf_quality),
             Format::LayersPdf => session.export_pdf(at, true, pdf_quality),
@@ -933,7 +955,8 @@ fn writing(
 ) {
     session.reset_export_progress();
     let following = Arc::clone(session);
-    let exporting = card.start(move || following.export_progress());
+    let stopping = Arc::clone(session);
+    let exporting = card.start_stopping(move || following.export_progress(), move || stopping.cancel_export());
     let session = Arc::clone(session);
     write_meanwhile(true, move || {
         // a panic on the way (the GPU's driver, or wgpu on a device lost) is said as any failure,
@@ -1021,7 +1044,12 @@ pub fn share_artworks(
     // window drawing on meanwhile; each beside where it goes until all are made
     let done = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let following = Arc::clone(&done);
-    let exporting = card.start(move || f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)));
+    let open = OpenToExport::default();
+    let stopping = open.clone();
+    let exporting = card.start_stopping(
+        move || f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)),
+        move || stopping.cancel(),
+    );
     let count = targets.len().max(1);
     write_meanwhile(false, move || {
         let mut written = Vec::new();
@@ -1030,11 +1058,19 @@ pub fn share_artworks(
                 break;
             }
             let part = PathBuf::from(format!("{}.part", path.to_string_lossy()));
-            if let Err(e) = write_artwork(&a, format, &part.to_string_lossy(), pdf_quality) {
-                // those made before it are kept, as before
-                let _ = place_written(&written, false);
+            if let Err(e) = write_artwork_open(&a, format, &part.to_string_lossy(), pdf_quality, &open) {
+                // those made before it are kept, as before (unless it was Cancel that stopped it)
+                let cancelled = exporting.cancelled();
+                if let Err(placed) = place_written(&written, cancelled) {
+                    log::warn!(
+                        "sharing from the gallery: what was made before {} couldn't be put in place: {placed}",
+                        a.name
+                    );
+                }
                 exporting.ended(false);
-                tell_later("Can't share", &format!("{}: {e}", a.name));
+                if !cancelled {
+                    tell_later("Can't share", &format!("{}: {e}", a.name));
+                }
                 return;
             }
             written.push(part);
@@ -1082,7 +1118,12 @@ pub fn share_pdf(
     // a page at a time beside where it goes until all are in
     let done = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let following = Arc::clone(&done);
-    let exporting = card.start(move || f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)));
+    let open = OpenToExport::default();
+    let stopping = open.clone();
+    let exporting = card.start_stopping(
+        move || f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)),
+        move || stopping.cancel(),
+    );
     write_meanwhile(false, move || {
         let count = list.len() as f32;
         let written = (|| -> Result<bool, String> {
@@ -1093,10 +1134,14 @@ pub fn share_pdf(
                     return Ok(false);
                 }
                 let s = CanvasSession::open(a.dir.clone()).map_err(|e| format!("{}: {e}", a.name))?;
-                if !s.prepare_offscreen() {
-                    return Err(format!("{}: There's no GPU device to draw it with.", a.name));
-                }
-                book.add(s).map_err(|e| format!("{}: {e}", a.name))?;
+                open.opened(Some(&s));
+                let added = if s.prepare_offscreen() {
+                    book.add(Arc::clone(&s)).map_err(|e| format!("{}: {e}", a.name))
+                } else {
+                    Err(format!("{}: There's no GPU device to draw it with.", a.name))
+                };
+                open.opened(None);
+                added?;
                 let progress = (i + 1) as f32 / count;
                 done.store(progress.to_bits(), std::sync::atomic::Ordering::Relaxed);
             }
@@ -1107,10 +1152,40 @@ pub fn share_pdf(
             Ok(made) => exporting.ended(made),
             Err(e) => {
                 exporting.ended(false);
-                tell_later("Can't share", &e);
+                if !exporting.cancelled() {
+                    tell_later("Can't share", &e);
+                }
             }
         }
     });
+}
+
+/// The gallery's artwork being written for a share, opened just for it, so the card's Cancel
+/// reaches it (it stopped only between artworks, the one being written going on to its end).
+#[derive(Clone, Default)]
+struct OpenToExport(Arc<std::sync::Mutex<(Option<Arc<CanvasSession>>, bool)>>);
+
+impl OpenToExport {
+    /// The artwork being written now (none: it is closed); one opened after a Cancel stops at once.
+    fn opened(&self, s: Option<&Arc<CanvasSession>>) {
+        let mut open = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        open.0 = s.cloned();
+        if let Some(s) = s {
+            // (made ready first: a Cancel from here stops it as it begins)
+            s.reset_export_progress();
+            if open.1 {
+                s.cancel_export();
+            }
+        }
+    }
+
+    fn cancel(&self) {
+        let mut open = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        open.1 = true;
+        if let Some(s) = &open.0 {
+            s.cancel_export();
+        }
+    }
 }
 
 /// The artwork `a` from the gallery written as `format` at `path` (a PDF's pictures at
@@ -1121,22 +1196,38 @@ pub fn write_artwork(
     path: &str,
     pdf_quality: u8,
 ) -> Result<(), String> {
+    write_artwork_open(a, format, path, pdf_quality, &OpenToExport::default())
+}
+
+/// [`write_artwork`], the artwork told to `open` while it is written (for Cancel).
+fn write_artwork_open(
+    a: &procraft_core::GalleryArtwork,
+    format: Format,
+    path: &str,
+    pdf_quality: u8,
+    open: &OpenToExport,
+) -> Result<(), String> {
     let path = path.to_owned();
     let s = CanvasSession::open(a.dir.clone()).map_err(|e| e.to_string())?;
-    if !s.prepare_offscreen() {
-        return Err("There's no GPU device to draw it with.".to_owned());
-    }
-    match format {
-        Format::Procraft | Format::Package => {
-            s.export_package(path, seed(), Some(crate::timelapse::for_package(&a.dir)))
+    open.opened(Some(&s));
+    let written = (|| {
+        if !s.prepare_offscreen() {
+            return Err("There's no GPU device to draw it with.".to_owned());
         }
-        Format::Psd => s.export_psd(path),
-        Format::Pdf | Format::LayersPdf => s.export_pdf(path, false, pdf_quality),
-        Format::Tiff => s.export_tiff(path),
-        Format::Jpeg => s.export_jpeg(path),
-        _ => s.export_png(path),
-    }
-    .map_err(|e| e.to_string())
+        match format {
+            Format::Procraft | Format::Package => {
+                s.export_package(path, seed(), Some(crate::timelapse::for_package(&a.dir)))
+            }
+            Format::Psd => s.export_psd(path),
+            Format::Pdf | Format::LayersPdf => s.export_pdf(path, false, pdf_quality),
+            Format::Tiff => s.export_tiff(path),
+            Format::Jpeg => s.export_jpeg(path),
+            _ => s.export_png(path),
+        }
+        .map_err(|e| e.to_string())
+    })();
+    open.opened(None);
+    written
 }
 
 /// What an artwork dragged out of the gallery becomes, by Drag and Drop export's preferred file
@@ -1185,6 +1276,72 @@ fn seed() -> u64 {
 mod tests {
     use super::*;
 
+    /// Every file dialog and message box the app opens is made by `dialog()` or `message()`, so
+    /// each belongs to the app's window: opened from anywhere else (an export's Save dialog in
+    /// full screen above all), one could open behind the window, unseen, the app waiting on it.
+    #[test]
+    fn every_dialog_is_made_where_it_is_given_the_window() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src];
+        let mut made = Vec::new();
+        while let Some(at) = files.pop() {
+            for entry in std::fs::read_dir(&at).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    files.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+                // the app's code, not its tests (this one names them)
+                let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap_or("");
+                for (n, line) in code.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    let names = ["FileDialog::new", "MessageDialog::new", "AsyncFileDialog", "AsyncMessageDialog"];
+                    if names.iter().any(|name| code.contains(name)) {
+                        made.push(format!("{}:{}", path.file_name().unwrap().to_string_lossy(), n + 1));
+                    }
+                }
+            }
+        }
+        made.sort();
+        // the two in this file: `dialog()`'s and `message()`'s
+        assert_eq!(made.len(), 2, "{made:?}");
+        assert!(made.iter().all(|m| m.starts_with("files.rs:")), "{made:?}");
+        let here = include_str!("files.rs").replace("\r\n", "\n");
+        for (made_by, name) in [
+            ("pub fn dialog() -> FileDialog {", "FileDialog::new()"),
+            ("fn message() -> MessageDialog {", "MessageDialog::new()"),
+        ] {
+            let body = here.split(made_by).nth(1).expect(made_by);
+            let body = &body[..body.find("\n}").expect("its end")];
+            assert!(body.contains(name) && body.contains(".set_parent(window)"), "{made_by}");
+        }
+    }
+
+    /// A file made copied where the person picks is there whole, or not at all: a copy that can't
+    /// be put in place leaves nothing begun beside it (it wrote straight over the place before,
+    /// and one cut short looked made).
+    #[test]
+    fn a_copy_is_whole_or_leaves_nothing() {
+        let dir = folder("copy-whole");
+        let from = dir.join("made.mp4");
+        std::fs::write(&from, [1u8, 2, 3]).unwrap();
+        let to = dir.join("picked.mp4");
+        copy_whole(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), [1, 2, 3]);
+        // a place that can't take it (a folder there): nothing left beside it
+        let taken = dir.join("a folder.mp4");
+        std::fs::create_dir_all(taken.join("inside")).unwrap();
+        assert!(copy_whole(&from, &taken).is_err());
+        let left: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!left.iter().any(|n| n.ends_with(".part")), "{left:?}");
+    }
+
     #[test]
     fn a_new_artwork_records_its_time_lapse_as_its_preset_says() {
         let dir = folder("preset-time-lapse");
@@ -1194,6 +1351,36 @@ mod tests {
         let settings = procraft_core::TimeLapse::new(dir.to_string_lossy().into_owned()).settings();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(settings, procraft_core::TimeLapseSettings { resolution: 2, quality: 3, hevc: true });
+    }
+
+    /// A new artwork is in the gallery from the moment it is made, with nothing painted yet (the
+    /// app ended before a change is kept loses nothing of it); one already saved isn't saved again.
+    #[test]
+    fn a_new_artwork_is_in_the_gallery_from_the_start() {
+        let root = folder("new-artwork");
+        let store = procraft_core::ArtworkStore::open(root.to_string_lossy().into_owned());
+        let mut made = Vec::new();
+        for n in 0..5 {
+            let session = CanvasSession::new(64 + n, 48);
+            let dir = store.new_folder(None);
+            keep_new_artwork(&session, &dir).expect("saved on a thread").join().unwrap();
+            assert!(keep_new_artwork(&session, &dir).is_none(), "saved once");
+            made.push(dir);
+        }
+        let shown: Vec<String> = store
+            .list(None)
+            .into_iter()
+            .filter_map(|e| match e {
+                procraft_core::GalleryEntry::Artwork { artwork } => Some(artwork.dir),
+                procraft_core::GalleryEntry::Stack { .. } => None,
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        println!("new artworks made: {}, in the gallery: {}", made.len(), shown.len());
+        made.sort();
+        let mut shown = shown;
+        shown.sort();
+        assert_eq!(shown, made);
     }
 
     #[test]

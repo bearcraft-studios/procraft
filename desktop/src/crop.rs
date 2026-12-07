@@ -1,8 +1,9 @@
 //! Crop and Resize, as the Android app's (ui/CropUi.kt): the canvas fitted inside a margin, a frame
 //! over it in quarters whose corners and sides are dragged to change what is kept (inside it, to
-//! move it), the header with Cancel, Settings, Reset and Done, and the settings: the size (aspect
-//! locked or not), DPI, resampling, snapping and the turn. The crop itself is the core's
-//! (crop_edit.rs).
+//! move it: the canvas's touches do it, the view's gestures moving the canvas with the frame on
+//! it), outside the frame darkened and the frame past the canvas in the background's colour, the
+//! header with Cancel, Settings, Reset and Done, and the settings: the size (aspect locked or not),
+//! DPI, resampling, snapping and the turn. The crop itself is the core's (crop_edit.rs).
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use procraft_core::{CanvasSession, CropReadout, CropShown};
@@ -48,6 +49,7 @@ pub struct Crop {
 impl Crop {
     pub fn begin(&mut self, session: &CanvasSession) {
         session.crop_begin();
+        session.set_touch_cropping(true);
         self.open = true;
         self.settings_open = false;
         (self.readout, self.readout_gone) = (None, None);
@@ -59,30 +61,13 @@ impl Crop {
             return false;
         }
         let Some(shown) = session.crop_shown() else {
+            session.set_touch_cropping(false);
             self.open = false;
             return true;
         };
-        let screen = ctx.content_rect();
         let ppp = ctx.pixels_per_point();
-        egui::Area::new(Id::unique("crop")).fixed_pos(screen.min).order(Order::Middle).show(ctx, |ui| {
-            // the whole window takes the frame's drags; nothing reaches the canvas
-            let response = ui.allocate_rect(screen, Sense::click_and_drag());
-            if response.drag_started() {
-                let from = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
-                if let Some(p) = from {
-                    session.crop_press(p.x * ppp, p.y * ppp);
-                }
-            }
-            if response.dragged()
-                && let Some(p) = response.interact_pointer_pos()
-            {
-                session.crop_drag(p.x * ppp, p.y * ppp);
-            }
-            if response.drag_stopped() {
-                session.crop_release();
-            }
-            frame(ui, &shown, ppp);
-        });
+        // (the canvas's touches work the frame: nothing here takes them)
+        frame(&ctx.layer_painter(egui::LayerId::new(Order::Middle, Id::unique("crop frame"))), &shown, ppp);
         self.size_readout(ctx, &shown, ppp);
         let buttons = [("Cancel", false), ("Settings", self.settings_open), ("Reset", false)];
         let mut ended = false;
@@ -92,7 +77,8 @@ impl Crop {
                 ended = true;
             }
             Some(Tapped::Button(1)) => self.settings_open = !self.settings_open,
-            Some(Tapped::Button(_)) => session.crop_begin(),
+            // Reset: as it starts, snapping kept
+            Some(Tapped::Button(_)) => session.crop_reset(),
             Some(Tapped::Done) => {
                 session.crop_end(true);
                 ended = true;
@@ -103,6 +89,7 @@ impl Crop {
             self.settings(ctx, look, session, &shown);
         }
         if ended {
+            session.set_touch_cropping(false);
             self.open = false;
             self.settings_open = false;
         }
@@ -296,14 +283,26 @@ impl Crop {
     }
 }
 
-/// The frame: its quarters, its edge, and small marks at its corners and its sides' middles.
-fn frame(ui: &Ui, shown: &CropShown, ppp: f32) {
+/// The frame: past the canvas the background's colour, outside it darkened; its quarters, its
+/// edge, and small marks at its corners and its sides' middles.
+fn frame(painter: &egui::Painter, shown: &CropShown, ppp: f32) {
+    let fill = |parts: &[Vec<f32>], colour: u32| {
+        let [a, r, g, b] = colour.to_be_bytes();
+        let colour = Color32::from_rgba_unmultiplied(r, g, b, a);
+        for part in parts {
+            let points: Vec<Pos2> = part.as_chunks::<2>().0.iter().map(|&[x, y]| pos2(x / ppp, y / ppp)).collect();
+            if points.len() >= 3 {
+                painter.add(egui::Shape::convex_polygon(points, colour, Stroke::NONE));
+            }
+        }
+    };
+    fill(&shown.surround, shown.surround_colour);
+    fill(&shown.veil, shown.veil_colour);
     let cs: Vec<Pos2> = shown.corners.as_chunks::<2>().0.iter().map(|&[x, y]| pos2(x / ppp, y / ppp)).collect();
     let [tl, tr, br, bl] = match cs.as_slice() {
         [a, b, c, d] => [*a, *b, *c, *d],
         _ => return,
     };
-    let painter = ui.painter();
     let lerp = |a: Pos2, b: Pos2, f: f32| a + (b - a) * f;
     for i in 1..=3 {
         let f = i as f32 / 4.0;
@@ -320,6 +319,36 @@ fn frame(ui: &Ui, shown: &CropShown, ppp: f32) {
         let m = lerp(p, next, 0.5);
         painter.line_segment([m - to_next * arm, m + to_next * arm], Stroke::new(w, argb(MARK)));
     }
+    // while dragged with snapping on: the lines it lies on, across the canvas, fading out past it
+    let guide = argb(crate::transform::SNAP_GUIDE);
+    for &[x0, y0, x1, y1] in shown.snap_lines.as_chunks::<4>().0 {
+        let (a, b) = (pos2(x0 / ppp, y0 / ppp), pos2(x1 / ppp, y1 / ppp));
+        painter.line_segment([a, b], Stroke::new(1.0, guide));
+        let past = (b - a) / (b - a).length().max(1.0) * (shown.snap_fade / ppp);
+        for (end, out) in [(a, a - past), (b, b + past)] {
+            fading_line(painter, end, out, guide);
+        }
+    }
+}
+
+/// A line from `from` to `to` in `colour`, fading out along it.
+fn fading_line(painter: &egui::Painter, from: Pos2, to: Pos2, colour: Color32) {
+    const STEPS: usize = 16;
+    let mut mesh = egui::Mesh::default();
+    let along = to - from;
+    let across = along.rot90() / along.length().max(1e-3) * 0.5;
+    mesh.colored_vertex(from - across, colour);
+    mesh.colored_vertex(from + across, colour);
+    for i in 1..=STEPS {
+        let f = i as f32 / STEPS as f32;
+        let (at, c) = (from + along * f, colour.gamma_multiply(1.0 - f));
+        let n = mesh.vertices.len() as u32;
+        mesh.colored_vertex(at - across, c);
+        mesh.colored_vertex(at + across, c);
+        mesh.add_triangle(n - 2, n - 1, n);
+        mesh.add_triangle(n - 1, n, n + 1);
+    }
+    painter.add(mesh);
 }
 
 /// A number typed into a capsule `rect`, its `unit` after it; `typed` holds what is typed while it

@@ -452,6 +452,19 @@ pub fn set_cursor(_icon: egui::CursorIcon) {
     wayland::set_cursor(_icon);
 }
 
+/// Whether a pen read by the app itself is over the window: it has a pointer of its own, apart
+/// from the mouse's.
+pub fn pen_near() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        wayland::near()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// What a pen read by the app itself did: where in the window it is in logical pixels, its
 /// pressure 0..1.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -521,6 +534,8 @@ fn window_event(event: PenEvent, scale: f64) -> winit::event::WindowEvent {
     }
 }
 
+mod tools;
+
 #[cfg(target_os = "linux")]
 mod wayland;
 
@@ -533,6 +548,53 @@ mod wintab;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn tablet_tilt((x, y): (f64, f64)) -> (f32, f32) {
     ((x.clamp(-1.0, 1.0) * 60.0) as f32, (-y.clamp(-1.0, 1.0) * 60.0) as f32)
+}
+
+/// What a Mac mouse event is to the middle button: its press, a drag with it held, its release, or
+/// none of those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum MacMiddle {
+    Down,
+    Held,
+    Up,
+    Other,
+}
+
+/// A Mac tablet pen's side buttons, from one event to the next. The tablet's driver gives each side
+/// button as a click of its own choosing. Given as the right button (or as no click) it is the
+/// pen's barrel button, which does what Pen button is set to; given as the middle button it is
+/// that button, which moves the canvas as the mouse's does, and no barrel press: it moved the
+/// canvas and switched to the eraser and back as well (#437).
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct MacSides {
+    /// The middle button went down and hasn't come up.
+    middle_down: bool,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl MacSides {
+    /// Follows an event that is `event` to the middle button: whether the middle button is down
+    /// with it (going down, held or coming up in it, or down since an earlier one).
+    fn follow(&mut self, event: MacMiddle) -> bool {
+        let down = self.middle_down || event != MacMiddle::Other;
+        self.middle_down = match event {
+            MacMiddle::Down | MacMiddle::Held => true,
+            MacMiddle::Up => false,
+            MacMiddle::Other => self.middle_down,
+        };
+        down
+    }
+}
+
+/// The pen flags of a Mac tablet's event with a side button held (`side`) as its tablet point says:
+/// the barrel's, unless the middle button is down with it, by the events so far (`middle`:
+/// [`MacSides::follow`]) or by the system (`middle_pressed`, asked only then: a side button's
+/// tablet point may come just before the click it gives).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_side_flags(side: bool, middle: bool, middle_pressed: impl FnOnce() -> bool) -> u32 {
+    if side && !middle && !middle_pressed() { FLAG_BARREL } else { 0 }
 }
 
 /// A Mac tablet's pen, which winit gives as the mouse: each mouse event a pen makes carries its
@@ -548,7 +610,12 @@ mod tablet_events {
     use block2::RcBlock;
     use objc2_app_kit::{NSEvent, NSEventButtonMask, NSEventMask, NSEventSubtype, NSEventType, NSPointingDeviceType};
 
-    use super::{FLAG_BARREL, MOUSE, MousePen};
+    use super::{MOUSE, MacMiddle, MacSides, MousePen};
+
+    /// The middle button's number in a mouse event.
+    const MIDDLE: isize = 2;
+    /// The middle button in the mouse's buttons pressed now.
+    const MIDDLE_PRESSED: usize = 1 << 2;
 
     pub fn watch() {
         let mask = NSEventMask::LeftMouseDown
@@ -565,9 +632,11 @@ mod tablet_events {
             | NSEventMask::TabletProximity;
         // the pen's end near the tablet is its eraser (as its proximity said)
         let eraser = Cell::new(false);
+        // and whether the middle button is down, which a side button may be given as
+        let sides = Cell::new(MacSides::default());
         let monitor = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: the system hands the monitor a live event, for as long as it runs
-            read(unsafe { event.as_ref() }, &eraser);
+            read(unsafe { event.as_ref() }, &eraser, &sides);
             event.as_ptr()
         });
         // SAFETY: the monitor gives back the event it was given, for winit to take as ever
@@ -580,8 +649,23 @@ mod tablet_events {
 
     /// A mouse or tablet event: the pen it comes from kept as what moves the mouse pointer, or
     /// none (the mouse's own event, or the pen gone from the tablet).
-    fn read(event: &NSEvent, eraser: &Cell<bool>) {
+    fn read(event: &NSEvent, eraser: &Cell<bool>, sides: &Cell<MacSides>) {
         let kind = event.r#type();
+        // the middle button, as the events of the mouse's other buttons say (a button's number is
+        // only asked of them)
+        let others = [NSEventType::OtherMouseDown, NSEventType::OtherMouseDragged, NSEventType::OtherMouseUp];
+        let to_middle = if !others.contains(&kind) || event.buttonNumber() != MIDDLE {
+            MacMiddle::Other
+        } else if kind == NSEventType::OtherMouseDown {
+            MacMiddle::Down
+        } else if kind == NSEventType::OtherMouseUp {
+            MacMiddle::Up
+        } else {
+            MacMiddle::Held
+        };
+        let mut state = sides.get();
+        let middle = state.follow(to_middle);
+        sides.set(state);
         // a subtype is only asked of a mouse's event (a tablet's own has none)
         let subtype =
             (kind != NSEventType::TabletPoint && kind != NSEventType::TabletProximity).then(|| event.subtype());
@@ -596,9 +680,10 @@ mod tablet_events {
             let (x, y) = super::tablet_tilt((tilt.x, tilt.y));
             let pen = MousePen { pressure: event.pressure().clamp(0.0, 1.0), eraser: eraser.get() };
             super::set_mouse_pen(Some((pen, Some(super::lean_of(x, y)))));
-            // a side button held is the barrel's
-            let sides = NSEventButtonMask::PenLowerSide | NSEventButtonMask::PenUpperSide;
-            super::pen_flags(MOUSE, if event.buttonMask().intersects(sides) { FLAG_BARREL } else { 0 });
+            // a side button held is the barrel's, unless it is given as the middle button
+            let side = event.buttonMask().intersects(NSEventButtonMask::PenLowerSide | NSEventButtonMask::PenUpperSide);
+            let pressed = || NSEvent::pressedMouseButtons() & MIDDLE_PRESSED != 0;
+            super::pen_flags(MOUSE, super::mac_side_flags(side, middle, pressed));
         } else {
             // the mouse or the trackpad moves the pointer
             super::set_mouse_pen(None);
@@ -728,7 +813,10 @@ mod system {
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
     use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, FillRect, GetMonitorInfoW, GetStockObject, GetWindowDC, HBRUSH, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MonitorFromWindow, ReleaseDC,
+    };
     use windows::Win32::UI::Controls::{
         FEEDBACK_PEN_BARRELVISUALIZATION, FEEDBACK_PEN_DOUBLETAP, FEEDBACK_PEN_PRESSANDHOLD, FEEDBACK_PEN_RIGHTTAP,
         FEEDBACK_PEN_TAP, POINTER_DEVICE_INFO, POINTER_DEVICE_TYPE, POINTER_DEVICE_TYPE_INTEGRATED_PEN,
@@ -739,9 +827,10 @@ mod system {
         POINTER_PEN_INFO,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, MINMAXINFO, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, RemovePropW,
-        SetPropW, SetWindowLongPtrW, WM_ACTIVATE, WM_DESTROY, WM_ENDSESSION, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WNDPROC,
+        CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetWindowRect, MINMAXINFO, NCCALCSIZE_PARAMS,
+        POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, RemovePropW, SetPropW, SetWindowLongPtrW, WM_ACTIVATE, WM_DESTROY,
+        WM_ENABLE, WM_ENDSESSION, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE,
+        WM_NCPAINT, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WNDPROC,
     };
     use windows::core::{PCWSTR, w};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -782,8 +871,43 @@ mod system {
     /// The window fills its screen (F11).
     static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
 
+    /// The dialog open over the window, if one is, for the log.
+    static DIALOG: Mutex<crate::window_watch::DialogWatch> = Mutex::new(crate::window_watch::DialogWatch::new());
+
     pub fn set_full_screen(on: bool) {
         FULL_SCREEN.store(on, Ordering::Relaxed);
+    }
+
+    /// The client area (what the GPU draws into) of a window filling its screen whose client would
+    /// be `client`: a pixel short of its bottom. A window whose drawing covers its whole screen is
+    /// handed the screen itself, by the graphics driver (exclusive full screen, as Vulkan and
+    /// OpenGL drivers do on their own) or by Windows (independent flip): screenshots of it come out
+    /// black, and the file dialogs, which take the screen back from it, flicker or don't show. A
+    /// pixel short, it stays a window the desktop composes, as the window does unmaximised.
+    pub(super) fn full_screen_client(client: RECT) -> RECT {
+        RECT { bottom: (client.bottom - 1).max(client.top), ..client }
+    }
+
+    /// The strip of a pixel at the bottom of a window filling its screen, outside its client area:
+    /// painted black, as nothing else paints it.
+    fn paint_strip(hwnd: HWND) {
+        let mut window = RECT::default();
+        // SAFETY: the window is this thread's own; `window` is a rectangle to fill
+        if unsafe { GetWindowRect(hwnd, &mut window) }.is_err() {
+            return;
+        }
+        let (width, height) = (window.right - window.left, window.bottom - window.top);
+        // SAFETY: the window's own device context, given back below
+        let dc = unsafe { GetWindowDC(Some(hwnd)) };
+        if dc.0.is_null() {
+            return;
+        }
+        let strip = RECT { left: 0, top: height - 1, right: width, bottom: height };
+        // SAFETY: a stock brush (never freed) over a rectangle of the window's own context
+        unsafe {
+            FillRect(dc, &strip, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+            ReleaseDC(Some(hwnd), dc);
+        }
     }
 
     /// The whole of the screen `hwnd` is on (most of it, if it spans more than one), the task bar's
@@ -897,6 +1021,16 @@ mod system {
         if msg == WM_ENDSESSION && wparam.0 != 0 {
             crate::startup::gpu_ended();
         }
+        // a dialog of the window's (a file dialog, a message) opening over it disables it until it
+        // closes: logged, as one opened unseen (behind the window filling its screen) keeps the
+        // window waiting with nothing but a long frame to say why
+        if msg == WM_ENABLE {
+            let (enabled, now, full_screen) =
+                (wparam.0 != 0, std::time::Instant::now(), FULL_SCREEN.load(Ordering::Relaxed));
+            if let Some(line) = DIALOG.lock().ok().and_then(|mut d| d.enabled(enabled, now, full_screen)) {
+                log::info!("{line}");
+            }
+        }
         // filling its screen, the window may be as big as all of it, maximised too: Windows would
         // keep it to the screen less the task bar, and the task bar's strip would show black
         if msg == WM_GETMINMAXINFO && FULL_SCREEN.load(Ordering::Relaxed) {
@@ -909,6 +1043,29 @@ mod system {
                 sizes.ptMaxTrackSize = size;
                 return LRESULT(0);
             }
+        }
+        // filling its screen, its client area stops a pixel short of the screen's bottom (see
+        // `full_screen_client`), what winit worked out for it a pixel shorter
+        if msg == WM_NCCALCSIZE && FULL_SCREEN.load(Ordering::Relaxed) {
+            let result = to_winit(hwnd, msg, wparam, lparam);
+            // SAFETY: with `wparam` set the message's `lparam` is the sizes being worked out, the
+            // client's first; without, the window's rectangle to make its client's
+            let client = unsafe {
+                if wparam.0 != 0 {
+                    (lparam.0 as *mut NCCALCSIZE_PARAMS).as_mut().and_then(|p| p.rgrc.first_mut())
+                } else {
+                    (lparam.0 as *mut RECT).as_mut()
+                }
+            };
+            if let Some(client) = client {
+                *client = full_screen_client(*client);
+            }
+            return result;
+        }
+        if msg == WM_NCPAINT && FULL_SCREEN.load(Ordering::Relaxed) {
+            let result = to_winit(hwnd, msg, wparam, lparam);
+            paint_strip(hwnd);
+            return result;
         }
         // the pen's gestures, as the window's property has them (a system that asks)
         if msg == WM_TABLET_QUERYSYSTEMGESTURESTATUS {
@@ -1009,6 +1166,20 @@ mod system {
 pub(crate) mod tests {
     use super::*;
 
+    /// Filling its screen, the window's client (the GPU's surface) stops a pixel short of the
+    /// screen's bottom, so it is never handed the screen as its own (screenshots black, dialogs
+    /// unseen); a client no taller than that keeps no height below nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_full_screen_window_draws_a_pixel_short_of_its_screens_bottom() {
+        use windows::Win32::Foundation::RECT;
+        let screen = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let client = system::full_screen_client(screen);
+        assert_eq!((client.left, client.top, client.right, client.bottom), (-1920, 0, 0, 1079));
+        let flat = system::full_screen_client(RECT { left: 0, top: 5, right: 10, bottom: 5 });
+        assert_eq!((flat.top, flat.bottom), (5, 5));
+    }
+
     #[test]
     fn a_barrel_button_counts_once_each_time_it_goes_down() {
         take_button_presses();
@@ -1027,6 +1198,67 @@ pub(crate) mod tests {
         assert!(!eraser_end(901));
         pen_flags(902, FLAG_INVERTED);
         assert!(eraser_end(902));
+    }
+
+    /// A Mac tablet's side button its driver gives as the middle button moves the canvas, as the
+    /// mouse's middle button does, and is no barrel press: it switched to the eraser and back as
+    /// well (#437). Given as the right button, or as no click, it is the barrel as before.
+    #[test]
+    fn a_mac_side_button_given_as_the_middle_button_is_no_barrel_press() {
+        let mut sides = MacSides::default();
+        let mut flags = |event, side, pressed: bool| {
+            let middle = sides.follow(event);
+            mac_side_flags(side, middle, || pressed)
+        };
+        // as the right button (a tablet point in each of its events), or held with no click: the barrel
+        assert_eq!(flags(MacMiddle::Other, true, false), FLAG_BARREL);
+        assert_eq!(flags(MacMiddle::Other, false, false), 0);
+        // as the middle button: its press, its drags, a tablet point of its own between them and
+        // its release are never the barrel
+        for event in [MacMiddle::Down, MacMiddle::Held, MacMiddle::Other, MacMiddle::Held, MacMiddle::Up] {
+            assert_eq!(flags(event, true, false), 0, "{event:?}");
+        }
+        // after it, a side button held is the barrel again
+        assert_eq!(flags(MacMiddle::Other, true, false), FLAG_BARREL);
+        assert_eq!(flags(MacMiddle::Other, false, false), 0);
+        // a tablet point that comes just before its middle click: the system already has it down
+        assert_eq!(flags(MacMiddle::Other, true, true), 0);
+        // the mouse's own middle button (no side button held) is never the barrel either
+        assert_eq!(flags(MacMiddle::Down, false, true), 0);
+        assert_eq!(flags(MacMiddle::Up, false, false), 0);
+        assert_eq!(flags(MacMiddle::Other, true, false), FLAG_BARREL);
+    }
+
+    /// Pressed with a side button given as the middle button, a Mac tablet's pen counts no barrel
+    /// press, so Pen button's action isn't done (#437); given as the right button, it counts once.
+    #[test]
+    fn a_mac_side_button_counts_a_barrel_press_only_off_the_middle_button() {
+        let mut sides = MacSides::default();
+        let mut presses = 0;
+        let mut before = 0;
+        let mut through = |events: &[(MacMiddle, bool)]| {
+            for &(event, side) in events {
+                let middle = sides.follow(event);
+                let now = mac_side_flags(side, middle, || false);
+                presses += usize::from(now & FLAG_BARREL != 0 && before & FLAG_BARREL == 0);
+                before = now;
+            }
+            std::mem::take(&mut presses)
+        };
+        // hovering, the side button given as the middle button pressed, dragged and let go
+        let middle = [
+            (MacMiddle::Other, false),
+            (MacMiddle::Down, true),
+            (MacMiddle::Held, true),
+            (MacMiddle::Held, true),
+            (MacMiddle::Up, false),
+            (MacMiddle::Other, false),
+        ];
+        assert_eq!(through(&middle), 0);
+        // the same as the right button (its events are no middle button's)
+        let right =
+            [(MacMiddle::Other, false), (MacMiddle::Other, true), (MacMiddle::Other, true), (MacMiddle::Other, false)];
+        assert_eq!(through(&right), 1);
     }
 
     #[test]

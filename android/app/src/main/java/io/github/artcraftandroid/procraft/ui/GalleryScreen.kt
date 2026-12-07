@@ -100,7 +100,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -223,6 +222,16 @@ fun GalleryScreen(vm: CanvasViewModel) {
             vm.openStack != null,
         )
         val titleHeight = with(headerDensity) { titleSize.height.toDp() }
+        // a cutout over the title or the buttons (a camera's, on an upright phone): the title row and all
+        // under it go down below it, the menus hanging from the row with it
+        val cutouts = rememberCutouts(LocalClearance.current)
+        val headerDrop = galleryHeaderDrop(
+            cutouts,
+            if (vm.openStack != null && !selecting) 60f else 32f,
+            minOf(with(headerDensity) { titleSize.width.toDp().value } * fit.titleScale, fit.titleRoom),
+            fit.capsuleLeft,
+            fit.capsuleWidth,
+        ).dp
         // the middle of More in the title row, for its list to hang from
         val moreCentre = fit.capsuleLeft.dp + fit.buttons.takeWhile { it.action != GalleryAction.MORE }.sumOf { it.width.toDouble() }.toFloat().dp +
             (fit.buttons.firstOrNull { it.action == GalleryAction.MORE }?.width ?: 0f).dp / 2
@@ -243,7 +252,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     onStack = vm::dropOnto,
                     onFiles = vm::importFiles,
                 ),
-            ),
+            ).padding(top = headerDrop),
         ) {
             if (selecting) {
                 val pick = picked()
@@ -333,6 +342,8 @@ fun GalleryScreen(vm: CanvasViewModel) {
                         state = grid,
                         columns = GridCells.Fixed(columns),
                         contentPadding = PaddingValues(bottom = 24.dp),
+                        flingBehavior = rememberScrollFling(),
+                        overscrollEffect = rememberScrollEdges(),
                     ) {
                         items(entries, key = { it.dir.name }) { entry ->
                             if (entry is io.github.artcraftandroid.procraft.gallery.Stack) {
@@ -581,12 +592,14 @@ fun GalleryScreen(vm: CanvasViewModel) {
         }
 
         if (newCanvas) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { newCanvas = false } })
+        // its Clipboard row follows the system's clipboard while it is open
+        LaunchedEffect(newCanvas) { vm.newCanvasListShown(newCanvas) }
         // hangs from the + button, 2 dp from the screen's edge, and grows out of its arrow
         val newLeft = maxWidth - 2.dp - NewCanvasWidth
         val newArrow = maxWidth - 49.dp - newLeft
         MenuPresence(newCanvas, androidx.compose.ui.graphics.TransformOrigin(newArrow / NewCanvasWidth, 0f)) { look ->
             NewCanvasPanel(
-                Modifier.offset(x = newLeft, y = 56.5.dp).then(look), arrowX = newArrow, presets = vm.canvasPresets,
+                Modifier.offset(x = newLeft, y = 56.5.dp + headerDrop).then(look), arrowX = newArrow, presets = vm.canvasPresets,
                 // Custom Canvas opens over the list, which is still there when it closes
                 onCustom = { vm.openCustomCanvas() },
                 onEdit = { vm.openCustomCanvas(it) },
@@ -599,6 +612,11 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 onKind = { kind, w, h ->
                     newCanvas = false
                     vm.newArtwork(w, h, kind.key)
+                },
+                clipboard = vm.clipboardPicture,
+                onClipboard = {
+                    newCanvas = false
+                    vm.newFromClipboard()
                 },
             ) { w, h ->
                 newCanvas = false
@@ -655,7 +673,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     }
                 }
             }
-            MoreOptions(Modifier.offset(x = place.left, y = 60.dp).then(look), place.arrowX, rows)
+            MoreOptions(Modifier.offset(x = place.left, y = 60.dp + headerDrop).then(look), place.arrowX, rows)
         }
         // Share's formats: beside a swiped artwork's Share, or under Select's
         var shown by remember { mutableStateOf<GalleryShare?>(null) }
@@ -666,7 +684,9 @@ fun GalleryScreen(vm: CanvasViewModel) {
             val from = share.from?.let { r -> androidx.compose.ui.geometry.Rect(r.left / density, r.top / density, r.right / density, r.bottom / density) }
             val place = formatsPlace(from, maxWidth, maxHeight, shareCentre)
             MenuPresence(sharing != null, place.origin) { look ->
-                ImageFormats(Modifier.offset(x = place.left, y = place.top).then(look), place.side, place.arrowAt) { format ->
+                // (under Select's Share, down with the title row; beside a swiped artwork, where it is)
+                val down = if (from == null) headerDrop else 0.dp
+                ImageFormats(Modifier.offset(x = place.left, y = place.top + down).then(look), place.side, place.arrowAt) { format ->
                     sharing = null
                     swiped = null
                     val animated = CanvasViewModel.Animated.entries.firstOrNull { it.title == format }
@@ -678,7 +698,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     } else {
                         // with the export card; a failure is told, a cancel shares nothing
                         vm.viewModelScope.launch {
-                            vm.shareFromGallery(share.artworks, format)?.let { (files, mime) -> runCatching { shareFiles(context, files, mime) } }
+                            vm.shareFromGallery(share.artworks, format)?.let { (files, mime) -> offerToShare(vm, context, files, mime) }
                         }
                     }
                 }
@@ -688,7 +708,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
             val share = pdfFor ?: return@PdfQualityAlert
             pdfFor = null
             vm.viewModelScope.launch {
-                vm.shareFromGallery(share.artworks, "PDF", quality.jpeg, share.group)?.let { (files, mime) -> runCatching { shareFiles(context, files, mime) } }
+                vm.shareFromGallery(share.artworks, "PDF", quality.jpeg, share.group)?.let { (files, mime) -> offerToShare(vm, context, files, mime) }
             }
         }
         opening?.let { o ->
@@ -776,6 +796,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                         }
                     }
                 },
+                onShareLog = { shareLog(context, vm.viewModelScope) { vm.message = LOG_NOT_READY } },
             ) { about = false }
         }
         RecoveryProgress(recovery, recovered)
@@ -820,13 +841,18 @@ fun GalleryScreen(vm: CanvasViewModel) {
         },
     )
     // an artwork whose opening closed the app last time: opened again only when asked to (it can
-    // be shared, duplicated or deleted from the gallery meanwhile)
+    // be shared, duplicated or deleted from the gallery meanwhile); its log (that run's, kept for
+    // it) shared from here, with no canvas to open for Help's
     Alert(
         vm.openingEndedApp,
-        title = { "This artwork closed the app" },
-        message = { "ProCraft closed while this artwork was opening last time, perhaps for want of memory. Closing other apps first may help." },
+        title = { io.github.artcraftandroid.procraft.core.openingEndedAppTitle() },
+        // how that run ended, where Android kept it: short of memory, a crash (the log asked for), or
+        // not known (the log asked for too)
+        message = { o -> io.github.artcraftandroid.procraft.core.openingEndedAppSaidAfter(o.end) },
         action = "Open Anyway",
         destructive = false,
+        extra = "Share Log",
+        onExtra = { shareLog(context, vm.viewModelScope) { vm.message = LOG_NOT_READY } },
         onCancel = { vm.openingEndedApp = null },
         onAction = { o ->
             vm.openingEndedApp = null
@@ -1604,8 +1630,10 @@ private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playin
     var controls by remember { mutableStateOf(false) }
     val a = list.getOrNull(index) ?: return onClose()
     BackHandler(onBack = onClose)
+    // the screen's pixels Preview fills
+    var box by remember { mutableStateOf(IntSize.Zero) }
     Box(
-        Modifier.fillMaxSize().background(Color.Black).pointerInput(list) {
+        Modifier.fillMaxSize().background(Color.Black).onSizeChanged { box = it }.pointerInput(list) {
             var moved = 0f
             detectHorizontalDragGestures(
                 onDragStart = { moved = 0f },
@@ -1621,6 +1649,12 @@ private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playin
     ) {
         val image by produceState<ImageBitmap?>(null, a.dir.path, version) {
             value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
+        }
+        // the artwork itself, as large as it shows: drawn whole on a thread of its own (the
+        // thumbnail, 512 pixels, enlarged till then)
+        val sharp by produceState<ImageBitmap?>(null, a.dir.path, version, box) {
+            value = null
+            if (box.width > 0 && box.height > 0) value = withContext(Dispatchers.Default) { previewPicture(a, box) }
         }
         // an animated artwork plays as its settings say, its thumbnail showing until its frames are read
         val side = androidx.compose.ui.platform.LocalConfiguration.current.let { with(androidx.compose.ui.platform.LocalDensity.current) { maxOf(it.screenWidthDp, it.screenHeightDp).dp.roundToPx() } }
@@ -1643,7 +1677,8 @@ private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playin
                 step = next.step
             }
         }
-        (frame ?: image)?.let { ThumbnailImage(it, a.name, ContentScale.Fit) }
+        // (the thumbnail enlarged smoothly while the artwork is drawn, not in squares)
+        (frame ?: sharp ?: image)?.let { ThumbnailImage(it, a.name, ContentScale.Fit, smooth = it === image && previewLoads(a, box)) }
         androidx.compose.animation.AnimatedVisibility(controls, Modifier.fillMaxSize(), enter = androidx.compose.animation.fadeIn(), exit = androidx.compose.animation.fadeOut()) {
             Box(Modifier.fillMaxSize()) {
                 // a light disc with a black cross, 41 in from the top right
@@ -1660,6 +1695,32 @@ private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playin
             }
         }
     }
+}
+
+/** The gallery thumbnail's longest side (the shared core's project.rs): an artwork shown no larger has its thumbnail to show. */
+private const val THUMBNAIL_SIDE = 512u
+
+/** The longest side [a] is drawn at for Preview filling [box] (pixels), turned as it shows. */
+private fun previewSide(a: Artwork, box: IntSize): UInt {
+    val (w, h) = if (a.turns % 2 != 0) a.height to a.width else a.width to a.height
+    return io.github.artcraftandroid.procraft.core.previewSide(w.coerceAtLeast(1).toUInt(), h.coerceAtLeast(1).toUInt(), box.width.toUInt(), box.height.toUInt())
+}
+
+/** Whether Preview would draw [a] whole for [box]: it shows larger than its thumbnail. */
+private fun previewLoads(a: Artwork, box: IntSize): Boolean = box.width > 0 && box.height > 0 && previewSide(a, box) > THUMBNAIL_SIDE
+
+/**
+ * [a] as Preview shows it filling [box] (pixels): the whole picture at a pixel of its own a screen
+ * pixel, as its thumbnail is made (the shared core's `artwork_preview_png`), never larger than the
+ * screen. None where its thumbnail shows as much, it plays, opening it ended the app before (it
+ * isn't opened again unasked), or it can't be drawn. Slow: the artwork is opened whole, then let go.
+ */
+private fun previewPicture(a: Artwork, box: IntSize): ImageBitmap? {
+    val dir = a.dir.path
+    if (!previewLoads(a, box)) return null
+    if (io.github.artcraftandroid.procraft.core.artworkPlays(dir) || io.github.artcraftandroid.procraft.core.openingEndedApp(dir)) return null
+    val png = io.github.artcraftandroid.procraft.core.artworkPreviewPng(dir, previewSide(a, box)) ?: return null
+    return BitmapFactory.decodeByteArray(png, 0, png.size)?.asImageBitmap()
 }
 
 /** An artwork's frames as read for Preview, and how they play. */
@@ -1741,13 +1802,13 @@ private fun PreviewArrow(left: Boolean, modifier: Modifier, onClick: () -> Unit)
 private fun thumbnailFilter(image: ImageBitmap, shown: Float, density: Float) =
     if (shown >= image.width * density * 0.999f) FilterQuality.None else FilterQuality.Low
 
-/** An artwork's thumbnail fitted in its box (or filling it, by [scale]), filtered by [thumbnailFilter]. */
+/** An artwork's thumbnail fitted in its box (or filling it, by [scale]), filtered by [thumbnailFilter] (or [smooth]ly). */
 @Composable
-private fun ThumbnailImage(image: ImageBitmap, name: String, scale: ContentScale) {
+private fun ThumbnailImage(image: ImageBitmap, name: String, scale: ContentScale, smooth: Boolean = false) {
     val density = LocalDensity.current.density
     var shown by remember { mutableFloatStateOf(0f) }
     // made again when the filter changes (Image(bitmap) keeps its first)
-    val filter = thumbnailFilter(image, shown, density)
+    val filter = if (smooth) FilterQuality.Low else thumbnailFilter(image, shown, density)
     val painter = remember(image, filter) { androidx.compose.ui.graphics.painter.BitmapPainter(image, filterQuality = filter) }
     Image(
         painter,
@@ -1823,9 +1884,10 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
 }
 
 /**
- * The new-canvas list: the screen's size first, then the presets, each with its colour profile and
- * size; a preset row swiped left shows Edit and Delete. Under them, a row for each kind of artwork a
- * plugin on makes, the screen's size.
+ * The new-canvas list: the screen's size first, and under it, while the system's clipboard holds a
+ * picture, Clipboard (an artwork of that picture, its size); then the presets, each with its colour
+ * profile and size; a preset row swiped left shows Edit and Delete. Under them, a row for each kind
+ * of artwork a plugin on makes, the screen's size.
  */
 @Composable
 private fun NewCanvasPanel(
@@ -1838,6 +1900,8 @@ private fun NewCanvasPanel(
     onPick: (CanvasPreset) -> Unit,
     kinds: List<io.github.artcraftandroid.procraft.core.PluginKind> = emptyList(),
     onKind: (io.github.artcraftandroid.procraft.core.PluginKind, Int, Int) -> Unit = { _, _, _ -> },
+    clipboard: io.github.artcraftandroid.procraft.canvas.CanvasViewModel.ClipboardPicture? = null,
+    onClipboard: () -> Unit = {},
     onScreenSize: (Int, Int) -> Unit,
 ) {
     // the screen as it is turned now (2560 x 1600 in landscape, 1600 x 2560 upright)
@@ -1872,10 +1936,18 @@ private fun NewCanvasPanel(
             }
         }
         PresetRow("Screen Size", "$sw × ${sh}px", CanvasPreset.P3, Modifier.padding(horizontal = 9.dp).height(38.dp).clip(CircleShape).background(Pc.LightRowStrong)) { onScreenSize(sw, sh) }
+        // 1 under it, as tall: the picture on the clipboard, its size and profile
+        if (clipboard != null) {
+            PresetRow(
+                "Clipboard", "${clipboard.width} × ${clipboard.height}px", if (clipboard.p3) CanvasPreset.P3 else CanvasPreset.SRGB,
+                Modifier.padding(start = 9.dp, end = 9.dp, top = 1.dp).height(38.dp).clip(CircleShape).background(Pc.LightRowStrong),
+                onClipboard,
+            )
+        }
         // the presets scroll past 376 tall
         Column(
             Modifier.padding(start = 9.dp, end = 9.dp, top = 9.5.dp, bottom = if (kinds.isEmpty()) 30.dp else 0.dp).heightIn(max = 376.dp).clip(RoundedCornerShape(24.dp)).background(Pc.LightRow)
-                .verticalScroll(rememberScrollState()),
+                .kineticVerticalScroll(rememberScrollState()),
         ) {
             presets.forEachIndexed { i, p ->
                 if (i > 0) Box(Modifier.padding(start = 16.dp).fillMaxWidth().height(1.dp).background(Pc.LightSeparator))
@@ -1977,10 +2049,11 @@ private fun Chip(text: String, modifier: Modifier = Modifier) {
 
 /**
  * What the app is, over the gallery (blurred and dimmed under it): its icon 300 across, its name,
- * its version; a round button at the top right closes it, as back does.
+ * its version; a round button at the top right closes it, as back does. The version held shares the
+ * app's log ([onShareLog]): the gallery's way to it with no canvas open, and nothing added to see.
  */
 @Composable
-private fun AboutApp(onRecover: () -> Unit, onClose: () -> Unit) {
+private fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
     val context = androidx.compose.ui.platform.LocalContext.current
     val version = remember {
@@ -2000,7 +2073,13 @@ private fun AboutApp(onRecover: () -> Unit, onClose: () -> Unit) {
                 )
             }
             Text("ProCraft", color = Color.White, fontSize = 64.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(top = 12.dp))
-            Text(version, color = AboutInk, fontSize = 13.sp, maxLines = 1, modifier = Modifier.padding(top = 14.dp))
+            Text(
+                version,
+                color = AboutInk,
+                fontSize = 13.sp,
+                maxLines = 1,
+                modifier = Modifier.padding(top = 14.dp).pointerInput(Unit) { detectTapGestures(onLongPress = { onShareLog() }) },
+            )
         }
         Box(
             Modifier.align(Alignment.TopCenter).padding(top = AboutButtonTop).size(220.dp, 38.dp).clip(RoundedCornerShape(8.dp))

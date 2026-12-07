@@ -3,7 +3,6 @@
 
 use procraft_engine::geom::IRect;
 use procraft_engine::mesh::Mesh;
-use wgpu::util::DeviceExt;
 
 use crate::lighting::{CUBE_LEVELS, Lighting};
 use crate::{Gpu, GpuError, SelectionLook, SurroundGrid, read_texture};
@@ -18,8 +17,9 @@ const STROKE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SEEN: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// What coverage carried onto a texture is read back from.
 const COVERAGE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-/// Each screen pixel's distance to the nearest surface (on a GPU that can't draw into floats, a
-/// float's bytes in 8 bits a channel: see `project.wgsl`).
+/// Each screen pixel's distance to the nearest surface (on a GPU that can't draw into floats, or
+/// reads what it draws into them back as nothing, a float's bytes in 8 bits a channel: see
+/// `project.wgsl` and [`distance_format`]).
 const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// How far the distances start: none nearer than this.
 const FAR: f32 = 1e30;
@@ -64,8 +64,7 @@ pub fn material_source(gpu: &Gpu, side: u32, pixels: &[u8]) -> Option<wgpu::Text
 
 /// `side` square grey `pixels` as a texture.
 fn grey_view(gpu: &Gpu, side: u32, pixels: &[u8]) -> wgpu::TextureView {
-    let texture = gpu.device.create_texture_with_data(
-        &gpu.queue,
+    let texture = gpu.texture_with_data(
         &wgpu::TextureDescriptor {
             label: Some("material source"),
             size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
@@ -76,7 +75,6 @@ fn grey_view(gpu: &Gpu, side: u32, pixels: &[u8]) -> wgpu::TextureView {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         },
-        wgpu::util::TextureDataOrder::LayerMajor,
         pixels,
     );
     texture.create_view(&wgpu::TextureViewDescriptor::default())
@@ -542,6 +540,15 @@ impl StudioDraw {
     }
 }
 
+/// What the distances to the nearest surface are kept in on `gpu`: floats where it draws into them
+/// and reads them back as drawn, else 8 bits a channel holding a float's bytes. (On OpenGL ES
+/// without filtering for 32-bit floats, as a PowerVR Rogue GE8320's, the floats read as nothing:
+/// every surface would seem behind something nearer, and a stroke lay nothing. See
+/// `float_reads.rs`.)
+fn distance_format(gpu: &Gpu) -> wgpu::TextureFormat {
+    if gpu.draws(DISTANCE) && gpu.reads_floats_back(DISTANCE) { DISTANCE } else { wgpu::TextureFormat::Rgba8Unorm }
+}
+
 /// What carrying strokes onto the model takes: its pipelines, and the nearest surface's distance
 /// for each screen pixel (with a depth buffer to find it), the screen's size.
 struct Projector {
@@ -674,9 +681,8 @@ impl MeshView {
             ],
         });
         // nothing painted in a channel: the material's own value shows
-        let blank = device
-            .create_texture_with_data(
-                &gpu.queue,
+        let blank = gpu
+            .texture_with_data(
                 &wgpu::TextureDescriptor {
                     label: Some("mesh blank map"),
                     size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -687,7 +693,6 @@ impl MeshView {
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 },
-                wgpu::util::TextureDataOrder::LayerMajor,
                 &[0, 0, 0, 0],
             )
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -855,7 +860,7 @@ impl MeshView {
     /// textures' own colours (for a thumbnail). Waits for the GPU.
     pub fn picture(&mut self, gpu: &Gpu, width: u32, height: u32, clear: [f64; 4]) -> Result<Vec<u8>, GpuError> {
         let (width, height) = (width.max(1), height.max(1));
-        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let target = gpu.texture(&wgpu::TextureDescriptor {
             label: Some("model picture"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -929,7 +934,7 @@ impl MeshView {
         }
         // its own texture, made the first time and shown from now on in place of any other
         let texture = p.texture.get_or_insert_with(|| {
-            gpu.device.create_texture(&wgpu::TextureDescriptor {
+            gpu.texture(&wgpu::TextureDescriptor {
                 label: Some("mesh albedo"),
                 size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
                 mip_level_count: 1,
@@ -943,7 +948,7 @@ impl MeshView {
         p.views[0] = texture.create_view(&wgpu::TextureViewDescriptor::default());
         p.mips = None;
         p.bind = part_bind(&gpu.device, &self.part_layout, &self.sampler, &p.views, &p.uniform);
-        gpu.queue.write_texture(
+        gpu.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
@@ -986,8 +991,7 @@ impl MeshView {
         };
         let texture =
             map.filter(|(side, rgba)| *side > 0 && rgba.len() == (*side as usize).pow(2) * 4).map(|(side, rgba)| {
-                gpu.device.create_texture_with_data(
-                    &gpu.queue,
+                gpu.texture_with_data(
                     &wgpu::TextureDescriptor {
                         label: Some("mesh surface map"),
                         size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
@@ -998,7 +1002,6 @@ impl MeshView {
                         usage: wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
                     },
-                    wgpu::util::TextureDataOrder::LayerMajor,
                     rgba,
                 )
             });
@@ -1030,7 +1033,7 @@ impl MeshView {
         let Some(p) = self.parts.get_mut(part) else { return };
         if p.mips.is_none() {
             let levels = u32::BITS - side.max(1).leading_zeros();
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let texture = gpu.texture(&wgpu::TextureDescriptor {
                 label: Some("albedo levels"),
                 size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
                 mip_level_count: levels,
@@ -1369,7 +1372,7 @@ impl MeshView {
         let at = if let Some(i) = found {
             i
         } else {
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let texture = gpu.texture(&wgpu::TextureDescriptor {
                 label: Some("mesh depth"),
                 size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1,
@@ -1777,7 +1780,7 @@ impl MeshView {
         for i in 0..self.parts.len() {
             hiding.extend(self.shown_ranges(i).into_iter().flat_map(|r| without(r, &painted)));
         }
-        let depth = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let depth = gpu.texture(&wgpu::TextureDescriptor {
             label: Some("seen depth"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -1886,7 +1889,7 @@ impl MeshView {
         let (width, height) = (width.max(1), height.max(1));
         let side = self.texture_size;
         let make = |label, format, usage, w, h| {
-            gpu.device.create_texture(&wgpu::TextureDescriptor {
+            gpu.texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 mip_level_count: 1,
@@ -1899,7 +1902,7 @@ impl MeshView {
         };
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let source = make("screen coverage", wgpu::TextureFormat::R8Unorm, usage, width, height);
-        gpu.queue.write_texture(
+        gpu.write_texture(
             source.as_image_copy(),
             coverage,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width), rows_per_image: None },
@@ -1956,7 +1959,7 @@ impl MeshView {
         let stale = projector.screen.as_ref().is_none_or(|(t, _, _)| t.width() != width || t.height() != height);
         if stale {
             let make = |label, format, usage| {
-                gpu.device.create_texture(&wgpu::TextureDescriptor {
+                gpu.texture(&wgpu::TextureDescriptor {
                     label: Some(label),
                     size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                     mip_level_count: 1,
@@ -2210,6 +2213,14 @@ impl MeshView {
         pass.draw(0..3, 0..1);
     }
 
+    /// Whether strokes carried onto the model find the nearest surface in floats (else in a
+    /// float's bytes, 8 bits a channel: see [`distance_format`]); none before the first is
+    /// carried. For tests.
+    #[doc(hidden)]
+    pub fn finds_distances_in_floats(&self) -> Option<bool> {
+        self.projector.as_ref().map(|p| p.distance_format == DISTANCE)
+    }
+
     /// Where `stroke` (a stroke as carried into a part's texture: the texture's size) holds
     /// anything within `reach`: rectangles of whole tiles (a 32nd of the side, 8 texels at least),
     /// each tile reached in one of them; none reached, none. Waits for the GPU to tell; none if it
@@ -2301,7 +2312,7 @@ impl MeshView {
         let side = self.texture_size;
         let projector = self.projector.as_mut()?;
         if projector.grain.is_none() {
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let texture = gpu.texture(&wgpu::TextureDescriptor {
                 label: Some("stroke grain"),
                 size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: gpu.array_layers_least() },
                 mip_level_count: 1,
@@ -2410,7 +2421,7 @@ impl MeshView {
         let side = self.texture_size;
         let projector = self.projector.get_or_insert_with(|| Projector::new(gpu));
         let make_square = |label, format| {
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let texture = gpu.texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
                 mip_level_count: 1,
@@ -2663,7 +2674,7 @@ impl FootprintMarks {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let marks = device.create_texture(&wgpu::TextureDescriptor {
+        let marks = gpu.texture(&wgpu::TextureDescriptor {
             label: Some("stroke footprint marks"),
             size: wgpu::Extent3d { width: FOOTPRINT_TILES, height: FOOTPRINT_TILES, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -2944,8 +2955,7 @@ impl Projector {
                 texture_entry(3),
             ],
         });
-        let everywhere = device.create_texture_with_data(
-            &gpu.queue,
+        let everywhere = gpu.texture_with_data(
             &wgpu::TextureDescriptor {
                 label: Some("reach everywhere"),
                 size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -2956,7 +2966,6 @@ impl Projector {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
-            wgpu::util::TextureDataOrder::LayerMajor,
             &[255],
         );
         let everywhere = everywhere.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2977,7 +2986,7 @@ impl Projector {
         });
         // floats where the GPU draws into them, else 8 bits a channel (see STROKE and DISTANCE)
         let stroke_format = if gpu.draws_half_floats() { STROKE } else { wgpu::TextureFormat::Rgba8Unorm };
-        let distance_format = if gpu.draws(DISTANCE) { DISTANCE } else { wgpu::TextureFormat::Rgba8Unorm };
+        let distance_format = distance_format(gpu);
         let bytes = if distance_format == DISTANCE { 0.0 } else { 1.0 };
         let halved = if stroke_format == STROKE { 0.0 } else { 1.0 };
         let distances = [("DISTANCE_BYTES", bytes)];

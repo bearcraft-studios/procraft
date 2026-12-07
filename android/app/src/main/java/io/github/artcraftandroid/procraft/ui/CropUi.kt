@@ -40,6 +40,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
@@ -77,8 +78,10 @@ private val Muted = Color(0xFF8E8E93)
 
 /**
  * Crop and Resize: the canvas, fitted inside a margin, with a frame over it in quarters whose
- * corners and sides are dragged to change what is kept (inside it, to move it); the header with
- * Cancel, Settings, Reset and Done.
+ * corners and sides are dragged to change what is kept (inside it, to move it: the canvas's
+ * touches do it, two fingers moving the canvas with the frame on it); outside the frame darkened,
+ * and the frame past the canvas in the background's colour; the header with Cancel, Settings,
+ * Reset and Done.
  */
 @Composable
 fun BoxScope.CropOverlay(vm: CanvasViewModel) {
@@ -92,23 +95,22 @@ fun BoxScope.CropOverlay(vm: CanvasViewModel) {
             vm.canvasToWindow(Offset(c.x + d.x * k - d.y * s, c.y + d.x * s + d.y * k))
         }
     }
-    Canvas(
-        Modifier.fillMaxSize().pointerInput(Unit) {
-            // the core takes the part pressed and follows the drag (snapping, a locked aspect)
-            awaitEachGesture {
-                val down = awaitFirstDown()
-                vm.cropPress(down.position)
-                down.consume()
-                while (true) {
-                    val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                    if (!c.pressed) break
-                    c.consume()
-                    vm.cropDrag(c.position)
+    // (the canvas's touches work the frame: nothing here takes them)
+    Canvas(Modifier.fillMaxSize()) {
+        // the frame past the canvas in the background's colour, and outside the frame darkened
+        fun fill(parts: List<List<Float>>, colour: Int) {
+            for (part in parts) {
+                if (part.size < 6) continue
+                val path = Path().apply {
+                    moveTo(part[0], part[1])
+                    for (i in 1 until part.size / 2) lineTo(part[2 * i], part[2 * i + 1])
+                    close()
                 }
-                vm.cropRelease()
+                drawPath(path, Color(colour))
             }
-        },
-    ) {
+        }
+        fill(vm.cropSurround, vm.cropSurroundColour)
+        fill(vm.cropVeil, vm.cropVeilColour)
         val cs = corners(rect)
         // quarters
         for (i in 1..3) {
@@ -134,6 +136,17 @@ fun BoxScope.CropOverlay(vm: CanvasViewModel) {
             drawLine(Mark, p, p + toPrev * arm, w, StrokeCap.Butt)
             val m = (p + next) / 2f
             drawLine(Mark, m - toNext * arm, m + toNext * arm, w, StrokeCap.Butt)
+        }
+        // while dragged with snapping on: the lines it lies on, across the canvas, fading out past it
+        val snaps = vm.cropSnapLines
+        for (i in 0 until snaps.size / 4) {
+            val a = Offset(snaps[4 * i], snaps[4 * i + 1])
+            val b = Offset(snaps[4 * i + 2], snaps[4 * i + 3])
+            drawLine(SnapGuide, a, b, 1.dp.toPx())
+            val past = (b - a).let { it / it.getDistance().coerceAtLeast(1f) } * vm.cropSnapFade
+            for ((end, out) in listOf(a to a - past, b to b + past)) {
+                drawLine(Brush.linearGradient(listOf(SnapGuide, SnapGuide.copy(alpha = 0f)), end, out), end, out, 1.dp.toPx())
+            }
         }
     }
     SizeReadout(vm)

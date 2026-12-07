@@ -22,6 +22,15 @@ impl State {
         self.wide_colour_allowed && (self.doc.profile.is_p3() || self.doc.icc.is_some())
     }
 
+    /// How far a screen `density` pixels a point is zoomed in (window pixels to a canvas pixel)
+    /// before each canvas pixel shows as a square of its own colour (see [`Target::crisp_from`]):
+    /// from 100% at that density, or never while a plugin on the smoothing hook shows the canvas
+    /// smoothed however far it is zoomed in. Only what the screens show goes by it: the canvas,
+    /// and all that is read, saved, exported or picked from it, stays as it is.
+    pub(crate) fn crisp_from(&self, density: f32) -> f32 {
+        if self.plugin_smooth { f32::INFINITY } else { density }
+    }
+
     /// Draws the whole canvas fitted and centred on black into `view` (`format`, `size` pixels,
     /// its colours shown in `screen`): Project canvas, on a second display.
     pub(crate) fn draw_fitted(
@@ -31,6 +40,8 @@ impl State {
         size: (u32, u32),
         screen: Profile,
     ) {
+        // the second display's own density isn't known: crisp once a pixel covers more
+        let crisp_from = self.crisp_from(1.0);
         let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) else { return };
         let to_screen = procraft_engine::view::View::fit((self.doc.width(), self.doc.height()), size).to_screen();
         let convert = colours_to(self.doc.profile, screen);
@@ -55,9 +66,9 @@ impl State {
                 backdrop: None,
                 convert,
                 lut,
-                // the second display's own density isn't known: crisp once a pixel covers more
-                crisp_from: 1.0,
+                crisp_from,
                 look: None,
+                traced: false,
             }),
         );
     }
@@ -104,6 +115,7 @@ impl State {
         // and when it ends: a frame that took long (a weak GPU's, a third of a second) still counts
         // as one being drawn, so a read beside the frames keeps leaving them what they lay
         self.frame_drawn_at = Some(Instant::now());
+        self.frame_thread = Some(std::thread::current().id());
     }
 
     fn lay_frame(
@@ -149,11 +161,16 @@ impl State {
         };
         // (a model or the drawing pad as a sphere shows the canvas as its layers are)
         let flat = !self.scene_shown() && self.sphere.is_none();
+        let crisp_from = self.crisp_from(self.display_scale);
         if let Some(canvas) = self.canvas.as_mut() {
             canvas.set_fill_preview(fill_preview.filter(|_| flat));
+            // the line where the selection fades out, while its feathering is dragged
+            canvas.set_selection_edge(self.feather_edge && self.selection.is_some() && self.transform.is_none());
         }
         // while a transform is open the selection shows no bands: its box shows what moves
         let banded = self.transform.is_none();
+        // what filter layers run, before they are drawn
+        self.give_layer_filters();
         // a model is drawn in place of the flat canvas, and the drawing pad may be a sphere
         if self.scene_shown() {
             let convert = colours_to(self.doc.profile, screen);
@@ -175,6 +192,8 @@ impl State {
         {
             // the paper the plugins give, which a canvas made since hasn't taken yet
             canvas.set_paper(gpu, self.plugin_paper.as_ref());
+            // and how much they dim the layers but the current one, likewise
+            canvas.set_dim_others(self.plugin_dim);
             // and the picture round it, likewise
             crate::surround::put_on(canvas, gpu, self.surround_picture.as_deref());
             let s = self.display_scale;
@@ -194,6 +213,7 @@ impl State {
                 regions: &self.backdrops,
                 windows: &self.backdrop_windows,
                 sigma: BACKDROP_SIGMA_PT * s,
+                window_sigma: crate::WINDOW_SIGMA_PT * s,
             });
             // a dropped colour's fill spreading in: the canvas as it was over it, but for a hole
             match self.reveal.as_mut().map(|r| r.hole_at(Instant::now())) {
@@ -221,17 +241,24 @@ impl State {
                     backdrop,
                     convert,
                     lut,
-                    crisp_from: self.display_scale,
+                    crisp_from,
                     look: shown_look,
+                    traced: true,
                 }),
             );
             // caches still being remade: another frame soon, and the artwork isn't shown yet
             let busy = canvas.busy();
-            if canvas.wants_render() {
+            let packing = canvas.packing();
+            if canvas.wants_frame() {
                 self.needs_frame = true;
             } else if animating {
                 self.frame_due = Some(self.stripes_due());
             }
+            // the history's older steps being packed off the GPU by a thread of their own: looked
+            // at again in a while (see `State::look_at_packing`), not by a frame each refresh,
+            // which shows nothing new (frames drawn back to back while it worked, on a tablet
+            // whose system doesn't tell its refreshes, warmed it for nothing)
+            self.pack_look = packing.then(|| Instant::now() + PACK_LOOK_EVERY);
             // counted only when the canvas was drawn, so a first frame means the artwork shows (and
             // its opening didn't end the app)
             if !busy {
@@ -248,7 +275,24 @@ impl State {
         let at_once = self.scene_shown() || self.sphere.is_some();
         self.take_lapse_picture(at_once);
     }
+
+    /// Looks at the history being packed off the GPU (see [`procraft_gpu::Canvas::pack_more`]):
+    /// a lot its thread is done with is taken in and the next started, nothing drawn; looked at
+    /// again in [`PACK_LOOK_EVERY`] while one is still being packed. (The desktop's own loop draws
+    /// a frame then instead: see `CanvasSession::draw`.)
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn look_at_packing(&mut self) {
+        let packing = match (self.canvas.as_mut(), self.gpu.as_ref()) {
+            (Some(canvas), Some(gpu)) => canvas.pack_more(gpu),
+            _ => false,
+        };
+        self.pack_look = packing.then(|| Instant::now() + PACK_LOOK_EVERY);
+    }
 }
+
+/// How often the history being packed off the GPU is looked at (see [`State::look_at_packing`]):
+/// a lot takes its thread tens of milliseconds, a tablet's a few hundred.
+pub(crate) const PACK_LOOK_EVERY: Duration = Duration::from_millis(25);
 
 /// The least time between the beginnings of two frames for a screen showing at most `hertz` frames
 /// a second: a tenth under its period, so a frame is ready for every refresh as frames drift
@@ -336,13 +380,21 @@ pub(crate) fn configure_with(
         config.color_space = wgpu::SurfaceColorSpace::DisplayP3;
     }
     config.desired_maximum_frame_latency = FRAME_LATENCY;
-    // a configure the GPU refuses (it couldn't come idle in time, as while an artwork opens) leaves
-    // the surface unconfigured: none, so the next frame tries again (else it stayed blank)
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    surface.configure(&gpu.device, &config);
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        log::warn!("the surface couldn't be configured yet: {e}");
-        return None;
+    // a configure the GPU refuses (it couldn't come idle, other work sent meanwhile, as while an
+    // artwork opens) is tried again at once, a few times; still refused, it leaves the surface
+    // unconfigured: none, so the next frame tries again (else it stayed blank)
+    let tried = configure_tries(|| {
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        surface.configure(&gpu.device, &config);
+        pollster::block_on(scope.pop()).map(|e| e.to_string())
+    });
+    match tried {
+        Err((tries, e)) => {
+            log::warn!("the surface couldn't be configured yet (tried {tries} times): {e}");
+            return None;
+        }
+        Ok(tries) if tries > 1 => log::info!("the surface configured in {tries} tries (the GPU was busy)"),
+        Ok(_) => {}
     }
     log::info!(
         "surface {}×{} {:?} {:?} {:?}",
@@ -355,9 +407,74 @@ pub(crate) fn configure_with(
     Some(config)
 }
 
+/// The most times a configure is tried at once while the GPU refuses it for not coming idle (see
+/// [`configure_tries`]).
+const CONFIGURE_TRIES: u32 = 4;
+
+/// How long after a configure refused so the next try comes.
+const CONFIGURE_AGAIN_AFTER: Duration = Duration::from_millis(2);
+
+/// What wgpu's error says where a configure was refused for the GPU not coming idle: another
+/// thread's work was sent while it waited for the GPU's.
+const NOT_IDLE: &str = "come idle";
+
+/// Tries `configure` (a configure of the window's surface, giving its error, if any) until it
+/// works: again at once, [`CONFIGURE_AGAIN_AFTER`] apart and [`CONFIGURE_TRIES`] times at most,
+/// while the GPU refuses it for not coming idle (another thread's work sent meanwhile, as an
+/// artwork opens: a tablet's took four frames' tries, 127 ms, before the canvas showed); any other
+/// error at once. How many tries it took, or how many were made and the last error.
+fn configure_tries(mut configure: impl FnMut() -> Option<String>) -> Result<u32, (u32, String)> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let Some(e) = configure() else { return Ok(tries) };
+        if tries >= CONFIGURE_TRIES || !e.contains(NOT_IDLE) {
+            return Err((tries, e));
+        }
+        std::thread::sleep(CONFIGURE_AGAIN_AFTER);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use procraft_gpu::wgpu::PresentMode;
+
+    /// As a Galaxy Tab S10 Ultra's log had it: a configure refused for the GPU not coming idle
+    /// (another thread's work sent meanwhile) is tried again at once, and the canvas shows as soon
+    /// as one works, not frames later; refused every time, it gives up after a few tries, a few
+    /// milliseconds in all (the next frame tries again); any other error isn't tried again.
+    #[test]
+    fn a_configure_refused_while_the_gpu_is_busy_is_tried_again_at_once() {
+        let busy = "Validation Error\n\nCaused by:\n  In Surface::configure\n    Failed to wait for GPU to come \
+                    idle before reconfiguring the Surface";
+        let mut refused = 2;
+        let started = std::time::Instant::now();
+        let tried = super::configure_tries(|| {
+            (refused > 0).then(|| {
+                refused -= 1;
+                busy.to_owned()
+            })
+        });
+        assert_eq!(tried, Ok(3));
+        let mut calls = 0;
+        let given_up = super::configure_tries(|| {
+            calls += 1;
+            Some(busy.to_owned())
+        });
+        let took = started.elapsed();
+        assert_eq!(given_up, Err((super::CONFIGURE_TRIES, busy.to_owned())));
+        assert_eq!(calls, super::CONFIGURE_TRIES);
+        println!("refused twice then configured, and refused {calls} times, in {} ms", took.as_millis());
+        assert!(took < std::time::Duration::from_millis(200), "{took:?}");
+        let mut calls = 0;
+        let other = super::configure_tries(|| {
+            calls += 1;
+            Some("Requested format Rgba16Float is not in list of supported formats".to_owned())
+        });
+        assert!(matches!(other, Err((1, _))));
+        assert_eq!(calls, 1);
+        assert_eq!(super::configure_tries(|| None), Ok(1));
+    }
 
     /// The desktop's windows and the tablets' are configured alike: the newest frame shown at each
     /// refresh where the system offers that, one frame in flight.

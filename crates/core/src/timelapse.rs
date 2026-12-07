@@ -32,6 +32,9 @@ pub const TIME_LAPSE_FPS: u32 = 30;
 pub(crate) const FRAME_SIDE: u32 = 1280;
 /// The longest a save (or a frame taken with none drawn) waits for the frames taken to be kept.
 pub(crate) const KEEP_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+/// The most frames taken that wait to be kept (see [`FrameKeeper::keep`]): far more than strokes
+/// one after another leave waiting, each at most a picture of [`FRAME_SIDE`] square on its way back.
+pub(crate) const WAITING_MOST: usize = 16;
 const JPEG_QUALITY: u8 = 85;
 /// A package's videos are made again as one rather than be more than this (while every frame is
 /// still a picture to make them of).
@@ -87,9 +90,16 @@ struct KeepQueue {
 }
 
 impl FrameKeeper {
-    /// `picture` to be kept as `lapse`'s next frame, after those handed over before it.
+    /// `picture` to be kept as `lapse`'s next frame, after those handed over before it. With
+    /// [`WAITING_MOST`] waiting already, the oldest of them is let go for it: each holds a copy
+    /// coming back from the GPU in a buffer of its own, and taken faster than they were kept (a
+    /// frame each while a layer's opacity was dragged) hundreds piled up, more than a tablet's GPU
+    /// had memory for, and its device was lost.
     pub(crate) fn keep(&self, lapse: Arc<TimeLapse>, picture: procraft_gpu::PendingThumbnail) {
         let mut queue = self.inner.queue.lock();
+        while queue.pictures.len() >= WAITING_MOST {
+            queue.pictures.pop_front();
+        }
         queue.pictures.push_back((lapse, picture));
         if queue.running {
             return;
@@ -105,6 +115,12 @@ impl FrameKeeper {
             queue.running = false;
             self.inner.kept.notify_all();
         }
+    }
+
+    /// How many pictures handed over wait to be kept (not the one being kept).
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.inner.queue.lock().pictures.len()
     }
 
     /// Waits until every picture handed over is kept, for at most `most`: whether they are.
@@ -203,12 +219,60 @@ pub fn time_lapse_setting_names(s: TimeLapseSettings) -> Vec<String> {
     vec![quality.to_owned(), resolution.to_owned(), codec.to_owned()]
 }
 
-/// The frames a video `seconds` long takes out of `frames`, spread evenly; all of them when it
-/// is none, or they wouldn't fill it.
+/// The frames of the intro an exported time-lapse opens with ([`time_lapse_intro`]).
+pub const TIME_LAPSE_INTRO_FRAMES: u32 = 50;
+/// Of those, the frames the finished artwork shows alone, and then dissolving into the first frame.
+const INTRO_HELD: u32 = 31;
+const INTRO_DISSOLVE: u32 = 10;
+/// A video cut to a length ends with this many frames one after another, the last but one the
+/// recording's last but one (the frames before them eased over the rest).
+const CUT_TAIL: u32 = 19;
+
+/// The intro an exported time-lapse opens with, a frame each: how much of the recording's first
+/// frame shows over its last, the finished artwork (0 to 1). The finished artwork alone for 31
+/// frames, then dissolving into the first frame over 10 (the share eased in, squared), then the
+/// first frame for 9 more; the recording follows.
+#[uniffi::export]
+pub fn time_lapse_intro() -> Vec<f32> {
+    (0..TIME_LAPSE_INTRO_FRAMES)
+        .map(|i| match i.checked_sub(INTRO_HELD - 1) {
+            Some(d) if d > 0 && d <= INTRO_DISSOLVE => {
+                let t = d as f32 / INTRO_DISSOLVE as f32;
+                t * t
+            }
+            Some(d) if d > INTRO_DISSOLVE => 1.0,
+            _ => 0.0,
+        })
+        .collect()
+}
+
+/// The recording's frames an exported video shows after its intro, out of `frames`: all of them,
+/// or with `seconds` and a recording longer than that, the video `seconds` long with its intro:
+/// the frames eased over the recording, slow at first and quicker towards the end (a frame may
+/// show again), then the last [`CUT_TAIL`] one after another. Too short a length for its intro to
+/// fit: the frames spread evenly over it.
 #[uniffi::export]
 pub fn time_lapse_picks(frames: u32, seconds: Option<u32>) -> Vec<u32> {
     let wanted = seconds.map(|s| s.saturating_mul(TIME_LAPSE_FPS));
+    let tail = CUT_TAIL + 1;
     match wanted {
+        Some(n) if frames > n && n > TIME_LAPSE_INTRO_FRAMES + tail + 1 => {
+            // the frames eased over all but the last 21 (the intro's frames before them, the
+            // tail's after)
+            let eased = n - TIME_LAPSE_INTRO_FRAMES - CUT_TAIL;
+            let span = f64::from(eased - 1);
+            let reach = f64::from(frames - tail - 1);
+            let mut picks: Vec<u32> = (0..eased)
+                .map(|u| {
+                    let x = f64::from(u) / span;
+                    let along = 1.0 - (1.0 - x.powf(1.5)).max(0.0).powf(2.0 / 3.0);
+                    (along * reach) as u32
+                })
+                .collect();
+            let last = picks.last().copied().unwrap_or(0);
+            picks.extend((1..=CUT_TAIL).map(|k| (last + k).min(frames - 1)));
+            picks
+        }
         Some(n) if frames > n && n > 0 => {
             let last = u64::from(frames - 1);
             let gaps = u64::from(n - 1).max(1);
@@ -226,7 +290,14 @@ pub struct TimeLapse {
     state: Mutex<State>,
     /// A frame or its note couldn't be written (the disk full, say): [`Problem`], as a number.
     problem: std::sync::atomic::AtomicU8,
+    /// When a frame last found the storage full: it records nothing more until a save of the
+    /// artwork works again (there is room), or [`RETRY_FULL`] later.
+    full_at: Mutex<Option<std::time::Instant>>,
 }
+
+/// How long a time-lapse that found the storage full waits before it tries a frame again, if no
+/// save says there is room before (in tests, longer than any test paints).
+const RETRY_FULL: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 600 } else { 30 });
 
 /// Where the time-lapse stands with writing: all written, or a write failed and not yet told, or
 /// told (not again until a write works).
@@ -235,6 +306,8 @@ enum Problem {
     Fine = 0,
     Untold = 1,
     Told = 2,
+    /// The storage was full: told as the storage's notice is, once for every write that meets it.
+    UntoldFull = 3,
 }
 
 /// What [`TimeLapse::take_problem`] says.
@@ -275,6 +348,7 @@ impl TimeLapse {
             noting,
             state: Mutex::new(State { count: 0, last: None, taking: None }),
             problem: std::sync::atomic::AtomicU8::new(Problem::Fine as u8),
+            full_at: Mutex::new(None),
         };
         let count = {
             let _noting = lapse.noting.lock();
@@ -303,7 +377,7 @@ impl TimeLapse {
         let json = serde_json::json!({ "resolution": s.resolution, "quality": s.quality, "hevc": s.hevc });
         let written = fs::create_dir_all(&self.dir).map_err(|e| e.to_string()).and_then(|()| {
             write_atomically(&self.dir.join("settings.json"), |p| {
-                fs::write(p, json.to_string()).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, json.to_string()).map_err(|e| file_error("saving", e))
             })
             .map_err(|e| e.to_string())
         });
@@ -325,7 +399,7 @@ impl TimeLapse {
                 _ => Ok(()),
             }
         } else {
-            fs::create_dir_all(&self.dir).and_then(|()| fs::write(&off, b""))
+            fs::create_dir_all(&self.dir).and_then(|()| crate::storage::write(&off, b""))
         };
         if let Err(e) = done {
             log::warn!("switching the time-lapse: {e}");
@@ -373,7 +447,7 @@ impl TimeLapse {
     /// recording, or the picture is the same as the last. True when kept.
     pub fn record(&self, rgba: Vec<u8>, width: u32, height: u32) -> bool {
         let len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-        if !self.recording() || width == 0 || height == 0 || rgba.len() < len {
+        if !self.recording() || width == 0 || height == 0 || rgba.len() < len || self.waits_for_room() {
             return false;
         }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -492,7 +566,7 @@ impl TimeLapse {
         // broken frame
         let part = PathBuf::from(format!("{}{PART}", path.to_string_lossy()));
         let written = fs::create_dir_all(&self.dir).map_err(|e| e.to_string()).and_then(|()| {
-            let file = fs::File::create(&part).map_err(|e| e.to_string())?;
+            let file = crate::storage::create(&part).map_err(|e| e.to_string())?;
             let mut out = BufWriter::new(file);
             let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
             picture.write_with_encoder(encoder).map_err(|e| e.to_string())?;
@@ -510,7 +584,14 @@ impl TimeLapse {
             }
             Err(e) => {
                 log::warn!("keeping a time-lapse frame: {e}");
-                self.failed();
+                if crate::storage::says_full(&e) {
+                    // paused: no frame is read or encoded only to be refused
+                    crate::storage::found_full();
+                    *self.full_at.lock() = Some(std::time::Instant::now());
+                    self.failed_as(Problem::UntoldFull);
+                } else {
+                    self.failed();
+                }
                 false
             }
         }
@@ -518,12 +599,30 @@ impl TimeLapse {
 
     /// A write failed: to be told, unless it was and nothing has been written since.
     fn failed(&self) {
+        self.failed_as(Problem::Untold);
+    }
+
+    fn failed_as(&self, problem: Problem) {
         let _ = self.problem.compare_exchange(
             Problem::Fine as u8,
-            Problem::Untold as u8,
+            problem as u8,
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// Whether it records nothing for now, the storage full: until a save of the artwork works
+    /// again, or [`RETRY_FULL`] after the last frame found it full, when one more is tried.
+    pub(crate) fn waits_for_room(&self) -> bool {
+        let mut at = self.full_at.lock();
+        match *at {
+            Some(when) if crate::storage::full() && when.elapsed() < RETRY_FULL => true,
+            Some(_) => {
+                *at = None;
+                false
+            }
+            None => false,
+        }
     }
 }
 
@@ -532,13 +631,14 @@ impl TimeLapse {
     /// What to tell, once, when the time-lapse couldn't be written (the disk full, say); none
     /// otherwise, and none again until a write has worked and another failed.
     pub fn take_problem(&self) -> Option<String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let told = Problem::Told as u8;
+        if self.problem.compare_exchange(Problem::UntoldFull as u8, told, Relaxed, Relaxed).is_ok() {
+            // the storage full is told once, by this or a save, whichever meets it first
+            return crate::storage::tell_full().then(|| crate::storage::NO_ROOM.to_owned());
+        }
         self.problem
-            .compare_exchange(
-                Problem::Untold as u8,
-                Problem::Told as u8,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            )
+            .compare_exchange(Problem::Untold as u8, told, Relaxed, Relaxed)
             .is_ok()
             .then(|| PROBLEM_TEXT.to_owned())
     }
@@ -677,8 +777,13 @@ impl TimeLapse {
     /// The video a package still needs made so every frame is in one (the ones made before kept,
     /// so a share makes only what is new); none when they all are. The ones made before go when
     /// the settings changed, they are broken, or there would be too many, while their frames are
-    /// still pictures to make them again of.
+    /// still pictures to make them again of. None either while a frame found the storage full and
+    /// no save has found room since: a video isn't encoded only to be refused (the frames stay
+    /// pictures, and go into one once there is room).
     pub fn segment_plan(&self) -> Option<SegmentPlan> {
+        if self.waits_for_room() {
+            return None;
+        }
         let _noting = self.noting.lock();
         self.plan()
     }
@@ -1089,7 +1194,7 @@ impl TimeLapse {
             let plan = serde_json::json!({ "moves": moves, "placing": false, "videos": videos, "note": after });
             log::info!("a time-lapse's {m} videos set aside, {total} frames made before it, put back in front of it");
             let kept = write_atomically(&self.dir.join(RENUMBERING), |p| {
-                fs::write(p, plan.to_string()).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, plan.to_string()).map_err(|e| file_error("saving", e))
             });
             if kept.is_err() || !self.finish_renumbering() {
                 return;
@@ -1202,7 +1307,7 @@ impl TimeLapse {
         let moves: Vec<(u32, u32)> = pictures.iter().zip(from..).map(|(&(_, was), now)| (was, now)).collect();
         let plan = serde_json::json!({ "moves": moves, "placing": false });
         let written = write_atomically(&self.dir.join(RENUMBERING), |p| {
-            fs::write(p, plan.to_string()).map_err(|e| file_error("saving", e))
+            crate::storage::write(p, plan.to_string()).map_err(|e| file_error("saving", e))
         });
         if let Err(e) = written {
             log::warn!("numbering a time-lapse's pictures again: {e}");
@@ -1233,8 +1338,9 @@ impl TimeLapse {
             if let Some(p) = placing.as_object_mut() {
                 p.insert("placing".to_owned(), serde_json::Value::Bool(true));
             }
-            let written =
-                write_atomically(&note, |p| fs::write(p, placing.to_string()).map_err(|e| file_error("saving", e)));
+            let written = write_atomically(&note, |p| {
+                crate::storage::write(p, placing.to_string()).map_err(|e| file_error("saving", e))
+            });
             if written.is_err() {
                 return false;
             }
@@ -1256,7 +1362,7 @@ impl TimeLapse {
         }
         if let Some(after) = plan.get("note") {
             let kept = write_atomically(&self.dir.join("segments.json"), |p| {
-                fs::write(p, after.to_string()).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, after.to_string()).map_err(|e| file_error("saving", e))
             });
             if kept.is_err() {
                 return false;
@@ -1271,7 +1377,7 @@ impl TimeLapse {
     fn write_segments(&self, k: &Segments) {
         let written = serde_json::to_string(k).map_err(|e| e.to_string()).and_then(|text| {
             write_atomically(&self.dir.join("segments.json"), |p| {
-                fs::write(p, text).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, text).map_err(|e| file_error("saving", e))
             })
             .map_err(|e| e.to_string())
         });
@@ -1430,15 +1536,130 @@ fn frame_files(dir: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// A painting-like picture `w` × `h` (premultiplied RGBA): a soft wash, round strokes with
+    /// anti-aliased edges, and a fine paper grain, so a JPEG of it is as large as one of a canvas.
+    fn painting(w: u32, h: u32) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        let blobs: Vec<(f32, f32, f32, [f32; 3])> = (0..60u32)
+            .map(|i| {
+                let f = i as f32;
+                let x = ((f * 0.618_034).fract()) * w as f32;
+                let y = ((f * 0.414_214).fract()) * h as f32;
+                let r = (0.02 + (f * 0.271_8).fract() * 0.08) * w.min(h) as f32;
+                (x, y, r, [(f * 0.37).fract(), (f * 0.59).fract(), (f * 0.83).fract()])
+            })
+            .collect();
+        let mut seed = 0x1234_5678u32;
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                let mut c = [0.9 - 0.3 * fy, 0.85 - 0.2 * fx, 0.8];
+                for &(bx, by, r, col) in &blobs {
+                    let d = ((x as f32 - bx).hypot(y as f32 - by) - r).clamp(-1.0, 1.0);
+                    let cover = (0.5 - d * 0.5) * 0.85;
+                    for (ck, colk) in c.iter_mut().zip(col) {
+                        *ck += (colk - *ck) * cover;
+                    }
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let grain = (seed & 0x0f) as f32 / 255.0 - 0.03;
+                rgba.extend(c.map(|v| ((v + grain).clamp(0.0, 1.0) * 255.0) as u8));
+                rgba.push(255);
+            }
+        }
+        rgba
+    }
+
+    /// What a frame costs at each size it could be kept at (16:9, its long side each video's, and
+    /// 1280 as now): the CPU time to make it opaque, hash it and write it as a JPEG, its bytes on
+    /// disk, and its bytes while it waits to be kept. Run alone: it is timed.
+    #[test]
+    #[ignore = "measures; run alone with --ignored --nocapture"]
+    fn a_frame_costs_by_the_size_it_is_kept_at() {
+        for side in [FRAME_SIDE, 1920, 2732, 3840] {
+            let (w, h) = (side, side * 9 / 16);
+            let rgba = painting(w, h);
+            let runs = 3;
+            let mut best = std::time::Duration::MAX;
+            let mut bytes = 0;
+            for _ in 0..runs {
+                let start = std::time::Instant::now();
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                rgba.hash(&mut hasher);
+                std::hint::black_box(hasher.finish());
+                let rgb: Vec<u8> = rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&[r, g, b, a]| {
+                        let under = 255 - u16::from(a);
+                        [r, g, b].map(|c| (u16::from(c) + under).min(255) as u8)
+                    })
+                    .collect();
+                let picture = image::RgbImage::from_raw(w, h, rgb).unwrap();
+                let mut out = Vec::new();
+                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+                picture.write_with_encoder(encoder).unwrap();
+                best = best.min(start.elapsed());
+                bytes = out.len();
+            }
+            println!(
+                "frame {w}x{h}: {:.1} ms, {:.0} KB on disk, {:.1} MB waiting",
+                best.as_secs_f64() * 1e3,
+                bytes as f64 / 1024.0,
+                (w * h * 4) as f64 / 1048576.0
+            );
+        }
+    }
+
     #[test]
     fn picks_spread_a_long_time_lapse_over_the_seconds() {
         assert_eq!(time_lapse_picks(5, None), [0, 1, 2, 3, 4]);
         // fewer frames than the seconds take: all of them
         assert_eq!(time_lapse_picks(5, Some(1)), [0, 1, 2, 3, 4]);
+        // a length too short for the intro: spread evenly
         let picks = time_lapse_picks(301, Some(1));
         assert_eq!(picks.len(), 30);
         assert_eq!((picks[0], picks[29]), (0, 300));
         assert!(picks.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// An export opens with 50 frames: the finished artwork alone for 31, dissolving into the
+    /// first frame over 10 (eased in, the share squared), then the first frame for 9.
+    #[test]
+    fn the_intro_shows_the_finished_artwork_then_dissolves_into_the_first_frame() {
+        let intro = time_lapse_intro();
+        assert_eq!(intro.len(), 50);
+        assert!(intro[..31].iter().all(|&m| m == 0.0), "{intro:?}");
+        let dissolve: Vec<f32> = (1..=10).map(|i| (i as f32 / 10.0).powi(2)).collect();
+        assert!(intro[31..41].iter().zip(&dissolve).all(|(a, b)| (a - b).abs() < 1e-6), "{intro:?}");
+        assert!(intro[41..].iter().all(|&m| m == 1.0), "{intro:?}");
+    }
+
+    /// Cut to 30 seconds, a longer recording makes 900 frames with its intro: 831 eased over it,
+    /// slow at first and quicker towards the end, then its last 19 one after another.
+    #[test]
+    fn thirty_seconds_of_a_longer_recording_ease_over_it_after_the_intro() {
+        let frames = 3000;
+        let picks = time_lapse_picks(frames, Some(30));
+        assert_eq!(picks.len() + time_lapse_intro().len(), 900);
+        assert_eq!(picks[0], 0);
+        assert!(picks.windows(2).all(|w| w[0] <= w[1]), "never back");
+        // the eased part reaches the 21st frame from the end, the tail runs on to the last but one
+        assert_eq!(picks[830], frames - 21);
+        assert_eq!(&picks[831..], (frames - 20..=frames - 2).collect::<Vec<_>>().as_slice());
+        // slow at first (frames shown again), quick at the end
+        assert!(picks[..100].windows(2).any(|w| w[0] == w[1]));
+        let step = |at: usize| picks[at + 1] - picks[at];
+        assert!(step(820) > step(415) && step(415) > step(10), "{} {} {}", step(10), step(415), step(820));
+        // the curve: halfway along, 1 - (1 - 0.5^1.5)^(2/3) of the way
+        let half = 1.0 - (1.0 - 0.5f64.powf(1.5)).powf(2.0 / 3.0);
+        assert_eq!(picks[415], (half * f64::from(frames - 21)) as u32);
+        // a recording of 30 seconds or less: all of it after the intro
+        assert_eq!(time_lapse_picks(900, Some(30)).len(), 900);
+        assert_eq!(time_lapse_picks(901, Some(30)).len(), 850);
     }
 
     #[test]

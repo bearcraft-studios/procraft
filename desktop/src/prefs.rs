@@ -42,6 +42,8 @@ pub struct Prefs {
     pub light_interface: bool,
     /// A selection drawn on a model reaches every surface under it.
     pub selection_x_ray: bool,
+    /// The selection tool's Color Fill is on.
+    pub selection_color_fill: bool,
     /// The side bar on the right edge instead of the left.
     pub right_handed: bool,
     /// The side bar's centre down its edge, a share of the window's height (its modify button
@@ -70,6 +72,13 @@ pub struct Prefs {
     /// The Layers panel's and the brush library's windows as last left, while a plugin let them
     /// float (by their place in [`crate::floating_panels::PANELS`]).
     pub floating: [Option<procraft_core::FloatingWindow>; 2],
+    /// The floating panels' places, as the core's layout keeps them (a place for each way the window
+    /// is turned); none until one was kept. The windows above are where they start from.
+    pub panel_layout: Option<String>,
+    /// The interface's bars as Edit layout moved them, as the core's bar layout keeps them.
+    pub bar_layout: Option<String>,
+    /// Edit layout's named layouts, as the core keeps them (lines of their own).
+    pub named_layouts: Option<String>,
     /// The brush studio's pad a sphere on every page.
     pub pad_3d: bool,
     /// The canvas shown on a second display too.
@@ -106,6 +115,9 @@ pub struct Prefs {
     /// Pen buttons: the plugins' actions (`<id>.<key>`) the pen's buttons run in place of
     /// `pen_buttons`, `None` for none; one runs only while its plugin is on.
     pub pen_button_plugins: Vec<Option<String>>,
+    /// The GPU picked to draw with (its PCI vendor and device), from the next start; none: the one
+    /// the app finds best (see `procraft_gpu::choose_gpu`).
+    pub gpu: Option<(u32, u32)>,
 }
 
 impl Default for Prefs {
@@ -113,6 +125,7 @@ impl Default for Prefs {
         Prefs {
             light_interface: false,
             selection_x_ray: false,
+            selection_color_fill: false,
             right_handed: false,
             side_bar_centre: procraft_core::side_bar_first_centre(),
             brush_on_screen: false,
@@ -130,6 +143,9 @@ impl Default for Prefs {
             curve: straight(),
             actions_tab: 0,
             floating: [None, None],
+            panel_layout: None,
+            bar_layout: None,
+            named_layouts: None,
             pad_3d: false,
             project_canvas: false,
             plugins: Plugins::new(),
@@ -148,8 +164,15 @@ impl Default for Prefs {
             recolor_threshold: 0.0,
             pen_buttons: procraft_core::pen_button_actions(None),
             pen_button_plugins: procraft_core::pen_button_plugin_actions(None),
+            gpu: None,
         }
     }
+}
+
+/// The GPU a `gpu` line names, "<vendor>:<device>" in hex; none if it can't be read.
+fn gpu_read(value: &str) -> Option<(u32, u32)> {
+    let (vendor, device) = value.trim().split_once(':')?;
+    Some((u32::from_str_radix(vendor, 16).ok()?, u32::from_str_radix(device, 16).ok()?))
 }
 
 /// The pressure curve as it starts: straight.
@@ -165,6 +188,10 @@ impl Prefs {
     pub fn kept() -> Prefs {
         let store = crate::files::app_dir().join("plugins").to_string_lossy().into_owned();
         let mut p = Prefs { plugins: Plugins::with_bundled(store), ..Prefs::default() };
+        // the folders picked for plugins are plain folders here; files made for them first in a
+        // folder of the app's own
+        let work = crate::files::app_dir().join("folder-work").to_string_lossy().into_owned();
+        p.plugins.use_folder_access(Arc::new(procraft_core::PlainFolderAccess), work);
         let text = std::fs::read_to_string(crate::files::app_dir().join("interface")).unwrap_or_default();
         for line in text.lines() {
             let Some((name, value)) = line.split_once(' ') else { continue };
@@ -174,6 +201,7 @@ impl Prefs {
             match name {
                 "light_interface" => p.light_interface = on,
                 "selection_x_ray" => p.selection_x_ray = on,
+                "selection_color_fill" => p.selection_color_fill = on,
                 "right_handed" => p.right_handed = on,
                 "brush_on_screen" => p.brush_on_screen = on,
                 "brush_cursor" => p.brush_cursor = on,
@@ -215,8 +243,15 @@ impl Prefs {
                     p.pen_button_plugins = procraft_core::pen_button_plugin_actions(Some(value.to_owned()));
                 }
                 "actions_tab" => p.actions_tab = value.parse::<usize>().map_or(0, |t| t.min(5)),
+                "gpu" => p.gpu = gpu_read(value),
                 name if name == procraft_core::side_bar_centre_key() => {
                     p.side_bar_centre = procraft_core::side_bar_kept_centre(number.unwrap_or(f32::NAN));
+                }
+                name if name == procraft_core::panel_layout_key() => p.panel_layout = Some(value.to_owned()),
+                name if name == procraft_core::bar_layout_key() => p.bar_layout = Some(value.to_owned()),
+                // (its lines kept on one, a record separator between)
+                name if name == procraft_core::named_layouts_key() => {
+                    p.named_layouts = Some(value.replace('\u{1e}', "\n"));
                 }
                 name if floating_at(name).is_some() => {
                     if let Some(slot) = floating_at(name).and_then(|at| p.floating.get_mut(at)) {
@@ -235,14 +270,33 @@ impl Prefs {
         }
         // the interface shows as it was left
         crate::look::set_light(p.light_interface);
+        p.tell_changed();
         p
     }
 
-    pub fn keep(&self) {
+    /// The settings changed from their defaults, in the log as the app starts (and as they differ
+    /// from what was last told): a name and its value each, nothing named by the person (their
+    /// layouts' names, the folders they picked) among them.
+    pub fn tell_changed(&self) {
+        let defaults = Prefs::default().setting_lines();
+        let pathish = |c: char| matches!(c, '/' | '@') || c == char::from(92);
+        let changed: Vec<String> = self
+            .setting_lines()
+            .into_iter()
+            .filter(|line| !defaults.contains(line) && !line.chars().any(pathish))
+            .map(|line| line.replacen(' ', "=", 1))
+            .collect();
+        let said = if changed.is_empty() { "none".to_owned() } else { changed.join(", ") };
+        procraft_core::log_state("settings changed".to_owned(), said);
+    }
+
+    /// The settings that are a name and a value each, as [`Prefs::keep`] writes them.
+    fn setting_lines(&self) -> Vec<String> {
         let curve: Vec<String> = self.curve.iter().map(|[x, y]| format!("{x},{y}")).collect();
         let lines = [
             format!("light_interface {}", self.light_interface),
             format!("selection_x_ray {}", self.selection_x_ray),
+            format!("selection_color_fill {}", self.selection_color_fill),
             format!("right_handed {}", self.right_handed),
             format!("{} {}", procraft_core::side_bar_centre_key(), self.side_bar_centre),
             format!("brush_on_screen {}", self.brush_on_screen),
@@ -279,10 +333,24 @@ impl Prefs {
                 procraft_core::pen_buttons_saved(self.pen_buttons.clone(), self.pen_button_plugins.clone())
             ),
         ];
+        lines.into()
+    }
+
+    pub fn keep(&self) {
+        let lines = self.setting_lines();
         let floating = crate::floating_panels::PANELS.into_iter().zip(self.floating).filter_map(|(panel, window)| {
             Some(format!("{} {}", procraft_core::floating_key(panel), procraft_core::floating_kept(window?)))
         });
-        let lines: Vec<String> = lines.into_iter().chain(floating).chain(self.plugins.kept_lines()).collect();
+        let layout = self.panel_layout.iter().map(|kept| format!("{} {kept}", procraft_core::panel_layout_key()));
+        let bars = self.bar_layout.iter().map(|kept| format!("{} {kept}", procraft_core::bar_layout_key()));
+        let named = self
+            .named_layouts
+            .iter()
+            .map(|kept| format!("{} {}", procraft_core::named_layouts_key(), kept.replace('\n', "\u{1e}")));
+        let gpu = self.gpu.map(|(vendor, device)| format!("gpu {vendor:04x}:{device:04x}"));
+        let layout = layout.chain(bars).chain(named).chain(gpu);
+        let lines: Vec<String> =
+            lines.into_iter().chain(floating).chain(layout).chain(self.plugins.kept_lines()).collect();
         crate::files::keep_text("interface", &(lines.join("\n") + "\n"));
     }
 
@@ -383,5 +451,16 @@ mod tests {
         assert_eq!((on.pen_button_runs, on.pen_second_button_runs), (None, Some(open)));
         assert_eq!(on.pen_button_does, Some(procraft_core::QuickAction::Undo));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The GPU picked in the settings is kept as its vendor and device, and read back; a line that
+    /// can't be read picks none.
+    #[test]
+    fn the_gpu_picked_is_kept_by_vendor_and_device() {
+        assert_eq!(gpu_read("10de:128b"), Some((0x10de, 0x128b)));
+        assert_eq!(gpu_read(&format!("{:04x}:{:04x}", 0x8086, 0x3e92)), Some((0x8086, 0x3e92)));
+        assert_eq!(gpu_read("8086"), None);
+        assert_eq!(gpu_read("nvidia:gt710"), None);
+        assert_eq!(gpu_read(""), None);
     }
 }

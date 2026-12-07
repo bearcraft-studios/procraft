@@ -1,6 +1,9 @@
 package io.github.artcraftandroid.procraft.ui
 
 import android.graphics.BlurMaskFilter
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -11,7 +14,6 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.layout.positionInRoot
@@ -46,6 +48,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -58,8 +61,10 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.asImageBitmap
@@ -68,6 +73,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -76,6 +83,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import androidx.compose.ui.unit.IntSize
@@ -98,8 +106,13 @@ import io.github.artcraftandroid.procraft.core.ColourPlace
 import io.github.artcraftandroid.procraft.core.ColourTrack
 import io.github.artcraftandroid.procraft.core.HueControl
 import io.github.artcraftandroid.procraft.core.colourModelAlong
+import io.github.artcraftandroid.procraft.core.discPinchScale
+import io.github.artcraftandroid.procraft.core.discPinchSettle
+import io.github.artcraftandroid.procraft.core.discRingKnob
+import io.github.artcraftandroid.procraft.core.discZoom
 import io.github.artcraftandroid.procraft.core.colourModelDiscKey
 import io.github.artcraftandroid.procraft.core.colourModelDiscPick
+import io.github.artcraftandroid.procraft.core.colourModelDiscSnap
 import io.github.artcraftandroid.procraft.core.colourModelDiscPicture
 import io.github.artcraftandroid.procraft.core.colourModelDiscPoint
 import io.github.artcraftandroid.procraft.core.colourModelHsv
@@ -319,7 +332,7 @@ fun ColorPanel(vm: CanvasViewModel, arrowX: Dp, screenHeight: Dp, modifier: Modi
         }
         if (vm.colorMode == ColorMode.PALETTES) {
             Palettes(vm, c, (screenHeight - PalettesRest).coerceIn(40.dp, if (short) 458.dp else 577.dp))
-        } else Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+        } else Column(Modifier.weight(1f, fill = false).kineticVerticalScroll(rememberScrollState())) {
             // on a screen too short for it all the picker scrolls, the tabs staying
             when (vm.colorMode) {
                 ColorMode.DISC -> Disc(c, short = short, m = m)
@@ -369,6 +382,7 @@ private fun UndockHandle(vm: CanvasViewModel, modifier: Modifier) {
             fun letGo() {
                 if (vm.colorsUndocking) {
                     vm.colorsUndocking = false
+                    vm.letGoColours()
                     vm.closePanels()
                 }
             }
@@ -381,7 +395,7 @@ private fun UndockHandle(vm: CanvasViewModel, modifier: Modifier) {
                 total += delta
                 if (vm.colorsUndocking || total.getDistance() > UndockDrag.toPx()) {
                     vm.colorsUndocking = true
-                    vm.floatingColorsAt = origin + change.position - grab
+                    vm.undockColours(origin + change.position, grab)
                 }
             }
         },
@@ -397,16 +411,36 @@ private fun UndockHandle(vm: CanvasViewModel, modifier: Modifier) {
  */
 @Composable
 fun FloatingColors(vm: CanvasViewModel, maxWidth: Dp, maxHeight: Dp) {
-    val at = vm.floatingColorsAt ?: return
+    val kept = vm.floatingColorsAt ?: return
+    // hidden from its menu: unseen until its button or Show Hidden brings it back
+    if (vm.layoutLook.on && vm.hiddenPieces().contains(io.github.artcraftandroid.procraft.core.LayoutPiece.COLOURS)) return
     val c: ColorPick = remember(vm) { BrushColor(vm) }
     // the disc and Classic in the panel's colour model (Value stays HSB or RGB, as its switch picks)
     val m = remember(c, vm.colourModel) { ModelColor(c, vm.colourModel, vm.colourPlace) }
     val k = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING)
+    val ringed = vm.colourModel == ColourModel.HSB && Pc.picker?.huePoint?.invoke(c.hue) != null
+    val height = when {
+        Pc.floatingPickerOnly -> FloatingPickerTop + 248.dp + (if (ringed) 0.dp else 40.dp) + 6.dp
+        vm.colorMode == ColorMode.DISC -> 351.dp
+        else -> 390.dp
+    }
+    // while a plugin lays the panels out, where the layout has it (folded, its tab)
+    val at = if (vm.layoutLook.on) {
+        vm.panelLayout.setColoursSize(FloatingWidth.value, height.value)
+        val shown = vm.shownPiece(io.github.artcraftandroid.procraft.core.LayoutPiece.COLOURS)
+        if (shown?.folded == true) {
+            FloatingTab(vm, io.github.artcraftandroid.procraft.core.LayoutPiece.COLOURS, shown, if (vm.colorMode == ColorMode.PALETTES) "Palettes" else "Colors")
+            return
+        }
+        val density = LocalDensity.current.density
+        shown?.let { Offset(it.x * density, it.y * density) } ?: kept
+    } else {
+        kept
+    }
     if (Pc.floatingPickerOnly) {
-        FloatingPicker(vm, c, m, maxWidth, maxHeight, at)
+        FloatingPicker(vm, c, m, maxWidth, maxHeight, at, height)
         return
     }
-    val height = if (vm.colorMode == ColorMode.DISC) 351.dp else 390.dp
     // kept on the screen, and clear of the side bar as the panels are
     val (x, y) = floatingPlace(vm, at, FloatingWidth * k, height * k, maxWidth, maxHeight)
     // all of it drawn at the floating windows' size, placed in the window's pixels
@@ -425,9 +459,18 @@ fun FloatingColors(vm: CanvasViewModel, maxWidth: Dp, maxHeight: Dp) {
             Box(Modifier.align(Alignment.TopCenter).padding(top = 5.5.dp).size(40.dp, 4.dp).clip(CircleShape).background(Pc.Grabber))
             Box(
                 Modifier.align(Alignment.TopCenter).size(150.dp, 30.dp).pointerInput(vm) {
-                    detectDragGestures { change, delta ->
+                    var total = Offset.Zero
+                    detectDragGestures(
+                        onDragStart = {
+                            total = Offset.Zero
+                            vm.holdColours()
+                        },
+                        onDragEnd = { vm.letGoColours() },
+                        onDragCancel = { vm.letGoColours() },
+                    ) { change, delta ->
                         change.consume()
-                        vm.floatingColorsAt = (vm.floatingColorsAt ?: Offset.Zero) + delta
+                        total += delta
+                        vm.moveColours(total, delta)
                     }
                 },
             )
@@ -435,7 +478,15 @@ fun FloatingColors(vm: CanvasViewModel, maxWidth: Dp, maxHeight: Dp) {
             Box(Modifier.padding(start = 18.dp, top = 4.dp).height(40.dp), contentAlignment = Alignment.CenterStart) {
                 Text(title, color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold)
             }
-            FloatingClose(Modifier.align(Alignment.TopEnd).padding(top = 4.dp, end = 4.dp)) { vm.floatingColorsAt = null }
+            FloatingClose(Modifier.align(Alignment.TopEnd).padding(top = 4.dp, end = 4.dp)) { vm.closeColours() }
+            if (vm.layoutLook.on && vm.layoutLook.fold) {
+                FloatingFold(Modifier.align(Alignment.TopEnd).padding(top = 4.dp, end = 44.dp)) {
+                    vm.foldPiece(io.github.artcraftandroid.procraft.core.LayoutPiece.COLOURS, true)
+                }
+            }
+            if (vm.layoutLook.on) {
+                FloatingMenuButton(Modifier.align(Alignment.TopEnd).padding(top = 4.dp, end = 84.dp), windowMenu(vm, io.github.artcraftandroid.procraft.core.LayoutPiece.COLOURS))
+            }
             Column(Modifier.padding(top = 44.dp)) {
                 when (vm.colorMode) {
                     ColorMode.DISC -> {
@@ -486,10 +537,9 @@ private val FloatingPickerTop = 30.dp
  * slider under it, unless the picker has the hue on a ring of its own), nothing else; at the plugin's scale.
  */
 @Composable
-private fun FloatingPicker(vm: CanvasViewModel, c: ColorPick, m: ModelColor, maxWidth: Dp, maxHeight: Dp, at: Offset) {
+private fun FloatingPicker(vm: CanvasViewModel, c: ColorPick, m: ModelColor, maxWidth: Dp, maxHeight: Dp, at: Offset, height: Dp) {
     val k = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING)
     val ringed = vm.colourModel == ColourModel.HSB && Pc.picker?.huePoint?.invoke(c.hue) != null
-    val height = FloatingPickerTop + 248.dp + (if (ringed) 0.dp else 40.dp) + 6.dp
     val (x, y) = floatingPlace(vm, at, FloatingWidth * k, height * k, maxWidth, maxHeight)
     PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING) {
         Popover(
@@ -504,14 +554,31 @@ private fun FloatingPicker(vm: CanvasViewModel, c: ColorPick, m: ModelColor, max
                 Box(Modifier.align(Alignment.TopCenter).padding(top = 5.5.dp).size(40.dp, 4.dp).clip(CircleShape).background(Pc.Grabber))
                 Box(
                     Modifier.align(Alignment.TopCenter).size(150.dp, FloatingPickerTop).pointerInput(vm) {
-                        detectDragGestures { change, delta ->
+                        var total = Offset.Zero
+                        detectDragGestures(
+                            onDragStart = {
+                                total = Offset.Zero
+                                vm.holdColours()
+                            },
+                            onDragEnd = { vm.letGoColours() },
+                            onDragCancel = { vm.letGoColours() },
+                        ) { change, delta ->
                             change.consume()
-                            vm.floatingColorsAt = (vm.floatingColorsAt ?: Offset.Zero) + delta
+                            total += delta
+                            vm.moveColours(total, delta)
                         }
                     },
                 )
                 Column(Modifier.padding(top = FloatingPickerTop)) { Classic(c, compact = true, m = m) }
-                FloatingClose(Modifier.align(Alignment.TopEnd).padding(top = 0.dp, end = 0.dp)) { vm.floatingColorsAt = null }
+                FloatingClose(Modifier.align(Alignment.TopEnd).padding(top = 0.dp, end = 0.dp)) { vm.closeColours() }
+                if (vm.layoutLook.on && vm.layoutLook.fold) {
+                    FloatingFold(Modifier.align(Alignment.TopEnd).padding(top = 0.dp, end = 40.dp)) {
+                        vm.foldPiece(io.github.artcraftandroid.procraft.core.LayoutPiece.COLOURS, true)
+                    }
+                }
+                if (vm.layoutLook.on) {
+                    FloatingMenuButton(Modifier.align(Alignment.TopEnd).padding(top = 0.dp, end = 80.dp), windowMenu(vm, io.github.artcraftandroid.procraft.core.LayoutPiece.COLOURS))
+                }
             }
         }
     }
@@ -551,6 +618,8 @@ private fun FloatingPalettes(vm: CanvasViewModel, c: ColorPick) {
         Modifier.padding(top = 6.dp).fillMaxWidth().height(246.dp),
         contentPadding = PaddingValues(horizontal = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
+        flingBehavior = rememberScrollFling(),
+        overscrollEffect = rememberScrollEdges(),
     ) {
         itemsIndexed(vm.palettes) { i, p ->
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(FloatingGroup)) {
@@ -643,6 +712,8 @@ private fun CompactPalettes(vm: CanvasViewModel, c: ColorPick) {
         Modifier.fillMaxWidth().height(240.dp),
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
+        flingBehavior = rememberScrollFling(),
+        overscrollEffect = rememberScrollEdges(),
     ) {
         itemsIndexed(vm.palettes) { _, p ->
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))) {
@@ -893,8 +964,12 @@ private fun Disc(c: ColorPick, compact: Boolean = false, short: Boolean = false,
     val discRadius = DiscRadius * k
     val ringInner = RingInner * k
     val ringOuter = RingOuter * k
+    // pinched open, the disc grows over the ring (drawn as large then, so it stays sharp)
+    val zoom = remember { Animatable(1f) }
+    var grown by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     // the saturation/brightness disc for the hue, with a soft edge, as the core draws it
-    val disc = rememberPickerPicture(c.hue, with(density) { (discRadius * 2).roundToPx() }, CanvasSpace.p3) { n ->
+    val disc = rememberPickerPicture(c.hue, with(density) { (discRadius * 2 * if (grown) DiscZoom else 1f).roundToPx() }, CanvasSpace.p3) { n ->
         io.github.artcraftandroid.procraft.core.discPicture(c.hue, n.toUInt())
     }
     val ring = remember {
@@ -910,18 +985,35 @@ private fun Disc(c: ColorPick, compact: Boolean = false, short: Boolean = false,
             },
         ).size(364.dp * k)
             .pointerInput(Unit) {
+                // the last tap on the disc, when it lifted and where: a second soon after, near it,
+                // is a double-tap, which snaps the colour to the nearest of nine places (the middle
+                // and eight round the edge, 45° apart)
+                var tappedAt = Offset.Unspecified
+                var tappedMs = 0L
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     down.consume()
                     val centre = Offset(size.width / 2f, size.height / 2f)
-                    val onRing = (down.position - centre).getDistance() > ((discRadius + ringInner) / 2).toPx()
+                    // grown, the disc covers as much of the ring as it reaches
+                    val discEdge = discRadius.toPx() * zoom.value
+                    val onRing = (down.position - centre).getDistance() > maxOf(((discRadius + ringInner) / 2).toPx(), discEdge)
+                    val snap = !onRing &&
+                        tappedAt.isSpecified &&
+                        down.uptimeMillis - tappedMs <= viewConfiguration.doubleTapTimeoutMillis &&
+                        (down.position - tappedAt).getDistance() <= viewConfiguration.touchSlop * 2
+                    // put back if a second finger makes it a pinch
+                    val before = Triple(hue, sat, bri)
                     fun send(p: Offset) {
                         val d = p - centre
                         if (onRing) {
                             val turn = (atan2(-d.y, d.x) / (2f * PI.toFloat()) + 1f) % 1f
                             pick.setHsv(hueAt(HueControl.RING, turn), sat, bri)
+                        } else if (snap) {
+                            val r = discEdge
+                            val snapped = colourModelDiscSnap(ColourModel.HSB, hue, sat, bri, d.x / r, d.y / r)
+                            pick.setHsv(hue, snapped[1], snapped[2])
                         } else {
-                            val r = discRadius.toPx()
+                            val r = discEdge
                             var uv = Offset(d.x / r, d.y / r)
                             val len = uv.getDistance()
                             if (len > 1f) uv = Offset(uv.x / len, uv.y / len)
@@ -930,31 +1022,103 @@ private fun Disc(c: ColorPick, compact: Boolean = false, short: Boolean = false,
                         }
                     }
                     send(down.position)
+                    var moved = false
+                    var upMs = down.uptimeMillis
                     while (true) {
                         val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } >= 2) {
+                            pick.setHsv(before.first, before.second, before.third)
+                            discPinch(event, zoom, scope) { grown = it }
+                            tappedAt = Offset.Unspecified
+                            return@awaitEachGesture
+                        }
                         val ch = event.changes.firstOrNull { it.id == down.id } ?: break
+                        upMs = ch.uptimeMillis
                         if (!ch.pressed) break
-                        send(ch.position)
+                        moved = moved || (ch.position - down.position).getDistance() > viewConfiguration.touchSlop
+                        // (a double-tap's second touch stays snapped)
+                        if (!snap) send(ch.position)
                         ch.consume()
+                    }
+                    if (!onRing && !moved && !snap) {
+                        tappedAt = down.position
+                        tappedMs = upMs
+                    } else {
+                        tappedAt = Offset.Unspecified
                     }
                 }
             }
             .drawBehind {
                 val o = center
-                val inner = ringInner.toPx()
-                val outer = ringOuter.toPx()
+                // pinched, the disc grows over the ring, which keeps its size (both shrink a little
+                // together when pinched past the disc's own size)
+                val z = zoom.value
+                val whole = minOf(z, 1f)
+                val inner = ringInner.toPx() * whole
+                val outer = ringOuter.toPx() * whole
                 drawCircle(ring, (inner + outer) / 2f, o, style = Stroke(outer - inner))
-                val r = discRadius.toPx()
+                val r = discRadius.toPx() * z
                 disc.version
-                drawImage(disc.image, topLeft = Offset(o.x - r, o.y - r))
-                // the ring knob sits on the middle of the ring, where the hue is
+                drawImage(
+                    disc.image,
+                    dstOffset = IntOffset((o.x - r).roundToInt(), (o.y - r).roundToInt()),
+                    dstSize = IntSize((r * 2).roundToInt(), (r * 2).roundToInt()),
+                    filterQuality = FilterQuality.Medium,
+                )
+                // the ring knob sits on the middle of the ring, where the hue is, fading and
+                // shrinking as the disc covers the ring
                 val turn = huePosition(HueControl.RING, c.hue) * 2f * PI.toFloat()
                 val mid = (inner + outer) / 2f
-                knob(o + Offset(cos(turn) * mid, -sin(turn) * mid), 26.2.dp.toPx() * k, hsvColor(c.hue, 1f, 1f))
+                val ringKnob = discRingKnob(z)
+                if (ringKnob > 0f) {
+                    knob(o + Offset(cos(turn) * mid, -sin(turn) * mid), 26.2.dp.toPx() * k * whole * ringKnob, hsvColor(c.hue, 1f, 1f), ringKnob)
+                }
                 val p = squareToDisc(c.saturation * 2f - 1f, 1f - c.brightness * 2f)
-                knob(o + Offset(p.x * r, p.y * r), 10.75.dp.toPx(), rgbColor(c.rgb()))
+                knob(o + Offset(p.x * r, p.y * r), 10.75.dp.toPx() * whole, rgbColor(c.rgb()))
             },
     )
+}
+
+/** How much larger the disc grows pinched open: over the ring, to its outer edge. */
+private val DiscZoom = discZoom()
+
+/** How firmly the disc springs to its size or grown as a pinch on it ends: about 0.3 s, half damped. */
+private const val DISC_SETTLE_STIFFNESS = 438.6f
+
+/**
+ * A pinch on the disc picker, its second finger just down in [first]: the disc's scale follows the
+ * fingers' spread from the scale it had ([zoom]), giving ever less past its own size and grown over
+ * the ring, then springs to whichever it passed half of once fewer than two fingers are down (the
+ * core's rule; [onGrown] hears which). The rest of the touch is the pinch's.
+ */
+private suspend fun AwaitPointerEventScope.discPinch(
+    first: PointerEvent,
+    zoom: Animatable<Float, AnimationVector1D>,
+    scope: CoroutineScope,
+    onGrown: (Boolean) -> Unit,
+) {
+    val fingers = first.changes.filter { it.pressed }.take(2).map { it.id }
+    fun spread(e: PointerEvent): Float? {
+        val at = fingers.map { id -> e.changes.firstOrNull { it.id == id && it.pressed }?.position ?: return null }
+        return (at[0] - at[1]).getDistance()
+    }
+    first.changes.forEach { it.consume() }
+    val start = spread(first)?.takeIf { it > 0f } ?: return
+    val from = zoom.value
+    var spreadTo = from
+    scope.launch { zoom.stop() }
+    while (true) {
+        val e = awaitPointerEvent()
+        e.changes.forEach { it.consume() }
+        val now = spread(e) ?: break
+        spreadTo = from * now / start
+        val shown = discPinchScale(spreadTo)
+        scope.launch { zoom.snapTo(shown) }
+    }
+    val target = discPinchSettle(spreadTo)
+    onGrown(target > 1f)
+    scope.launch { zoom.animateTo(target, spring(dampingRatio = 0.5f, stiffness = DISC_SETTLE_STIFFNESS)) }
+    while (currentEvent.changes.any { it.pressed }) awaitPointerEvent().changes.forEach { it.consume() }
 }
 
 /**
@@ -976,7 +1140,11 @@ private fun ModelDisc(m: ModelColor, compact: Boolean, short: Boolean) {
     val ringInner = RingInner * k
     val ringOuter = RingOuter * k
     val (h, s, t) = Triple(coords[0], coords[1], coords[2])
-    val disc = rememberPickerPicture(model to colourModelDiscKey(model, h, s, t), with(density) { (discRadius * 2).roundToPx() }, CanvasSpace.p3) { n ->
+    // pinched open, the disc grows over the ring (drawn as large then, so it stays sharp)
+    val zoom = remember { Animatable(1f) }
+    var grown by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val disc = rememberPickerPicture(model to colourModelDiscKey(model, h, s, t), with(density) { (discRadius * 2 * if (grown) DiscZoom else 1f).roundToPx() }, CanvasSpace.p3) { n ->
         colourModelDiscPicture(model, h, s, t, n.toUInt())
     }
     val ring = remember(model) {
@@ -999,11 +1167,24 @@ private fun ModelDisc(m: ModelColor, compact: Boolean, short: Boolean) {
             },
         ).size(364.dp * k)
             .pointerInput(model) {
+                // the last tap on the disc, when it lifted and where: a second soon after, near it,
+                // is a double-tap, which snaps the colour to the nearest of nine places (the middle
+                // and eight round the edge, 45° apart)
+                var tappedAt = Offset.Unspecified
+                var tappedMs = 0L
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     down.consume()
                     val centre = Offset(size.width / 2f, size.height / 2f)
-                    val onRing = (down.position - centre).getDistance() > ((discRadius + ringInner) / 2).toPx()
+                    // grown, the disc covers as much of the ring as it reaches
+                    val discEdge = discRadius.toPx() * zoom.value
+                    val onRing = (down.position - centre).getDistance() > maxOf(((discRadius + ringInner) / 2).toPx(), discEdge)
+                    val snap = !onRing &&
+                        tappedAt.isSpecified &&
+                        down.uptimeMillis - tappedMs <= viewConfiguration.doubleTapTimeoutMillis &&
+                        (down.position - tappedAt).getDistance() <= viewConfiguration.touchSlop * 2
+                    // put back if a second finger makes it a pinch
+                    val before = now.copyOf()
                     fun send(p: Offset) {
                         val d = p - centre
                         val was = now
@@ -1011,32 +1192,60 @@ private fun ModelDisc(m: ModelColor, compact: Boolean, short: Boolean) {
                             val turnAt = (atan2(-d.y, d.x) / (2f * PI.toFloat()) + 1f) % 1f
                             pick.set(floatArrayOf(colourModelRingHue(model, turnAt), was[1], was[2]))
                         } else {
-                            val r = discRadius.toPx()
-                            pick.set(colourModelDiscPick(model, was[0], was[1], was[2], d.x / r, d.y / r).toFloatArray())
+                            val r = discEdge
+                            val picked = if (snap) colourModelDiscSnap(model, was[0], was[1], was[2], d.x / r, d.y / r) else colourModelDiscPick(model, was[0], was[1], was[2], d.x / r, d.y / r)
+                            pick.set(picked.toFloatArray())
                         }
                     }
                     send(down.position)
+                    var moved = false
+                    var upMs = down.uptimeMillis
                     while (true) {
                         val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } >= 2) {
+                            pick.set(before)
+                            discPinch(event, zoom, scope) { grown = it }
+                            tappedAt = Offset.Unspecified
+                            return@awaitEachGesture
+                        }
                         val ch = event.changes.firstOrNull { it.id == down.id } ?: break
+                        upMs = ch.uptimeMillis
                         if (!ch.pressed) break
-                        send(ch.position)
+                        moved = moved || (ch.position - down.position).getDistance() > viewConfiguration.touchSlop
+                        // (a double-tap's second touch stays snapped)
+                        if (!snap) send(ch.position)
                         ch.consume()
+                    }
+                    if (!onRing && !moved && !snap) {
+                        tappedAt = down.position
+                        tappedMs = upMs
+                    } else {
+                        tappedAt = Offset.Unspecified
                     }
                 }
             }
             .drawBehind {
                 val o = center
-                val inner = ringInner.toPx()
-                val outer = ringOuter.toPx()
+                // pinched, the disc grows over the ring, as the HSB disc does
+                val z = zoom.value
+                val whole = minOf(z, 1f)
+                val inner = ringInner.toPx() * whole
+                val outer = ringOuter.toPx() * whole
                 drawCircle(ring, (inner + outer) / 2f, o, style = Stroke(outer - inner))
-                val r = discRadius.toPx()
+                val r = discRadius.toPx() * z
                 disc.version
-                drawImage(disc.image, topLeft = Offset(o.x - r, o.y - r))
-                // the ring knob sits on the middle of the ring, where the hue is
+                drawImage(
+                    disc.image,
+                    dstOffset = IntOffset((o.x - r).roundToInt(), (o.y - r).roundToInt()),
+                    dstSize = IntSize((r * 2).roundToInt(), (r * 2).roundToInt()),
+                    filterQuality = FilterQuality.Medium,
+                )
+                // the ring knob sits on the middle of the ring, where the hue is, fading as the disc
+                // covers the ring
                 val mid = (inner + outer) / 2f
-                knob(o + Offset(cos(turn) * mid, -sin(turn) * mid), 26.2.dp.toPx() * k, pure)
-                knob(o + Offset(at[0] * r, at[1] * r), 10.75.dp.toPx(), current)
+                val ringKnob = discRingKnob(z)
+                if (ringKnob > 0f) knob(o + Offset(cos(turn) * mid, -sin(turn) * mid), 26.2.dp.toPx() * k * whole * ringKnob, pure, ringKnob)
+                knob(o + Offset(at[0] * r, at[1] * r), 10.75.dp.toPx() * whole, current)
             },
     )
     if (luma) {
@@ -1066,16 +1275,16 @@ private fun LumaSliders(m: ModelColor, coords: FloatArray) {
 }
 
 /** A colour knob: [fill] inside a thin white ring, over a soft shadow. */
-private fun DrawScope.knob(c: Offset, r: Float, fill: Color) {
+private fun DrawScope.knob(c: Offset, r: Float, fill: Color, alpha: Float = 1f) {
     drawIntoCanvas { canvas ->
         val shadow = Paint().apply {
-            color = Color(0x59000000)
+            color = Color.Black.copy(alpha = 0x59 / 255f * alpha)
             asFrameworkPaint().maskFilter = BlurMaskFilter(4.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
         }
         canvas.drawCircle(c + Offset(0f, 2.dp.toPx()), r, shadow)
     }
-    drawCircle(fill, r, c)
-    drawCircle(Color.White, r - 0.6.dp.toPx(), c, style = Stroke(1.2.dp.toPx()))
+    drawCircle(fill, r, c, alpha = alpha)
+    drawCircle(Color.White, r - 0.6.dp.toPx(), c, alpha = alpha, style = Stroke(1.2.dp.toPx()))
 }
 
 @Composable
@@ -1367,6 +1576,8 @@ private fun Palettes(vm: CanvasViewModel, c: ColorPick, listHeight: Dp) {
         // cards: three 120 tiles across
         contentPadding = if (cards) PaddingValues(start = 8.dp, end = 8.dp, bottom = 8.dp) else PaddingValues(start = 8.5.dp, end = 8.5.dp, bottom = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
+        flingBehavior = rememberScrollFling(),
+        overscrollEffect = rememberScrollEdges(),
     ) {
         itemsIndexed(vm.palettes) { i, p ->
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Pc.SetCell)) {
