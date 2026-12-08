@@ -1472,6 +1472,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The canvas window's size (pixels) and the screen's density, for what starts in its middle. */
     var windowSize = Offset.Zero
     var screenDensity = 2f
+    /** Physical pixel density (pixels per inch) of the display currently showing the canvas. */
+    var screenPpi = physicalPpi(app.resources.displayMetrics)
 
     /** Pixels a dp of the interface. */
     val density get() = screenDensity * interfaceShown
@@ -5185,6 +5187,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             QuickAction.FIT_CANVAS -> settleToFit()
             QuickAction.ACTUAL_SIZE -> {
                 session?.settleToActualSize()
+                followView()
+            }
+            QuickAction.PRINT_SIZE -> {
+                session?.settleToPrintSize(screenPpi)
                 followView()
             }
             QuickAction.ADD_TEXT -> addText()
