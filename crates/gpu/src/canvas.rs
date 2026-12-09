@@ -3217,9 +3217,11 @@ pub struct SecondStroke {
 const DUAL_CLASSIC: u32 = 1 << 16;
 
 impl SecondStroke {
-    /// The dual mode's number + 1, with [`DUAL_CLASSIC`] for the classic Normal combine.
+    /// The dual mode's number + 1, with [`DUAL_CLASSIC`] for the classic Normal combine,
+    /// and the second brush's blend mode + luminance flag in bits 17..25.
     fn uniform_mode(&self) -> u32 {
-        (self.mode + 1) | if self.classic { DUAL_CLASSIC } else { 0 }
+        let second_blend = self.style.blend | if self.style.luminance { STROKE_LUMINANCE } else { 0 };
+        (self.mode + 1) | if self.classic { DUAL_CLASSIC } else { 0 } | (second_blend << 17)
     }
 }
 
@@ -11964,8 +11966,11 @@ impl Canvas {
                 quad_bind(device, &self.pipelines.quad_layout, views, grain, &self.grain_sampler, &self.paper_view)
             };
             let laid = stroke.style.tool == StrokeTool::Laid;
-            let reads = laid || locked || stroke.style.blend != 0 || burns || stroke.style.luminance;
-            match (stroke.style.tool, reads || stroke.style.cut_as_mixed()) {
+            let second_blends = stroke.second.is_some_and(|d| d.style.blend != 0 || d.style.luminance);
+            match (
+                stroke.style.tool,
+                laid || locked || stroke.style.blend != 0 || second_blends || burns || stroke.style.luminance,
+            ) {
                 (StrokeTool::Paint | StrokeTool::Laid, true) => {
                     // recolour where the layer has alpha, or blend by a mode, burn edges or cut as
                     // mixed into the layer (which read the layer): into scratch, then back
