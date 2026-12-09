@@ -5105,6 +5105,103 @@ mod tests {
         }
     }
 
+    /// #553 (imported watercolour brushes blended and showed through wrongly): every stock brush
+    /// that paints wet or glazes, shared as a file and brought back, keeps every setting its file
+    /// holds (the wet mix, rendering, blend modes, flow, wet and burnt edges and the rest) and its
+    /// sizes, and still paints wet or glazes as it did. Two are written changed on purpose and
+    /// checked by what they keep: a grain fixed to the canvas, its scale over the width of the
+    /// picture written (see `as_written`), keeps its tile; our round tip, written as a picture
+    /// inside a bigger square, its most size grown to match, is as wide where half covered (as
+    /// `a_soft_round_brush_shared_and_brought_back_is_as_wide_and_as_soft` has it).
+    #[test]
+    fn wet_and_glazing_stock_brushes_shared_and_brought_back_keep_their_settings() {
+        let s = CanvasSession::new(32, 32);
+        let plain = Brush::round_pen().setting("rendering_mode");
+        let wet: Vec<(u32, u32, Brush)> = {
+            let st = s.shared.lock();
+            st.library
+                .iter()
+                .enumerate()
+                .flat_map(|(set, l)| {
+                    l.brushes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| b.mixes_wet() || b.setting("rendering_mode") != plain)
+                        .map(move |(i, b)| (set as u32, i as u32, b.clone()))
+                })
+                .collect()
+        };
+        assert!(wet.len() > 20, "{} wet or glazing stock brushes", wet.len());
+        // every one shared before any comes back: the first brought back makes the "Imported" set
+        // at the top of the library, moving the stock sets down one
+        let files: Vec<(&Brush, Vec<u8>)> = wet
+            .iter()
+            .map(|(set, index, was)| {
+                let file = s.brush_as_file(*set, *index);
+                (was, file.unwrap_or_else(|| panic!("{} (set {set}, brush {index}) not shared", was.name)))
+            })
+            .collect();
+        let (mut off, mut rounds, mut tiles) = (Vec::new(), Vec::new(), 0);
+        for (was, file) in files {
+            let keys = brushfile::read(&file).unwrap_or_else(|| panic!("{}'s file not read", was.name)).settings;
+            let back_set = s
+                .import_any_brushes(file, Some("Wet.brush".into()), 0)
+                .unwrap_or_else(|| panic!("{} not brought back", was.name));
+            let back = s.shared.lock().library[back_set as usize].brushes[0].clone();
+            let tiled = was.grain.mode == GrainMode::Texturized && was.grain_file_now().is_some();
+            for (key, _) in &keys {
+                let (a, b) = (was.setting(key), back.setting(key));
+                if (a - b).abs() > 2e-3 && !(tiled && key == "grain_scale") {
+                    off.push(format!("{}: {key} {a} -> {b}", was.name));
+                }
+            }
+            if tiled {
+                let (a, b) = (was.grain_tile(), back.grain_tile());
+                tiles += 1;
+                if (a - b).abs() > a * 1e-2 {
+                    off.push(format!("{}: grain tile {a} -> {b} px", was.name));
+                }
+            }
+            let (was_width, back_width) = if was.round_tip() {
+                // where its stamp is half covered, at its most size: the round tip's edge fades
+                // from its hardness's share of its radius out; brought back, the picture's middle row
+                let n = TEXTURE_SIZE;
+                let covered = back.shape.source.as_ref().map_or(0.0, |source| {
+                    let pixels = source.pixels.to_vec();
+                    pixels.get(n * (n / 2)..n * (n / 2 + 1)).map_or(0, |row| row.iter().filter(|&&v| v >= 128).count())
+                        as f32
+                        / n as f32
+                });
+                rounds.push(format!("{} {:.3}", was.name, back.biggest() / was.biggest()));
+                (was.biggest() * (1.0 + was.hardness) / 2.0, back.biggest() * covered)
+            } else {
+                (was.biggest(), back.biggest())
+            };
+            let tolerance = if was.round_tip() { 3e-2 } else { 1e-3 };
+            if (was_width - back_width).abs() > was_width * tolerance
+                || was.mixes_wet() != back.mixes_wet()
+                || was.laid_in_place() != back.laid_in_place()
+            {
+                off.push(format!(
+                    "{}: width {was_width} -> {back_width} px, wet {} -> {}, in place {} -> {}",
+                    was.name,
+                    was.mixes_wet(),
+                    back.mixes_wet(),
+                    was.laid_in_place(),
+                    back.laid_in_place()
+                ));
+            }
+        }
+        println!(
+            "{} wet or glazing stock brushes shared and brought back ({tiles} with grains fixed to the canvas, round tips' \
+             most sizes grown: {}); {} changes",
+            wet.len(),
+            rounds.join(", "),
+            off.len()
+        );
+        assert!(off.is_empty(), "{}", off.join("\n"));
+    }
+
     #[test]
     fn a_soft_round_brush_shared_and_brought_back_is_as_wide_and_as_soft() {
         // a stock brush drawn with our round tip at a medium hardness: its file's shape is that
