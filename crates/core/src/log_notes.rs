@@ -467,15 +467,19 @@ static GPU_PEAK_MB: AtomicU64 = AtomicU64::new(0);
 static GPU_BUDGET_MB: AtomicU64 = AtomicU64::new(0);
 const GPU_PEAK_STEP_MB: u64 = 256;
 
-/// The line telling what a canvas just made holds on the GPU: `textures` MB of its layers'
-/// `budget` (MB; 0: every layer kept on the GPU), and the most its undo history may take.
-pub(crate) fn gpu_budget_line(textures: u64, budget: u64, history_most: u64) -> String {
+/// The line telling what a canvas just made holds on the GPU: `textures` MB in all, `layers` MB of
+/// them its layers', against their `budget` (MB; 0: every layer kept on the GPU; the canvas's
+/// other textures come besides it), and the most its undo history may take.
+pub(crate) fn gpu_budget_line(textures: u64, layers: u64, budget: u64, history_most: u64) -> String {
     let budget = if budget == 0 {
         "no budget: every layer kept on the GPU".to_owned()
     } else {
-        format!("a budget of {budget} MB")
+        format!("their budget {budget} MB")
     };
-    format!("the canvas holds {textures} MB on the GPU, of {budget}; its undo history may take {history_most} MB")
+    format!(
+        "the canvas holds {textures} MB on the GPU, its layers {layers} MB of it ({budget}); its undo history may take \
+         {history_most} MB"
+    )
 }
 
 /// The line telling a new peak of what the canvas holds on the GPU (MB), of its `budget` (MB).
@@ -525,9 +529,11 @@ pub(crate) fn gpu_held_said() -> String {
 /// counts from it.
 pub(crate) fn canvas_on_gpu(canvas: &procraft_gpu::Canvas) {
     let (textures, budget) = (canvas.texture_bytes() >> 20, canvas.resident_budget() >> 20);
+    let (w, h) = canvas.size();
+    let layers = (canvas.layer_texture_count() as u64 * u64::from(w) * u64::from(h) * 4) >> 20;
     GPU_BUDGET_MB.store(budget, Ordering::Relaxed);
     GPU_PEAK_MB.store(textures, Ordering::Relaxed);
-    log::info!("{}", gpu_budget_line(textures, budget, canvas.history_most() >> 20));
+    log::info!("{}", gpu_budget_line(textures, layers, budget, canvas.history_most() >> 20));
 }
 
 /// A canvas `size` with `layers` was made (`None`: the artwork was left).
@@ -1250,12 +1256,14 @@ mod warning_and_pace_tests {
     #[test]
     fn the_gpu_s_memory_is_told_against_its_budget() {
         assert_eq!(
-            gpu_budget_line(96, 1536, 768),
-            "the canvas holds 96 MB on the GPU, of a budget of 1536 MB; its undo history may take 768 MB"
+            gpu_budget_line(804, 610, 628, 314),
+            "the canvas holds 804 MB on the GPU, its layers 610 MB of it (their budget 628 MB); its undo history may \
+             take 314 MB"
         );
         assert_eq!(
-            gpu_budget_line(96, 0, 768),
-            "the canvas holds 96 MB on the GPU, of no budget: every layer kept on the GPU; its undo history may take 768 MB"
+            gpu_budget_line(96, 64, 0, 768),
+            "the canvas holds 96 MB on the GPU, its layers 64 MB of it (no budget: every layer kept on the GPU); its \
+             undo history may take 768 MB"
         );
         assert_eq!(
             gpu_peak_line(1300, 1536),

@@ -598,8 +598,9 @@ impl crate::State {
         let mut unshown = None;
         let mut changed_ids = Vec::new();
         let (mut stores, mut stores_kept, mut store_files) = (Vec::new(), Vec::new(), Vec::new());
-        // shown but its canvas still being made (on another thread): made now, so the save has its
-        // picture for the gallery
+        // shown but its canvas not made yet: made now, so the save has its picture for the gallery.
+        // Not while another thread makes it (as the artwork opens): it would be made twice over,
+        // and what was opened is still what there is, saved as it is below
         if self.gpu.is_some() && self.canvas.is_none() {
             self.ensure_canvas();
         }

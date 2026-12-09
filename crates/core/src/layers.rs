@@ -419,6 +419,31 @@ pub(crate) fn canvas_budget(width: u32, height: u32) -> u64 {
     if budget == 0 { 0 } else { budget.saturating_sub(CANVAS_LAYERS * per).max(per.max(1)) }
 }
 
+/// [`canvas_budget`] for a canvas being made now: no more than the memory free leaves room for,
+/// the canvas's other textures counted first (a layer's worth at least). A device the system has
+/// left little memory opens a big artwork with fewer of its layers on the GPU, the rest kept
+/// compressed until needed, rather than having the app closed for its memory as it opens (a
+/// tablet of 6 GB with 1.2 GB free was, opening 20 layers of 4000 px square, #551). As it is
+/// where the system doesn't say what it has free. `layers`: how many it opens with (told in the
+/// log when fewer go on the GPU for it).
+pub(crate) fn opening_budget(width: u32, height: u32, layers: usize) -> u64 {
+    let budget = canvas_budget(width, height);
+    let per = (u64::from(width) * u64::from(height) * 4).max(1);
+    let Some(spare) = crate::device::memory_to_spare().filter(|_| budget > 0) else { return budget };
+    let room = spare.saturating_sub(CANVAS_LAYERS * per).max(per);
+    let fit = |b: u64| layers.min(procraft_gpu::most_resident(b, width, height));
+    if fit(room) < fit(budget) {
+        log::info!(
+            "the layers' textures kept to {} MB for the memory free now ({} MB past what is left to \
+             the system; their budget {} MB)",
+            room >> 20,
+            spare >> 20,
+            budget >> 20
+        );
+    }
+    budget.min(room)
+}
+
 /// How many layers a canvas holds, has, and of which kinds.
 #[derive(uniffi::Record)]
 pub struct LayerStats {

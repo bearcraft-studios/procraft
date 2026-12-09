@@ -122,6 +122,8 @@ mod modes;
 mod named_layouts;
 mod odd_strokes;
 mod open_marks;
+#[cfg(test)]
+mod open_memory_tests;
 mod pacing;
 mod palettes;
 mod pick;
@@ -1037,6 +1039,11 @@ pub(crate) struct State {
     pub(crate) unreadable_untold: Vec<procraft_engine::document::LayerId>,
     /// Let go of (see [`CanvasSession::release_canvas`]): no canvas is made again.
     pub(crate) closed: bool,
+    /// The canvas is being made on another thread, the state let go between its layers (see
+    /// [`Shared::make_canvas`]): none is made beside it here, which would hold the artwork's
+    /// layers on the GPU twice over (a save as the artwork was left while it opened did, and a
+    /// tablet of 6 GB closed the app).
+    pub(crate) canvas_making: bool,
     /// A model open to paint on, in place of the flat canvas (the document is its current
     /// texture set's).
     pub(crate) scene: Option<Box<scene3d::Scene>>,
@@ -1685,8 +1692,9 @@ impl State {
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(crate) fn ensure_canvas(&mut self) {
         // one that couldn't be made isn't made again: what was opened stays, and a save writes it;
-        // nor one whose pixels went with a lost device (it would be empty)
-        if self.canvas.is_some() || self.closed || self.canvas_failed || self.pixels_lost {
+        // nor one whose pixels went with a lost device (it would be empty); nor one beside the one
+        // being made on another thread (what was opened is still what there is meanwhile)
+        if self.canvas.is_some() || self.closed || self.canvas_failed || self.pixels_lost || self.canvas_making {
             return;
         }
         let Some(gpu) = self.gpu.clone() else { return };
@@ -2843,12 +2851,37 @@ impl Shared {
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(crate) fn make_canvas_untold(&self) -> Result<(), procraft_gpu::GpuError> {
         let (gpu, doc, ids) = {
-            let st = self.lock();
-            let Some(gpu) = st.gpu.as_ref().filter(|_| st.canvas.is_none() && !st.closed && !st.pixels_lost) else {
+            let mut st = self.lock();
+            let Some(gpu) =
+                st.gpu.as_ref().filter(|_| st.canvas.is_none() && !st.closed && !st.pixels_lost && !st.canvas_making)
+            else {
                 return Ok(());
             };
-            (gpu.clone(), st.doc.clone(), st.pending_pixels.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+            let made = (gpu.clone(), st.doc.clone(), st.pending_pixels.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            st.canvas_making = true;
+            made
         };
+        /// Says the canvas is no longer being made as this ends, however it ends.
+        struct Made<'a>(&'a Shared);
+        impl Drop for Made<'_> {
+            fn drop(&mut self) {
+                self.0.lock().canvas_making = false;
+            }
+        }
+        let made = Made(self);
+        let outcome = self.make_canvas_from(&gpu, &doc, &ids);
+        drop(made);
+        outcome
+    }
+
+    /// [`Shared::make_canvas_untold`]'s work, the canvas noted as being made: the canvas for `doc`
+    /// made with the opened layers `ids` on `gpu`, and put in place if nothing changed meanwhile.
+    fn make_canvas_from(
+        &self,
+        gpu: &Gpu,
+        doc: &Document,
+        ids: &[procraft_engine::document::LayerId],
+    ) -> Result<(), procraft_gpu::GpuError> {
         // none if the artwork changed meanwhile: what is made is let go
         let opened = |i: usize| {
             let id = ids.get(i)?;
@@ -2859,12 +2892,14 @@ impl Shared {
                 saved.read(id, hash);
             }
         };
-        let made = canvas_of_opened(&gpu, &doc, &ids, opened, read);
+        let made = canvas_of_opened(gpu, doc, ids, opened, read);
         let mut st = self.lock();
+        // (made: one may be made here again below, if this one is stale)
+        st.canvas_making = false;
         if st.canvas.is_some() {
             return Ok(());
         }
-        let same = st.doc == doc && st.pending_pixels.iter().map(|(id, _)| *id).eq(ids.iter().copied());
+        let same = st.doc == *doc && st.pending_pixels.iter().map(|(id, _)| *id).eq(ids.iter().copied());
         match made {
             Ok((c, hashes, unread)) if same => {
                 st.layers_unread(unread);
@@ -2902,6 +2937,16 @@ impl Shared {
     }
 }
 
+/// What a test does after each opened layer is put on a canvas being made on its thread (see
+/// [`canvas_of_opened`]): told the layer's place among those opened and the canvas so far.
+#[cfg(test)]
+type AfterLayerPut = Box<dyn FnMut(usize, &Canvas)>;
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static AFTER_LAYER_PUT: std::cell::RefCell<Option<AfterLayerPut>> = const { std::cell::RefCell::new(None) };
+}
+
 /// What [`canvas_of_opened`] makes: the canvas, each layer's hash as read, and the layers that
 /// couldn't be read (they show empty).
 type MadeCanvas =
@@ -2931,7 +2976,8 @@ fn canvas_of_opened(
     let started = std::time::Instant::now();
     let made = gpu.checked(|| {
         let (w, h) = (doc.width(), doc.height());
-        let budget = crate::layers::canvas_budget(w, h);
+        // (no more than the memory free holds now)
+        let budget = crate::layers::opening_budget(w, h, ids.len());
         // each file decoded and its compressed copy made on the readers' threads: those below the
         // top layers that fit are parked, those that fit keep it, so letting them go later needs
         // no reading back
@@ -3009,6 +3055,14 @@ fn canvas_of_opened(
             if let Err(e) = put {
                 failed = Some(e);
                 return false;
+            }
+            #[cfg(test)]
+            {
+                // (taken out while it runs: what it does may make a canvas too)
+                if let Some(mut after) = AFTER_LAYER_PUT.with(|a| a.borrow_mut().take()) {
+                    after(i, c);
+                    AFTER_LAYER_PUT.with(|a| *a.borrow_mut() = Some(after));
+                }
             }
             true
         });
@@ -3340,6 +3394,7 @@ impl CanvasSession {
             unreadable: std::collections::HashSet::new(),
             unreadable_untold: Vec::new(),
             closed: false,
+            canvas_making: false,
             fit_insets: [0.0; 4],
             room_insets: [0.0; 4],
             backdrops: Vec::new(),
