@@ -11353,16 +11353,11 @@ impl Canvas {
                 quad_bind(device, &self.pipelines.quad_layout, views, grain, &self.grain_sampler, &self.paper_view)
             };
             let laid = stroke.style.tool == StrokeTool::Laid;
-<<<<<<< HEAD
-            let reads = laid || locked || stroke.style.blend != 0 || burns || stroke.style.luminance;
-            match (stroke.style.tool, reads || stroke.style.cut_as_mixed()) {
-=======
             let second_blends = stroke.second.is_some_and(|d| d.style.blend != 0 || d.style.luminance);
             match (
                 stroke.style.tool,
                 laid || locked || stroke.style.blend != 0 || second_blends || burns || stroke.style.luminance,
             ) {
->>>>>>> a757441d (fix(gpu,core): resolve merge formatting and clippy issues)
                 (StrokeTool::Paint | StrokeTool::Laid, true) => {
                     // recolour where the layer has alpha, or blend by a mode, burn edges or cut as
                     // mixed into the layer (which read the layer): into scratch, then back
