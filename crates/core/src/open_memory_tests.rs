@@ -19,11 +19,11 @@ const MB: f64 = (1u64 << 20) as f64;
 /// Layer `k`'s pixels, premultiplied: squares of colour and holes, a different picture for each.
 fn layer_pixels(w: u32, h: u32, k: usize) -> Vec<u8> {
     let mut px = vec![0u8; w as usize * h as usize * 4];
-    for (i, p) in px.chunks_exact_mut(4).enumerate() {
+    for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (x, y) = (i % w as usize, i / w as usize);
-        if (x / 16 + y / 16 + k) % 3 != 0 {
+        if !(x / 16 + y / 16 + k).is_multiple_of(3) {
             let a = 255u8;
-            p.copy_from_slice(&[(x * 7 + k * 40) as u8 & a, (y * 5) as u8 & a, (k * 30) as u8, a]);
+            *p = [(x * 7 + k * 40) as u8 & a, (y * 5) as u8 & a, (k * 30) as u8, a];
         }
     }
     px
