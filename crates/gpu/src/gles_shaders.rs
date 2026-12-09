@@ -173,9 +173,12 @@ fn translate_module(label: &str, module: &naga::Module) -> Vec<Translated> {
 
 /// Every shader the app makes translates for GLSL ES 3.10 and 3.20, every entry point of it, and
 /// none needs more storage buffers in a stage than an OpenGL ES device has (8). Every shader file
-/// is in one of the modules: a new one left out of [`SHADERS`] fails here.
+/// is in one of the modules checked here.
 #[test]
 fn every_shader_translates_for_opengl_es_3_1_and_3_2() {
+    let outside = crate::canvas::outside_transform_source();
+    let shaders: Vec<_> =
+        SHADERS.iter().copied().chain([("transform with off-canvas tiles", outside.as_str())]).collect();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
     let mut files = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
@@ -186,13 +189,13 @@ fn every_shader_translates_for_opengl_es_3_1_and_3_2() {
             files += 1;
             let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
             assert!(
-                SHADERS.iter().any(|(_, source)| source.replace("\r\n", "\n").contains(&text)),
+                shaders.iter().any(|(_, source)| source.replace("\r\n", "\n").contains(&text)),
                 "{} is in none of the shaders checked",
                 path.display()
             );
         }
     }
-    let all: Vec<Translated> = SHADERS.iter().flat_map(|(label, source)| translate(label, source)).collect();
+    let all: Vec<Translated> = shaders.iter().flat_map(|(label, source)| translate(label, source)).collect();
     let failed: Vec<String> =
         all.iter().flat_map(|t| t.failed.iter().map(move |why| format!("{}: {why}", t.entry))).collect();
     let too_many: Vec<String> = all
@@ -205,7 +208,7 @@ fn every_shader_translates_for_opengl_es_3_1_and_3_2() {
     println!(
         "{files} shader files in {} modules, {} entry points, {} translations: {} failed; most storage buffers \
          {most_buffers:?}, most storage textures {most_textures:?}",
-        SHADERS.len(),
+        shaders.len(),
         all.len(),
         all.len() * 2,
         failed.len()
@@ -221,6 +224,19 @@ fn the_drawn_copies_shaders_translate_for_opengl_es_3_1_and_3_2() {
     let mut all = translate("drawn copy of floats", &crate::stale::drawn_copy_source(false));
     all.extend(translate("drawn copy of unsigned integers", &crate::stale::drawn_copy_source(true)));
     assert_eq!(all.len(), 4, "two entry points each");
+    let failed: Vec<String> =
+        all.iter().flat_map(|t| t.failed.iter().map(move |why| format!("{}: {why}", t.entry))).collect();
+    assert!(failed.is_empty(), "failed for OpenGL ES:\n{}", failed.join("\n"));
+}
+
+/// Each pipeline the canvas is shown by (the display's shader with each average's constants: see
+/// `Average` in canvas.rs) translates for GLSL ES 3.10 and 3.20 as well, both of its entry points
+/// that take them.
+#[test]
+fn the_canvas_s_display_pipelines_translate_for_opengl_es_3_1_and_3_2() {
+    let sources = crate::canvas::display_sources();
+    assert_eq!(sources.len(), 6, "six averages");
+    let all: Vec<Translated> = sources.iter().flat_map(|(label, source)| translate(label, source)).collect();
     let failed: Vec<String> =
         all.iter().flat_map(|t| t.failed.iter().map(move |why| format!("{}: {why}", t.entry))).collect();
     assert!(failed.is_empty(), "failed for OpenGL ES:\n{}", failed.join("\n"));

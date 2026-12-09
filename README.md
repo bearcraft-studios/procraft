@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/app-icon/procraft-1024.png" alt="ProCraft's app icon: a paintbrush in a warm-to-cool blend on a black tile" width="128">
+  <img src="assets/app-icon/procraft-1024.png" alt="ProCraft's app icon: a paintbrush in a warm-to-cool blend, in a black outline, on a black tile" width="128">
 </p>
 
 <h1 align="center">ProCraft</h1>
@@ -29,6 +29,11 @@
 
 <p align="center">
   <sub>From <a href="https://github.com/bearcraft-studios/procraft/releases">Releases</a>: Android tablets take the <code>arm64.apk</code> (the <code>legacy-armeabi-v7a.apk</code> is only for older 32-bit tablets), or Obtainium, for updates; Windows the <code>windows-x64</code> <code>.msi</code> installer or portable <code>.zip</code> (the <code>windows-arm64</code> ones are only for ARM laptops, such as Snapdragon ones: any other PC says "This app can't run on your PC"); Linux the <code>.AppImage</code>, the <code>.deb</code> or the <code>.tar.gz</code> (videos and PDFs there use the system's <code>ffmpeg</code> and <code>poppler-utils</code>); iPads the <code>ipados-unsigned.ipa</code>, with a sideloading tool (<a href="#installing-on-an-ipad">how</a>).</sub>
+</p>
+
+<p align="center">
+  <img src="assets/app-icon/procraft-pocket-256.png" alt="ProCraft Pocket's app icon: the same paintbrush in a black outline on a dark cream tile" width="56" align="absmiddle">&nbsp;&nbsp;
+  <b>ProCraft Pocket</b>
 </p>
 
 <p align="center">
@@ -80,6 +85,7 @@ Brushes come in from a file manager (open with ProCraft) or from the brush libra
 | `.gbr`, `.gih`, `.vbr` (GIMP) | tips (each image of a pipe, the shape of a generated brush) made into ProCraft brushes | not yet |
 | `.kpp`, `.bundle` (Krita) | made into ProCraft brushes | **Krita brushes** plugin: drawn as Krita draws them, with a Krita brush studio of its own |
 | `.sut`, `.sutg` (Clip Studio Paint) | made into ProCraft brushes; textures it keeps encrypted come in as their previews | not yet |
+| A picture (`.png`, `.jpg`) of ibisPaint brush QR codes, through **Add from File** | each code's settings made into a ProCraft brush on a round tip; a code holds no pictures, so patterns and textures don't come | not yet |
 
 <sub>A brush made from another app's file keeps its look as closely as ProCraft's engine allows; a plugin engine draws it the way that app does. Plugins are off until you turn them on in Prefs › Plugins.</sub>
 

@@ -30,6 +30,8 @@ mod auto_bars;
 mod bars;
 mod big_pictures;
 #[cfg(test)]
+mod big_stamp_tests;
+#[cfg(test)]
 mod blank_grain_tests;
 mod blend_wheel;
 #[cfg(test)]
@@ -127,13 +129,17 @@ mod pickers;
 #[cfg(test)]
 mod psd_fit_tests;
 mod scroll;
+#[cfg(test)]
+mod vector_cut_speed_tests;
 /// A picker plugin's picture compiled: whose it is, its code, the keys it reads its controls by.
 pub(crate) type PickerProgram = (String, Arc<str>, Option<Arc<[String]>>, Arc<procraft_gpu::PictureProgram>);
+mod app_api;
 #[cfg(test)]
 #[path = "desktop_trail_tests.rs"]
 mod desktop_trail_bench;
 #[cfg(test)]
 mod heavy_tests;
+mod layer_fingers;
 #[cfg(test)]
 mod outline_tests;
 mod paper_picture;
@@ -152,6 +158,7 @@ mod plugin_migrate_tests;
 mod plugin_panel;
 mod plugin_run;
 mod plugin_v2;
+mod plugin_work;
 mod plugins;
 mod pour;
 mod presets;
@@ -250,7 +257,7 @@ pub use animation::{
     AnimationPlayback, AnimationSettings, FramePicture, FrameRate, PlayStep, animation_next_due, animation_next_step,
     export_fps_at, export_fps_fraction, export_fps_label, frame_rate,
 };
-pub use app_log::{build_commit, process_line};
+pub use app_log::{build_commit, process_line, write_log_to_share};
 pub use auto_bars::{BarsStep, auto_bars_step, bars_cover_canvas};
 pub use bars::{BarHang, BarLayout, BarPlace, BarSides, EdgeCollapse, HangSide, LayoutBar, WindowEdge, bar_layout_key};
 pub use big_pictures::{big_pictures_left, wait_for_big_pictures};
@@ -350,12 +357,12 @@ pub use plugin_filter::PluginFilterShown;
 pub use plugin_panel::{PanelBrush, PanelPoint, PanelRow, PluginPanel};
 pub use plugin_run::set_memory_available;
 pub use plugins::{
-    FULL_ACCESS_WARNING, InterfacePart, NoticeKind, PluginAction, PluginChoice, PluginControl, PluginFeature,
-    PluginFileKind, PluginFolder, PluginHeader, PluginInfo, PluginMenuPlace, PluginOffer, PluginPart, PluginPicture,
-    PluginPlace, PluginPlatform, PluginPressed, PluginRequest, PluginResponse, PluginSlider, PluginSource,
-    PluginSwitch, PluginTexture, Plugins, SafeModeOffer, SliderLook, plugin_file_most_bytes, plugin_slider_along,
-    plugin_slider_at, plugin_slider_choice, plugin_slider_choices, plugin_slider_chosen, plugin_slider_shown,
-    plugin_slider_whole,
+    DrawnAlign, DrawnOp, DrawnPanel, DrawnPointer, DrawnRect, FULL_ACCESS_WARNING, InterfacePart, NoticeKind,
+    PluginAction, PluginChoice, PluginControl, PluginFeature, PluginFileKind, PluginFolder, PluginHeader, PluginInfo,
+    PluginMenuPlace, PluginOffer, PluginPart, PluginPicture, PluginPlace, PluginPlatform, PluginPressed, PluginRequest,
+    PluginResponse, PluginSlider, PluginSource, PluginSwitch, PluginTexture, Plugins, SafeModeOffer, SliderLook,
+    WEB_PANEL_SCHEME, WebAnswer, WebPanel, plugin_file_most_bytes, plugin_slider_along, plugin_slider_at,
+    plugin_slider_choice, plugin_slider_choices, plugin_slider_chosen, plugin_slider_shown, plugin_slider_whole,
 };
 pub use presets::{
     CanvasPreset, P3, SRGB, custom_canvas_kept, custom_canvas_start, per_inch, preset_height, preset_label,
@@ -382,7 +389,7 @@ pub use reference_window::{
     ReferencePictureSize, ReferencePlace, ReferenceShows, ReferenceSize, ReferenceWindowState, reference_picture_size,
     reference_window_first_size, reference_window_fitted, reference_window_size,
 };
-pub use row_drag::{ROW_HOLD_STILL, RowAside, RowDragNow, RowDragging};
+pub use row_drag::{ROW_HOLD_EDGE, ROW_HOLD_STILL, RowAside, RowDragNow, RowDragging};
 pub use run_ends::{
     CRASH_TARGET, CrashLine, Ended, LoggedRun, RUN_CRASHED, RUN_ENDING, RUN_STARTING_AGAIN, RUN_STOPPED,
     last_runs_in_folder, last_runs_said, log_of_run, run_end_in_folder, runs_in_log,
@@ -765,6 +772,8 @@ pub(crate) struct State {
     /// the steps the canvas then put back had made (redo only while that hasn't changed).
     crop_undo: Option<(Box<Canvas>, Document)>,
     crop_redo: Option<(Box<Canvas>, Document, u64)>,
+    opened_crop: Option<project::history_file::CropHistory>,
+    opened_history: Option<Arc<project::history_file::ProjectHistory>>,
     /// The text layer being edited, the document as the edit began, and the width changes made
     /// inside it.
     text_edit: Option<text::TextEdit>,
@@ -783,6 +792,10 @@ pub(crate) struct State {
     /// Plugins' layers as their items were last laid: where each item reached, so an edit lays
     /// again only what it changes.
     pub(crate) laid: std::collections::HashMap<procraft_engine::document::LayerId, plugin_layers::Laid>,
+    /// Plugins' layers as they were opened from the artwork's file, by the canvas made of it and
+    /// their pixels' version then: as their items laid them when it was saved (nothing else changes
+    /// such a layer's pixels), where each item reached not yet known.
+    pub(crate) opened_laid: std::collections::HashMap<procraft_engine::document::LayerId, (u64, u64)>,
     /// How many times plugins' layers were laid again whole, and how many times only in part.
     pub(crate) lays: [u64; 2],
     /// Plugins' layers' items as their plugins last gave them to draw, for asking again; and how
@@ -920,6 +933,18 @@ pub(crate) struct State {
     /// The [`State::revision`] version 2 plugins were last told the layers changed at
     /// (`layer.change`): told again, at most once a frame, when it moves on.
     pub(crate) v2_told_revision: u64,
+    /// What version 2 plugins listening were last told, each told again at most once a frame as
+    /// it changes: the layer painting goes to (`layer.select`) and the view settled on (zoom, turn
+    /// in degrees, and where the canvas's corner shows: `view.change`), kept while there are
+    /// plugins; and, only while a plugin listens (the first frame one does takes them in), the
+    /// layers there were at a revision (`layer.delete`, for those gone) and the selection at a
+    /// revision and a [`State::selection_version`] (`selection.change`).
+    pub(crate) v2_told_current: u64,
+    pub(crate) v2_told_layers: Option<(u64, Vec<u64>)>,
+    pub(crate) v2_told_selection: Option<(u64, u64, Option<procraft_engine::selection::Mask>)>,
+    pub(crate) v2_told_view: Option<[f32; 4]>,
+    /// Counts the selections shown ([`State::show_selection`]): the selection changed.
+    pub(crate) selection_version: u64,
     /// The brush a plugin's brush studio edits (set, index), while it is open; and whether a plugin
     /// changed a brush, or gave the library a set, since the app last asked.
     pub(crate) engine_studio: Option<(usize, usize)>,
@@ -929,6 +954,9 @@ pub(crate) struct State {
     /// A pen or finger is on the pad, its stroke open: the pad isn't drawn again with a changed
     /// brush until it lifts (see [`CanvasSession::sync_pad`]).
     pub(crate) pad_touching: bool,
+    /// How often the pad's kept strokes were replaced, cleared or drawn again in place: a redraw
+    /// on its second picture begun before then no longer stands (see [`CanvasSession::sync_pad`]).
+    pub(crate) pad_epoch: u64,
     /// The pad drawn as a sphere, the flat pad's strokes set aside meanwhile.
     pub(crate) sphere: Option<crate::studio::SpherePad>,
     pub(crate) frame_interval_ms: f32,
@@ -1040,6 +1068,11 @@ pub(crate) struct State {
     pub(crate) revision: u64,
     /// The open transform, how its handles act and how it resamples.
     transform: Option<procraft_engine::transform::Transform>,
+    /// What of the open transform's layers is painted on the canvas, as it began (where the
+    /// paint kept off the canvas is moved from with it).
+    transform_visible: procraft_engine::geom::IRect,
+    /// Paint a transform moves off the canvas is kept with its layer (a setting, off: cut off).
+    keep_off_canvas: bool,
     /// A plugin's layer being transformed: the layer and the ids of the items moving, which are
     /// moved as items as it ends; and whether its pixels were as its items were last laid as it
     /// began (the transform puts them back so before they move).
@@ -1662,9 +1695,18 @@ impl State {
         let made = canvas_of_opened(&gpu, &self.doc, &ids, |i| pending.get(i).map(|(_, p)| p.clone()), |_, _| {});
         match made {
             Ok((c, hashes, unread)) => {
+                // its plugins' layers as they were saved, those whose pixels were read
+                self.opened_laid = if ids.is_empty() {
+                    std::collections::HashMap::new()
+                } else {
+                    let opened = |l: &&procraft_engine::document::Layer| l.plugin.is_some() && !unread.contains(&l.id);
+                    self.doc.layers().iter().filter(opened).map(|l| (l.id, (c.id(), c.layer_version(l.id)))).collect()
+                };
                 self.layers_unread(unread);
                 self.canvas = Some(c);
-                self.put_opened_stores(&hashes);
+                if !self.restore_opened_history(&hashes) {
+                    self.put_opened_stores(&hashes);
+                }
                 // what its filter layers run, as the plugins on offer them
                 self.give_layer_filters();
             }
@@ -2183,6 +2225,76 @@ const LIFT_WAITS: u8 = 1;
 /// A frame took the stroke's end: the app is to be told ([`TouchCommand::StrokeEnded`]).
 const LIFT_ENDED: u8 = 2;
 
+/// The artwork as it is now taken as told to version 2 plugins (what a plugin changed tells no
+/// plugin, so none sets another off).
+pub(crate) fn told_as_is(st: &mut State) {
+    st.v2_told_revision = st.revision;
+    st.v2_told_current = st.doc.current().0;
+    if st.v2_told_layers.is_some() {
+        st.v2_told_layers = Some((st.revision, st.doc.layer_ids().map(|id| id.0).collect()));
+    }
+    if st.v2_told_selection.is_some() {
+        st.v2_told_selection = Some((st.revision, st.selection_version, st.selection.clone()));
+    }
+    st.v2_told_view = view_told(st);
+}
+
+/// The view as `view.change` tells it: the one it settles on (zoom, turn in degrees, and where the
+/// canvas's corner shows).
+fn view_told(st: &State) -> Option<[f32; 4]> {
+    let view = st.view_motion.as_ref().map(|m| m.to).or(st.view)?;
+    let corner = view.to_screen().apply(Vec2::new(0.0, 0.0));
+    Some([view.zoom(), view.rotation().to_degrees(), corner.x, corner.y])
+}
+
+/// What version 2 plugins listening are told as a frame is asked for, each at most once a frame and
+/// only as it changes: the layer painting goes to (`layer.select`), the layers gone since the
+/// layers last changed (`layer.delete`), the selection (`selection.change`) and the view
+/// (`view.change`). What costs more than a look (the layers' list, the selection) is kept only
+/// while a plugin listens.
+fn tell_v2_frame(st: &mut State, hooks: &Arc<hooks::Hooks>) {
+    use plugin_host::PluginEvent as Event;
+    let current = st.doc.current().0;
+    if std::mem::replace(&mut st.v2_told_current, current) != current && hooks.v2_listens(Event::LayerSelect) {
+        hooks.post_v2(Event::LayerSelect, &serde_json::json!({ "id": current }));
+    }
+    if !hooks.v2_listens(Event::LayerDelete) {
+        st.v2_told_layers = None;
+    } else if st.v2_told_layers.as_ref().is_none_or(|(at, _)| *at != st.revision) {
+        let ids: Vec<u64> = st.doc.layer_ids().map(|id| id.0).collect();
+        let gone: Vec<u64> = match &st.v2_told_layers {
+            Some((_, before)) => before.iter().copied().filter(|id| !ids.contains(id)).collect(),
+            None => Vec::new(),
+        };
+        st.v2_told_layers = Some((st.revision, ids));
+        for id in gone {
+            hooks.post_v2(Event::LayerDelete, &serde_json::json!({ "id": id }));
+        }
+    }
+    // (a selection is kept by an undo step, or shown as it is made: the one told kept to tell a
+    // change from none, only while a plugin listens)
+    if !hooks.v2_listens(Event::SelectionChange) {
+        st.v2_told_selection = None;
+    } else {
+        let at = (st.revision, st.selection_version);
+        if st.v2_told_selection.as_ref().is_none_or(|(revision, version, _)| (*revision, *version) != at) {
+            let changed = st.v2_told_selection.as_ref().is_some_and(|(_, _, told)| *told != st.selection);
+            st.v2_told_selection = Some((at.0, at.1, st.selection.clone()));
+            if changed {
+                let empty = st.selection.as_ref().is_none_or(|m| m.is_empty());
+                hooks.post_v2(Event::SelectionChange, &serde_json::json!({ "empty": empty }));
+            }
+        }
+    }
+    if let Some(seen) = view_told(st)
+        && st.v2_told_view.replace(seen).is_some_and(|told| told != seen)
+        && hooks.v2_listens(Event::ViewChange)
+    {
+        let [zoom, rotation, x, y] = seen;
+        hooks.post_v2(Event::ViewChange, &serde_json::json!({ "zoom": zoom, "rotation": rotation, "x": x, "y": y }));
+    }
+}
+
 impl Shared {
     #[track_caller]
     pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, State> {
@@ -2697,6 +2809,11 @@ impl Shared {
                 hooks.post_v2(event, &serde_json::json!({ "revision": st.revision }));
             }
         }
+        if st.plugin_stepping == 0
+            && let Some(hooks) = st.hooks.clone()
+        {
+            tell_v2_frame(st, &hooks);
+        }
         if st.holding_frames {
             st.frame_held = true;
             return;
@@ -2753,7 +2870,9 @@ impl Shared {
                 st.layers_unread(unread);
                 st.pending_pixels.clear();
                 st.canvas = Some(c);
-                st.put_opened_stores(&hashes);
+                if !st.restore_opened_history(&hashes) {
+                    st.put_opened_stores(&hashes);
+                }
             }
             Ok((stale, _, unread)) => {
                 // let go of before the next is made: two canvases at once took a 4 GB phone's GPU
@@ -3021,6 +3140,7 @@ impl CanvasSession {
         // the round pen to paint, the soft airbrush to erase, the round brush to smudge
         let [paint_brush, erase_brush, smudge_brush] =
             [(1, 0), (3, 0), (2, 0)].map(|origin| brush_library::place_of(&shelf, origin));
+        let painted_on = doc.current().0;
         let state = State {
             doc,
             view: None,
@@ -3038,6 +3158,7 @@ impl CanvasSession {
             layer_steps: Vec::new(),
             last_cut: None,
             laid: std::collections::HashMap::new(),
+            opened_laid: std::collections::HashMap::new(),
             lays: [0; 2],
             drawn_items: std::cell::RefCell::new(Vec::new()),
             items_asked: std::cell::Cell::new(0),
@@ -3061,6 +3182,8 @@ impl CanvasSession {
             sound_hover: None,
             input: procraft_engine::stroke::InputSettings::default(),
             crop_redo: None,
+            opened_crop: None,
+            opened_history: None,
             library: shelf,
             libraries: brush_libraries::Libraries::default(),
             shipped,
@@ -3115,10 +3238,16 @@ impl CanvasSession {
             library_kept: None,
             plugin_stepping: 0,
             v2_told_revision: 0,
+            v2_told_current: painted_on,
+            v2_told_layers: None,
+            v2_told_selection: None,
+            v2_told_view: None,
+            selection_version: 0,
             engine_studio: None,
             brushes_changed: false,
             pad_sample: false,
             pad_touching: false,
+            pad_epoch: 0,
             sphere: None,
             frame_interval_ms: 0.0,
             error: None,
@@ -3150,6 +3279,8 @@ impl CanvasSession {
             tracking_since: None,
             revision: 0,
             transform: None,
+            transform_visible: procraft_engine::geom::IRect::EMPTY,
+            keep_off_canvas: false,
             transform_items: None,
             transform_mode: procraft_engine::transform::TransformMode::Freeform,
             interpolation: transform::Interpolation::Bilinear,
@@ -3377,6 +3508,16 @@ impl CanvasSession {
         let n = samples.len();
         self.stroke_begin_held(&mut guard, pointer, samples);
         self.shared.watch_lag(&guard, n, arrived);
+        // version 2 plugins subscribed are told, once the canvas is let go
+        let told = guard.v2_listener(true, plugin_host::PluginEvent::StrokeStart);
+        let tool = guard.tool;
+        drop(guard);
+        if let Some(hooks) = told {
+            hooks.post_v2(
+                plugin_host::PluginEvent::StrokeStart,
+                &serde_json::json!({ "tool": plugin_api::tool_name(tool) }),
+            );
+        }
     }
 
     /// More input for the stroke (including the samples batched in between). While the session's
@@ -4408,12 +4549,10 @@ impl CanvasSession {
         let told = st.v2_listener(changed, plugin_host::PluginEvent::ToolChange);
         drop(st);
         if let Some(hooks) = told {
-            let name = match tool {
-                ToolKind::Paint => "paint",
-                ToolKind::Erase => "erase",
-                ToolKind::Smudge => "smudge",
-            };
-            hooks.post_v2(plugin_host::PluginEvent::ToolChange, &serde_json::json!({ "tool": name }));
+            hooks.post_v2(
+                plugin_host::PluginEvent::ToolChange,
+                &serde_json::json!({ "tool": plugin_api::tool_name(tool) }),
+            );
         }
     }
 
@@ -4699,7 +4838,7 @@ impl CanvasSession {
                 || st.plugin_steps().is_some_and(|(undo, _)| undo)
                 || st.liquify_open()
                 || st.canvas_can_step(true)
-                || st.crop_undo.is_some()
+                || st.has_crop_undo()
                 || st.shape.is_some()
                 || st.adjust.touched()
                 || st.text_edit.as_ref().is_some_and(|e| e.has_step(true)),
@@ -4722,6 +4861,8 @@ impl CanvasSession {
                     quickshape::ShapeEdit::can_redo,
                 ) || st.text_edit.as_ref().is_some_and(|e| e.has_step(false))
                     || st.plugin_steps().is_some_and(|(_, redo)| redo)
+                    // an adjustment open: its own steps undone
+                    || st.adjust.can_redo()
             },
             zoom: st.view.map_or(1.0, |v| v.zoom()),
             frames: st.frames,

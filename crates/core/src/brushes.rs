@@ -718,6 +718,16 @@ impl CanvasSession {
         if let Some(hooks) = st.hooks.clone() {
             crate::plugin_brushes::look_of(&hooks, st.brush(st.tool), false);
         }
+        // version 2 plugins subscribed are told, once the canvas is let go
+        let event = crate::plugin_host::PluginEvent::BrushChange;
+        let told = st.v2_listener((set, index) != before, event).map(|hooks| {
+            let name = st.library.get(set).and_then(|s| s.brushes.get(index)).map(|b| b.name.clone());
+            (hooks, name, st.tool)
+        });
+        drop(st);
+        if let Some((hooks, name, tool)) = told {
+            hooks.post_v2(event, &serde_json::json!({ "name": name, "tool": crate::plugin_api::tool_name(tool) }));
+        }
         true
     }
 
@@ -752,6 +762,23 @@ impl CanvasSession {
     pub fn brush_preview(&self, set: u32, index: u32, width: u32, height: u32) -> Option<ThumbnailImage> {
         let brush = self.library_brush_to_preview(set, index)?;
         self.sample_stroke(brush, width, height, true, Some((set, index)))
+    }
+
+    /// What brush `index` of `set`'s row picture shows, as a number: its look (see
+    /// `drawn_previews::look_key`), the picture it came with and its name (which the row writes
+    /// over it). The same in every session of the run for a brush that shows the same, so the
+    /// library's pictures stay from one artwork to the next for the brushes that still show so.
+    /// None for one a plugin's engine draws (its picture is the plugins' of the moment) or a place
+    /// the library doesn't have.
+    pub fn brush_preview_look(&self, set: u32, index: u32) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let brush = self.shared.lock().library.get(set as usize)?.brushes.get(index as usize)?.clone();
+        if brush.engine.is_some() {
+            return None;
+        }
+        let mut hash = DefaultHasher::new();
+        (crate::drawn_previews::look_key(&brush), brush.thumbnail.as_deref(), &brush.name).hash(&mut hash);
+        Some(hash.finish())
     }
 
     /// Brush `index` of `set`'s sample stroke for a file being written: the one the library drew,
@@ -811,10 +838,23 @@ impl CanvasSession {
     /// moment after the last stroke drawn on it as well, and with the artwork's canvas. The shape
     /// and grain pictures drawn for the strokes go too (see `preview_twins`).
     pub fn let_go_of_previews(&self) {
-        let gone = {
+        let (gone, (strokes, packed)) = {
             let mut st = self.shared.lock();
-            (st.preview.take(), std::mem::take(&mut st.preview_pictures))
+            ((st.preview.take(), std::mem::take(&mut st.preview_pictures)), st.drawn_previews.held())
         };
+        // in the log, what the library held as it closed: a report of the app closed after the
+        // library was scrolled a while says whether its strokes were what the memory went to (#526)
+        let mb = |bytes: u64| bytes.div_ceil(1 << 20);
+        let (textures, work) = gone.0.as_ref().map_or((0, 0), |(c, _)| (c.texture_bytes(), c.work_buffer_bytes()));
+        let pictures = gone.1.iter().filter(|(_, twin)| twin.is_drawn()).count();
+        log::info!(
+            "the brush library let go of its strokes' canvas ({} MB of textures, {} MB of work on the GPU) and \
+             {pictures} pictures drawn for them ({} MB); {strokes} strokes kept packed ({} MB)",
+            mb(textures),
+            mb(work),
+            mb(pictures as u64 * 64 * 1024),
+            mb(packed as u64)
+        );
         // (64 KB a picture, let go of with the lock let go)
         drop(gone);
     }

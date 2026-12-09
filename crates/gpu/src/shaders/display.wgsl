@@ -18,6 +18,9 @@ struct DisplayUniform {
     l0: vec4<f32>,
     l1: vec4<f32>,
     l2: vec4<f32>,
+    // a target pixel's step in the canvas's 0..1, across (xy) and down (zw), where the edge is
+    // smoothed (zoomed far out, where the average's taps go)
+    pixel: vec4<f32>,
 }
 
 @group(0) @binding(0) var composite: texture_2d<f32>;
@@ -60,16 +63,174 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
+// How much of the target pixel at `uv` the canvas covers, by how far in from each side its middle
+// is (in target pixels): a turned canvas's sides show no steps. The canvas's 0..1 a target pixel
+// spans across and down come with the quad (du.edge.xy: the view's map is the same all over it),
+// not from the shader's derivatives, and the composite is read at its one level, not by them: on
+// a PowerVR B-Series phone's Vulkan the canvas drew nothing at all, where it was the only shader
+// that took either, and everything else drew.
+fn edge_cover(uv: vec2<f32>) -> f32 {
+    if (du.edge.z <= 0.5) {
+        return 1.0;
+    }
+    let inside = min(uv, vec2<f32>(1.0) - uv) / max(du.edge.xy, vec2<f32>(1e-9));
+    let covered = clamp(inside + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+    return covered.x * covered.y;
+}
+
+// Which average a display pipeline takes, picked for the view's zoom on the CPU (`Average` in
+// canvas.rs: a target pixel spans as many canvas pixels all over the quad): PAIRS by PAIRS taps of
+// the exact average (2, 3 or 4; 0 none), the grid with GRID, and both, blended, from 4 to 4.1
+// canvas pixels a target pixel. Neither: one tap. Each is a pipeline of its own, holding only the
+// taps it takes, each written out with no loop (see `averaged` and `over_grid`): on an Adreno
+// 750's Vulkan the same taps read in loops cost three to four times as long.
+override PAIRS: u32 = 0u;
+override GRID: bool = false;
+
+// The composite as the target pixel at `uv` shows it. Zoomed out (a target pixel spans more than
+// a canvas pixel), an average of the canvas pixels about it, of 16 taps at most, so a frame costs
+// no more however far out the view or however large the canvas. To 4 canvas pixels a target pixel
+// the average is taken exactly by area (`averaged`): a thin line or a fine pattern neither breaks
+// up nor shimmers as the view moves, upright or turned. Further out 16 taps can't reach every
+// canvas pixel under a target pixel, and a grid of 4 by 4 along the target's pixels takes over
+// (`over_grid`), blended in from 4 to 4.1 so that nothing jumps (the blend takes both, 32 taps, so
+// it is kept to a sliver of zoom). Else one tap. Which of them is the pipeline's (PAIRS and GRID).
+// The spans and steps come with the quad (du.edge.xy and du.pixel, the same all over it) and the
+// composite is read at its one level, so nothing takes the shader's derivatives (see
+// `edge_cover`).
+fn canvas_at(uv: vec2<f32>) -> vec4<f32> {
+    // (a quad drawn exactly, as the sharper part is with the canvas's pipeline still set, takes
+    // one tap on any of them)
+    if ((PAIRS == 0u && !GRID) || du.edge.z <= 0.5) {
+        return textureSampleLevel(composite, smp, uv, 0.0);
+    }
+    if (PAIRS == 0u) {
+        return over_grid(uv);
+    }
+    // the composite's pixels a target pixel spans, across and down
+    let size = vec2<f32>(textureDimensions(composite));
+    let spans = du.edge.xy * size;
+    let near = averaged(uv, size, spans);
+    if (!GRID) {
+        return near;
+    }
+    return mix(near, over_grid(uv), clamp((max(spans.x, spans.y) - 4.0) * 10.0, 0.0, 1.0));
+}
+
+// The average of 4 by 4 taps over the target pixel's square on the canvas, in rows and columns
+// along its sides, each tap written out (as in `averaged`).
+fn over_grid(uv: vec2<f32>) -> vec4<f32> {
+    var sum = grid_row(vec4<f32>(0.0), uv, -0.375);
+    sum = grid_row(sum, uv, -0.125);
+    sum = grid_row(sum, uv, 0.125);
+    sum = grid_row(sum, uv, 0.375);
+    return sum * (1.0 / 16.0);
+}
+
+// `sum` and the grid's four taps along the row `down` of the target pixel down from `uv`.
+fn grid_row(sum: vec4<f32>, uv: vec2<f32>, down: f32) -> vec4<f32> {
+    var row = sum + textureSampleLevel(composite, smp, uv - 0.375 * du.pixel.xy + down * du.pixel.zw, 0.0);
+    row += textureSampleLevel(composite, smp, uv - 0.125 * du.pixel.xy + down * du.pixel.zw, 0.0);
+    row += textureSampleLevel(composite, smp, uv + 0.125 * du.pixel.xy + down * du.pixel.zw, 0.0);
+    row += textureSampleLevel(composite, smp, uv + 0.375 * du.pixel.xy + down * du.pixel.zw, 0.0);
+    return row;
+}
+
+// The canvas pixels about the target pixel at `uv` (spanning `spans` across and down, to 4.1),
+// each weighed by how much of it lies under the target pixel's span widened on each side by half
+// of one less than that (`shape_of`): the span alone weighs every canvas pixel alike on an
+// upright view, and the widening keeps them within a few hundredths of alike on a turned one
+// (whose target pixels' squares lie across the canvas's). The weights change as smoothly as the
+// span, and at one canvas pixel a target pixel they are one tap's own. One tap reads two by two
+// canvas pixels in their proportion, PAIRS by PAIRS of them: 2 to 2 canvas pixels a target pixel
+// (4 taps), 3 to 3 (9), 4 to 4 (16; past 4 the widening narrows to keep within them). The count
+// is the pipeline's constant and each tap is written out, with no loop and nothing picked by an
+// index, so that a GPU's compiler sees every tap and can read them all at once.
+fn averaged(uv: vec2<f32>, size: vec2<f32>, spans: vec2<f32>) -> vec4<f32> {
+    let across = shape_of(spans.x);
+    let down = shape_of(spans.y);
+    // the target pixel's middle, and the first canvas pixel its weights reach from there
+    // (composite pixels, each from n to n + 1)
+    let middle = uv * size;
+    let first = floor(middle - vec2<f32>(across.y, down.y)) - middle;
+    let x = pairs_from(first.x, across);
+    let y = pairs_from(first.y, down);
+    // the weights sum to one: all of them lie between the first column and the last
+    var sum = row_of(middle, size, x, y.at.x) * y.weight.x + row_of(middle, size, x, y.at.y) * y.weight.y;
+    if (PAIRS >= 3u) {
+        sum += row_of(middle, size, x, y.at.z) * y.weight.z;
+    }
+    if (PAIRS >= 4u) {
+        sum += row_of(middle, size, x, y.at.w) * y.weight.w;
+    }
+    return sum;
+}
+
+// Up to four pairs of canvas pixels side by side one way, the first from `first` (canvas pixels
+// from the target pixel's middle), weighed as `shape` says (see `shape_of`): where between each
+// two's middles one tap reads them in their proportion, and their weight together.
+struct Pairs {
+    at: vec4<f32>,
+    weight: vec4<f32>,
+}
+
+fn pairs_from(first: f32, shape: vec4<f32>) -> Pairs {
+    // the weight before each pair's second pixel and before its end
+    let between = weight_before(first + vec4<f32>(1.0, 3.0, 5.0, 7.0), shape);
+    let end = weight_before(first + vec4<f32>(2.0, 4.0, 6.0, 8.0), shape);
+    let both = end - vec4<f32>(0.0, end.xyz);
+    let at = first + vec4<f32>(0.5, 2.5, 4.5, 6.5) + (end - between) / max(both, vec4<f32>(1e-6));
+    return Pairs(at, both);
+}
+
+// The taps along a row of pairs at `at` down (canvas pixels from the target pixel's `middle`),
+// across as `x` says, each by its weight.
+fn row_of(middle: vec2<f32>, size: vec2<f32>, x: Pairs, at: f32) -> vec4<f32> {
+    var sum = textureSampleLevel(composite, smp, (vec2<f32>(x.at.x, at) + middle) / size, 0.0) * x.weight.x;
+    sum += textureSampleLevel(composite, smp, (vec2<f32>(x.at.y, at) + middle) / size, 0.0) * x.weight.y;
+    if (PAIRS >= 3u) {
+        sum += textureSampleLevel(composite, smp, (vec2<f32>(x.at.z, at) + middle) / size, 0.0) * x.weight.z;
+    }
+    if (PAIRS >= 4u) {
+        sum += textureSampleLevel(composite, smp, (vec2<f32>(x.at.w, at) + middle) / size, 0.0) * x.weight.w;
+    }
+    return sum;
+}
+
+// The weights' shape for a target pixel spanning `span` canvas pixels one way: as far either side
+// of its middle as they stay whole, as they reach at all (then falling straight to nothing), how
+// tall they stand, and what the square of how far into a fall is taken by (canvas pixels). Their
+// sum across is the span, the widening one less (from 4 what keeps them within 7 in all).
+fn shape_of(span: f32) -> vec4<f32> {
+    let s = clamp(span, 1.0, 7.0);
+    let widen = max(min(s - 1.0, 7.0 - s), 0.0);
+    let whole = (s - widen) * 0.5;
+    let all = (s + widen) * 0.5;
+    let tall = 1.0 / s;
+    return vec4<f32>(whole, all, tall, tall / (2.0 * max(widen, 1e-6)));
+}
+
+// How much of the weight lies before each of `x` (canvas pixels from the target pixel's middle),
+// the weights shaped as `shape` says (see `shape_of`): all of it a canvas pixel's in all. (The
+// rise, the flat and the fall each taken as far as `x` reaches into it, with no branch.)
+fn weight_before(x: vec4<f32>, shape: vec4<f32>) -> vec4<f32> {
+    let whole = vec4<f32>(shape.x);
+    let all = vec4<f32>(shape.y);
+    let rise = clamp(x, -all, -whole) + all;
+    let fall = all - clamp(x, whole, all);
+    let flat = clamp(x, -whole, whole) + whole;
+    return shape.z * (flat + (all - whole) * 0.5) + shape.w * (rise * rise - fall * fall);
+}
+
 @fragment
 fn fs_display(i: Out) -> @location(0) vec4<f32> {
-    // how much of this target pixel the canvas covers, by how far in from each side its middle
-    // is (in target pixels): a turned canvas's sides show no steps
-    let across = length(vec2<f32>(dpdx(i.uv.x), dpdy(i.uv.x)));
-    let down = length(vec2<f32>(dpdx(i.uv.y), dpdy(i.uv.y)));
-    let inside = min(i.uv, vec2<f32>(1.0) - i.uv) / max(vec2<f32>(across, down), vec2<f32>(1e-9));
-    let covered = clamp(inside + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
-    let cover = select(1.0, covered.x * covered.y, du.edge.z > 0.5);
-    return shown(textureSample(composite, smp, i.uv)) * cover;
+    return shown(canvas_at(i.uv)) * edge_cover(i.uv);
+}
+
+// The same through a colour table (bound only for a canvas shown through one).
+@fragment
+fn fs_display_table(i: Out) -> @location(0) vec4<f32> {
+    return shown_table(canvas_at(i.uv)) * edge_cover(i.uv);
 }
 
 // ---- a line round the canvas, just outside its edge ------------------------------------------
@@ -78,10 +239,10 @@ fn fs_display(i: Out) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_border(i: Out) -> @location(0) vec4<f32> {
-    // how far in from each side this pixel's middle is, in target pixels (negative outside)
-    let across = length(vec2<f32>(dpdx(i.uv.x), dpdy(i.uv.x)));
-    let down = length(vec2<f32>(dpdx(i.uv.y), dpdy(i.uv.y)));
-    let inside = min(i.uv, vec2<f32>(1.0) - i.uv) / max(vec2<f32>(across, down), vec2<f32>(1e-9));
+    // how far in from each side this pixel's middle is, in target pixels (negative outside): the
+    // quad's reach (du.edge.xy) is the line's width and a pixel more, in the canvas's 0..1
+    let pixel = du.edge.xy / (du.l0.w + 1.0);
+    let inside = min(i.uv, vec2<f32>(1.0) - i.uv) / max(pixel, vec2<f32>(1e-9));
     // how far out of the canvas it is (its corners square, as two lines crossing)
     let out = max(-inside.x, -inside.y);
     // the share of the pixel in the band from the edge out to the line's width
@@ -97,23 +258,55 @@ fn fs_border(i: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb * cover, cover);
 }
 
-// a canvas colour (premultiplied) as the target shows it
+// a canvas colour (premultiplied) as the target shows it, without a colour table (see
+// `shown_table`)
 fn shown(c: vec4<f32>) -> vec4<f32> {
     // see-through parts (a hidden background) show what is drawn behind the canvas, the surround
     if (c.a <= 0.0) {
         return vec4<f32>(0.0);
     }
-    var rgb = c.rgb / c.a;
+    return encoded(looked(c.rgb / c.a), c.a);
+}
+
+// a canvas colour (premultiplied) as the target shows it, through the bound colour table where
+// the uniform says (c1.w 1)
+fn shown_table(c: vec4<f32>) -> vec4<f32> {
+    if (c.a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    var rgb = looked(c.rgb / c.a);
+    if (du.c1.w > 0.5) {
+        // between the table's first and last points' centres
+        let n = f32(textureDimensions(lut).x);
+        let at = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * ((n - 1.0) / n) + 0.5 / n;
+        rgb = textureSampleLevel(lut, lut_smp, at.zyx, 0.0).rgb;
+    }
+    return encoded(rgb, c.a);
+}
+
+// a colour (sRGB, `a` its alpha) premultiplied as the target takes it
+fn encoded(c: vec3<f32>, a: f32) -> vec4<f32> {
+    var rgb = c;
+    if (du.m1.z > 0.5) {
+        rgb = srgb_to_linear(rgb);
+    }
+    return vec4<f32>(rgb * a, a);
+}
+
+// a colour (sRGB, not premultiplied) through the look and into the target's colour space, as
+// the uniform says
+fn looked(c: vec3<f32>) -> vec3<f32> {
+    var rgb = c;
     // through the look (perceptual greys, say: each colour as the grey of its luminance, as a
     // soft proof to a grey profile shows it), on linear light, clipped
     if (du.m1.w > 0.5) {
         let lin = srgb_to_linear(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
-        let looked = vec3<f32>(
+        let through = vec3<f32>(
             dot(du.l0.xyz, lin) + du.l0.w,
             dot(du.l1.xyz, lin) + du.l1.w,
             dot(du.l2.xyz, lin) + du.l2.w,
         );
-        rgb = linear_to_srgb(clamp(looked, vec3<f32>(0.0), vec3<f32>(1.0)));
+        rgb = linear_to_srgb(clamp(through, vec3<f32>(0.0), vec3<f32>(1.0)));
     }
     // into the target's colour space (another profile's primaries), clipped to it
     if (du.c0.w > 0.5) {
@@ -121,16 +314,7 @@ fn shown(c: vec4<f32>) -> vec4<f32> {
         let moved = vec3<f32>(dot(du.c0.xyz, lin), dot(du.c1.xyz, lin), dot(du.c2.xyz, lin));
         rgb = linear_to_srgb(clamp(moved, vec3<f32>(0.0), vec3<f32>(1.0)));
     }
-    if (du.c1.w > 0.5) {
-        // between the table's first and last points' centres
-        let n = f32(textureDimensions(lut).x);
-        let at = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * ((n - 1.0) / n) + 0.5 / n;
-        rgb = textureSampleLevel(lut, lut_smp, at.zyx, 0.0).rgb;
-    }
-    if (du.m1.z > 0.5) {
-        rgb = srgb_to_linear(rgb);
-    }
-    return vec4<f32>(rgb * c.a, c.a);
+    return rgb;
 }
 
 // ---- a veil: part of the canvas as it was, over it but for a hole ---------------------------
@@ -189,10 +373,11 @@ fn vs_veil(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
 
 @fragment
 fn fs_veil(i: VeilOut) -> @location(0) vec4<f32> {
-    let c = textureSample(composite, smp, i.uv);
+    let c = textureSampleLevel(composite, smp, i.uv, 0.0);
     let p = vu.rect.xy + i.uv * vu.rect.zw;
-    // the canvas pixels a target pixel spans: the hole's edge is smoothed over one target pixel
-    let across = max(length(dpdx(p)), 1e-4);
+    // the canvas pixels a target pixel spans (du.edge.w, as the view's map gives them; not by the
+    // shader's derivatives, as the canvas's own): the hole's edge is smoothed over one target pixel
+    let across = max(du.edge.w, 1e-4);
     let n = min(u32(vu.surround.w), 64u);
     // how much of this pixel is outside the hole: all of it in a cell wholly veiled, else as
     // far as it is from the hole's edge, which side of it
@@ -218,7 +403,7 @@ fn fs_veil(i: VeilOut) -> @location(0) vec4<f32> {
     if (cover <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let s = shown(c);
+    let s = shown_table(c);
     // where the picture is see-through, what was round the canvas showed through it
     let rgb = s.rgb + vu.surround.rgb * (1.0 - s.a);
     return vec4<f32>(rgb * cover, cover);

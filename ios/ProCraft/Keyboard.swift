@@ -26,6 +26,7 @@ enum SystemSettings {
     static var fitInside: Bool { flag("fitInside", false) }
     static var noTimeLapse: Bool { flag("noTimeLapse", false) }
     static var simplifiedUndos: Bool { flag("simplifiedUndos", true) }
+    static var keepOffCanvas: Bool { flag("keepOffCanvas", false) }
     static var singleTouchCompanion: Bool { flag("singleTouchCompanion", false) }
     static var colorNames: Bool { flag("colorNames", false) }
     static var feedbackSounds: Bool { flag("feedbackSounds", false) }
@@ -57,6 +58,7 @@ extension CanvasModel {
         }
         session.setOrientationMemory(on: SystemSettings.orientationMemory)
         session.setSimplifiedUndos(on: SystemSettings.simplifiedUndos)
+        session.setKeepOffCanvasPaint(on: SystemSettings.keepOffCanvas)
         session.setSpeedDistance(part: SystemSettings.speedDistance)
         applyFitInsets()
     }
@@ -142,7 +144,7 @@ extension CanvasModel {
         guard let shortcut = plugins.store.keyShortcut(key: name, command: command, shift: shift, alt: alt, transforming: nudges) else {
             return pluginPress(press)
         }
-        runKeyShortcut(shortcut)
+        throughPlugins(.key(shortcut: shortcut)) { runKeyShortcut(shortcut) }
         return true
     }
 
@@ -154,8 +156,8 @@ extension CanvasModel {
         case .copyLayer: copyLayer()
         case .cutLayer: cutLayer()
         case .paste: paste()
-        case .paint: select(.paint)
-        case .erase: select(.erase)
+        case .paint: toolKey(.paint)
+        case .erase: toolKey(.erase)
         case .eyedropper: pickNext.toggle()
         case .selection: toggleSelecting()
         case .transform: toggleTransform()
@@ -399,8 +401,8 @@ struct TouchCompanion: View {
                         .onEnded { _ in from = nil }
                 )
             HStack(spacing: 4) {
-                button(PcIcons.undo, "Undo", size: 30) { model.undo() }
-                button(PcIcons.redo, "Redo", size: 30) { model.redo() }
+                button(PcIcons.undo, "Undo", size: 30) { model.undoByPerson() }
+                button(PcIcons.redo, "Redo", size: 30) { model.redoByPerson() }
                 button(PcIcons.zoom, "Zoom", on: model.companionMode == .zoom, size: 22) { model.toggleCompanionMode(.zoom) }
                 button(PcIcons.moveCanvas, "Move", on: model.companionMode == .move, size: 22) { model.toggleCompanionMode(.move) }
                 button(PcIcons.fitCanvas, "Fit Canvas", size: 22) { model.settleToFit() }

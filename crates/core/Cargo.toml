@@ -60,8 +60,15 @@ raw-window-handle = "0.6"
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6"
 
+# the exported methods read from the source, for plugins' app API (build_app_api.rs)
+[build-dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
+
 [dev-dependencies]
 # hostile modules, written out in the tests
 wat = "1"
 # the heap at its fullest, in the test of reading a big brush file
 dhat = "0.3"
+# QR codes drawn of shared brushes' payloads, for the pictures the import tests read
+qrcode = { version = "0.15", default-features = false, features = ["std"] }

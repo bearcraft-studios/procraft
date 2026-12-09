@@ -2307,6 +2307,10 @@ impl CanvasSession {
                 let (open, displacing) = {
                     let mut st = self.shared.lock();
                     st.adjust_dragged = true;
+                    // each drag across the canvas a step of its own
+                    if start {
+                        st.adjust.step_ends();
+                    }
                     (st.adjust.open().map(|o| o.0), st.adjust.displacing())
                 };
                 if open == Some(Adjustment::Liquify) {
@@ -3651,11 +3655,9 @@ impl CanvasSession {
         }
     }
 
-    /// Selects by colour at `at` with `threshold`: `live` while it is being slid (shown filled),
-    /// else as it stays (tinted).
+    /// Selects by colour at `at` with `threshold`: `live` while it is being slid (shown covered
+    /// meanwhile), else as it stays. The look the app set stays set.
     fn select_colour_at(&self, at: (f32, f32), threshold: f32, join: crate::SelectionJoin, live: bool) {
-        let display = if live { crate::SelectionDisplay::Fill } else { crate::SelectionDisplay::Tint };
-        self.set_selection_display(display);
         self.select_by_colour(at.0, at.1, threshold, join, live);
     }
 

@@ -56,6 +56,14 @@ class MainActivity : ComponentActivity() {
         runCatching { brushFilePicker.launch(arrayOf("*/*")) }.onFailure { AppLog.e("ProCraft", "opening the brush file picker", it) }
     }
 
+    // a folder a plugin asked for (files.pick_folder): the system's folder picker, its answer back to the model
+    private val pluginFolderPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { tree ->
+        vm.pluginFolderPicked(tree)
+    }
+    private val pluginFolderOpener: () -> Boolean = {
+        runCatching { pluginFolderPicker.launch(null) }.onFailure { AppLog.e("ProCraft", "opening the folder picker for a plugin", it) }.isSuccess
+    }
+
     // Project canvas: the presentation on a second display, and the displays coming and going
     private var projection: ProjectionPresentation? = null
     private val displays by lazy { getSystemService(DisplayManager::class.java) }
@@ -70,6 +78,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // the log's file first, so that what follows is in it
         AppLog.start(this)
+        // what Share and the exports left in the cache a day ago and more goes (#543)
+        val exports = java.io.File(cacheDir, "exports")
+        Thread({ io.github.artcraftandroid.procraft.canvas.pruneExports(exports, System.currentTimeMillis()) }, "exports prune").start()
         // which graphics backend the app is trying, kept before the model (made at its first use
         // below) makes the GPU device: a driver that crashes the app then sends the next start to
         // the next backend (one that drew is trusted until the app or the system is updated); and
@@ -84,6 +95,7 @@ class MainActivity : ComponentActivity() {
         // a colour dragged down from the top bar puts back the bars the drag showed
         vm.hideSystemBars = barsHider
         vm.pickBrushFile = brushPickerOpener
+        vm.openPluginFolderPicker = pluginFolderOpener
         // made here, not inside the flow's read-only snapshot, where its setup can't write state
         val model = vm
         // laid out left to right in every language, as the original is: a right-to-left one
@@ -328,6 +340,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         if (vm.hideSystemBars === barsHider) vm.hideSystemBars = null
         if (vm.pickBrushFile === brushPickerOpener) vm.pickBrushFile = null
+        if (vm.openPluginFolderPicker === pluginFolderOpener) vm.openPluginFolderPicker = null
         super.onDestroy()
     }
 

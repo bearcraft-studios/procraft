@@ -2524,6 +2524,126 @@ fn undo_with_an_adjustment_open_takes_back_its_changes_then_steps_and_it_stays_o
     assert_ne!(pixel(&s, 32, 32), red);
 }
 
+/// Undo with a filter open takes back its last step (a slider's drag, a curve's point put down
+/// and dragged, a drag across the canvas), not all it did, and it stays open; redo makes the step
+/// again; past its first step it is as it opened, the layer exactly as it was; then the step
+/// before it on the canvas. A change after an undo leaves nothing to redo, and Apply keeps it all
+/// as one step.
+#[test]
+fn undo_in_a_filter_takes_back_its_last_step_and_redo_makes_it_again() {
+    use crate::Adjustment;
+    use crate::adjusting::STEP_GAP;
+    let Some(s) = session(64, 64) else { return };
+    let open = |s: &CanvasSession| s.adjustment_shown().adjustment;
+    let hsb = |s: &CanvasSession| s.adjustment_shown().hsb;
+    let hsb_name = Some("Hue, Saturation, Brightness");
+    s.set_color(1.0, 0.0, 0.0);
+    s.set_brush_size(1.0);
+    s.stroke_begin(PointerKind::Finger, vec![sample(5.0, 32.0, 0.0)]);
+    s.stroke_add((1..12).map(|i| sample(5.0 + i as f32 * 5.0, 32.0, i as f64 * 8.0)).collect());
+    s.stroke_end(vec![]);
+    let red = pixel(&s, 32, 32);
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    // the hue dragged, then the saturation dragged (three values on the way, one step)
+    s.adjustment_hsb(0.7, 0.5, 0.5);
+    s.adjustment_hsb(0.8, 0.5, 0.5);
+    let hue = pixel(&s, 32, 32);
+    for v in [0.6, 0.7, 0.9] {
+        s.adjustment_hsb(0.8, v, 0.5);
+    }
+    let both = pixel(&s, 32, 32);
+    assert_ne!(hue, red);
+    assert_ne!(both, hue);
+    assert_eq!(s.undo().as_deref(), hsb_name);
+    assert_eq!(open(&s), Some(Adjustment::Hsb));
+    assert_eq!(hsb(&s), [0.8, 0.5, 0.5]);
+    assert_eq!(pixel(&s, 32, 32), hue);
+    assert!(s.info().can_redo);
+    assert_eq!(s.redo().as_deref(), hsb_name);
+    assert_eq!(hsb(&s), [0.8, 0.9, 0.5]);
+    assert_eq!(pixel(&s, 32, 32), both);
+    // back past its first step: as it opened, still open, and the steps there to redo
+    assert_eq!(s.undo().as_deref(), hsb_name);
+    assert_eq!(s.undo().as_deref(), hsb_name);
+    assert_eq!((open(&s), hsb(&s)), (Some(Adjustment::Hsb), vec![0.5; 3]));
+    assert_eq!(pixel(&s, 32, 32), red);
+    assert!(!s.adjustment_shown().changed);
+    assert_eq!(s.redo().as_deref(), hsb_name);
+    assert_eq!(pixel(&s, 32, 32), hue);
+    // a change after an undo: nothing to redo
+    assert_eq!(s.undo().as_deref(), hsb_name);
+    s.adjustment_hsb(0.5, 0.5, 0.3);
+    assert!(!s.info().can_redo);
+    assert_eq!(s.redo(), None);
+    assert_eq!(hsb(&s), [0.5, 0.5, 0.3]);
+    // the same slider dragged again (a while later) is a step of its own
+    std::thread::sleep(STEP_GAP + std::time::Duration::from_millis(100));
+    s.adjustment_hsb(0.5, 0.5, 0.2);
+    assert_eq!(s.undo().as_deref(), hsb_name);
+    assert_eq!(hsb(&s), [0.5, 0.5, 0.3]);
+    // the panel's Undo goes a step at a time too
+    s.adjustment_undo();
+    assert_eq!((open(&s), hsb(&s)), (Some(Adjustment::Hsb), vec![0.5; 3]));
+    assert_eq!(pixel(&s, 32, 32), red);
+    // nothing changed now: the stroke goes, and HSB opens again on what is left
+    assert!(s.undo().is_some());
+    assert_eq!(open(&s), Some(Adjustment::Hsb));
+    assert_ne!(pixel(&s, 32, 32), red);
+    assert!(s.redo().is_some());
+    assert_eq!(pixel(&s, 32, 32), red);
+    assert!(s.adjustment_end(false));
+
+    // curves: a point put down and dragged is one step, another point another
+    assert!(s.adjustment_start(Adjustment::Curves));
+    let first = s.adjustment_curve_add(0.5, 0.5);
+    s.adjustment_curve_move(first, 0.5, 0.7);
+    s.adjustment_curve_move(first, 0.5, 0.8);
+    let one = pixel(&s, 32, 32);
+    s.adjustment_curve_add(0.2, 0.05);
+    let curve = |s: &CanvasSession| s.adjustment_shown().curves[0].clone();
+    assert_eq!(curve(&s).len(), 8);
+    assert_eq!(s.undo().as_deref(), Some("Curves"));
+    assert_eq!(curve(&s), [0.0, 0.0, 0.5, 0.8, 1.0, 1.0]);
+    assert_eq!(pixel(&s, 32, 32), one);
+    assert_eq!(s.undo().as_deref(), Some("Curves"));
+    assert_eq!(curve(&s), [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(pixel(&s, 32, 32), red);
+    assert_eq!(s.redo().as_deref(), Some("Curves"));
+    assert_eq!(pixel(&s, 32, 32), one);
+    assert!(s.adjustment_end(false));
+
+    // a motion blur: each drag a step; taken back past its first, the stroke is still there (it
+    // counted as nothing changed, and undo took the blur and the stroke before it)
+    assert!(s.adjustment_start(Adjustment::MotionBlur));
+    s.adjustment_motion(0.0, 40.0);
+    s.adjustment_motion(0.0, 60.0);
+    let short = s.adjustment_shown().amount;
+    s.shared.lock().adjust.step_ends();
+    s.adjustment_motion(0.0, 200.0);
+    assert!(short > 0.0 && s.adjustment_shown().amount > short);
+    assert_eq!(s.undo().as_deref(), Some("Motion Blur"));
+    assert_eq!(s.adjustment_shown().amount, short);
+    assert_eq!(s.undo().as_deref(), Some("Motion Blur"));
+    assert_eq!((open(&s), pixel(&s, 32, 32)), (Some(Adjustment::MotionBlur), red));
+    assert!(s.adjustment_end(false));
+
+    // a blur's amount: each drag across the canvas a step
+    assert!(s.adjustment_start(Adjustment::GaussianBlur));
+    s.adjustment_amount_by(0.2);
+    s.adjustment_amount_by(0.2);
+    s.shared.lock().adjust.step_ends();
+    s.adjustment_amount_by(0.3);
+    assert_eq!(s.undo().as_deref(), Some("Gaussian Blur"));
+    assert!((s.adjustment_shown().amount - 0.4).abs() < 1e-6);
+    // kept: one step on the canvas, nothing of its own left to undo or redo
+    s.adjustment_apply();
+    assert!(!s.info().can_redo);
+    assert!(s.undo().is_some());
+    assert_eq!(open(&s), Some(Adjustment::GaussianBlur));
+    assert_eq!(pixel(&s, 32, 32), red);
+    assert!(s.adjustment_end(false));
+}
+
 /// Much of the app's work in one session, each step with a frame drawn and the GPU taking every
 /// command: strokes on a few layers, every adjustment opened, changed and kept, liquify and clone,
 /// each kind of transform dragged and kept, layers merged and grouped, all undone and redone.
@@ -7768,6 +7888,78 @@ fn adjustments_change_the_layer_as_one_undo_step() {
     s.adjust_hsb(0.5, 0.5, 0.0);
     s.adjust_end(false);
     assert_eq!(pixel(&s, 50, 50), [255, 0, 0, 255]);
+}
+
+/// Noise changes a grey layer over the whole of its range (#531): none at no amount; at half and
+/// at the full amount a change anyone sees, more at the full; and so at every scale up to the
+/// largest, where the whole canvas lies within one lump of it, in each kind, added or mixed in, one
+/// noise or one a channel. The layer stays covered, and clouds over many lumps keep it about as grey
+/// (nothing clear or black from a broken value). Printed: the mean change of a pixel (0..255) at
+/// half and at the full amount.
+#[test]
+fn noise_changes_the_picture_over_its_whole_range() {
+    use crate::adjust::NoiseKind;
+    let side = 1024;
+    let Some(s) = session(side, 256) else { return };
+    let layer = s.layers()[0].id;
+    s.set_color(0.5, 0.5, 0.5);
+    assert!(s.fill_layer(layer));
+    let read = |s: &CanvasSession| {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render(gpu, &mut st.doc, None);
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        canvas.read_composite(gpu).unwrap()
+    };
+    let grey = read(&s);
+    // the mean change of a pixel's colour from the grey, and what is wrong with the picture
+    let change = |px: &[u8]| {
+        let (px, was) = (px.as_chunks::<4>().0, grey.as_chunks::<4>().0);
+        let moved = px.iter().zip(was).flat_map(|(p, w)| (0..3).map(move |c| p[c].abs_diff(w[c]) as f32)).sum::<f32>()
+            / (px.len() * 3) as f32;
+        let uncovered = px.iter().filter(|p| p[3] != 255).count();
+        let mean =
+            px.iter().map(|p| f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])).sum::<f32>() / (px.len() * 3) as f32;
+        (moved, uncovered, mean)
+    };
+    assert!(s.adjust_begin());
+    let mut wrong = Vec::new();
+    println!("kind     added  multi  scale  turbulence  half  full");
+    for kind in [NoiseKind::Clouds, NoiseKind::Billows, NoiseKind::Ridges] {
+        for (added, multi) in [(true, false), (false, false), (true, true)] {
+            for (scale, turbulence) in [(0.0, 0.7), (0.5, 0.7), (0.9, 0.7), (1.0, 0.7), (1.0, 0.0), (1.0, 1.0)] {
+                let at = |amount: f32| {
+                    s.adjust_noise(kind, amount, scale, 0.0, turbulence, multi, added);
+                    change(&read(&s))
+                };
+                let what = format!("{kind:?} added {added} multi {multi} scale {scale} turbulence {turbulence}");
+                if at(0.0).0 != 0.0 {
+                    wrong.push(format!("{what}: changed at no amount"));
+                }
+                let (half, full) = (at(0.5), at(1.0));
+                println!("{kind:?} {added:6} {multi:6} {scale:6.1} {turbulence:11.1} {:5.1} {:5.1}", half.0, full.0);
+                if half.0 < 4.0 {
+                    wrong.push(format!("{what}: half the amount changes a pixel by {} on average", half.0));
+                }
+                // the full amount half as strong again, or (with most pixels already black or
+                // white) a fifth of the way on to all of them, within half a level
+                if full.0 + 0.5 < (half.0 * 1.5).min(half.0 + (128.0 - half.0) * 0.2) {
+                    wrong.push(format!("{what}: the full amount ({}) little more than half ({})", full.0, half.0));
+                }
+                // (clouds lighten as much as they darken, over many lumps; billows darken and
+                // ridges lighten, and at the largest scales the canvas takes one lump's shade)
+                let even = kind == NoiseKind::Clouds && scale <= 0.5;
+                for (name, (_, uncovered, mean)) in [("half", half), ("full", full)] {
+                    if uncovered > 0 || (even && (mean - 128.0).abs() > 32.0) {
+                        wrong.push(format!("{what} at {name}: {uncovered} pixels uncovered, mean {mean}"));
+                    }
+                }
+            }
+        }
+    }
+    s.adjust_end(false);
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -23774,7 +23966,9 @@ fn panel_pictures_and_strokes_come_out_alike_where_copies_start_at_multiples_of_
         (pictures, under, gpu.placed_copies_staged() - staged)
     });
     let [(direct, under, _), (placed, placed_under, staged)] = runs;
-    assert!(staged > 0, "no copy started where it isn't placed");
+    // (none: every copy is asked for where it is placed, on any backend)
+    assert_eq!(staged, 0, "copies started where they aren't placed");
+    assert_eq!(gpu.unplaced_copies_asked(), 0, "copies asked for where they aren't placed");
     // alike but for a level or two at a few channels: while other programs work the GPU hard, the
     // same work can come out a level apart in a few channels from one run to the next (measured over
     // 20 runs and 18 rounds of the previews: at most 22 of a preview's 343,440 channels and 43 of the

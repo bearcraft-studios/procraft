@@ -312,6 +312,7 @@ fn carry_over(st: &mut State, old: &mut State) {
     swap(&mut st.studio_second, &mut old.studio_second);
     swap(&mut st.pad_strokes, &mut old.pad_strokes);
     swap(&mut st.pad_sample, &mut old.pad_sample);
+    st.pad_epoch = old.pad_epoch.wrapping_add(1);
     swap(&mut st.color, &mut old.color);
     swap(&mut st.secondary, &mut old.secondary);
     swap(&mut st.colour_history, &mut old.colour_history);
@@ -330,6 +331,7 @@ fn carry_over(st: &mut State, old: &mut State) {
     swap(&mut st.interpolation, &mut old.interpolation);
     swap(&mut st.transform_guides, &mut old.transform_guides);
     swap(&mut st.simplified_undos, &mut old.simplified_undos);
+    swap(&mut st.keep_off_canvas, &mut old.keep_off_canvas);
     st.adjust = old.adjust.keeping_library();
     // the plugins, as the session last took them up
     swap(&mut st.hooks, &mut old.hooks);

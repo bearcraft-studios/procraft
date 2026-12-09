@@ -21,6 +21,9 @@ use crate::{Gpu, GpuError};
 mod carry_check;
 pub(crate) mod filter_layers;
 mod fragments;
+pub(crate) mod history_file;
+mod outside;
+pub(crate) mod plugin_compute;
 pub(crate) mod plugin_filter;
 pub(crate) mod plugin_picture;
 mod provisional;
@@ -31,6 +34,9 @@ mod store;
 
 pub(crate) use carry_check::CarryCheck;
 pub use carry_check::CarryFault;
+pub use outside::OutsideTransform;
+#[cfg(all(test, not(target_vendor = "apple")))]
+pub(crate) use outside::outside_transform_source;
 pub use store::{LayerStore, STORE_LIT};
 
 const LAYER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -179,6 +185,14 @@ const IN_PLACE_LEAST: u64 = WORK_AT_ONCE;
 /// The least work of a stroke's textures a render lays however slow the GPU seems: a few big
 /// stamps (see [`stamp_work`]).
 const DRY_LEAST: u64 = 16 << 20;
+/// The most GPU time a piece of a stroke's stamps sent as one submission takes, ms, by the rate the
+/// GPU was seen to get through its kind of work at (see [`Canvas::pieces_within`]), and the least
+/// work such a piece holds (a stamp is never cut in two). A driver can't put aside work it has
+/// begun: cut by [`WORK_AT_ONCE`] alone, a desktop's built-in GPU, getting through a heavy wet dual
+/// brush's work at about 105k a millisecond, was sent 640 ms of it at a time, piece after piece,
+/// until its driver took the device. A GPU fast enough for [`WORK_AT_ONCE`] is cut as ever.
+const PIECE_MOST_MS: f64 = 50.0;
+const PIECE_LEAST: u64 = 1 << 20;
 
 /// What a render that showed the canvas laid of strokes' stamps, as work (see [`stamp_work`]): paint
 /// laid in place, and the rest (stamps in a stroke's textures, a second's, a stroke laid again);
@@ -229,7 +243,7 @@ impl std::fmt::Display for RenderNote {
 }
 
 /// The least share of a kind of a stroke's work (`least`: [`IN_PLACE_LEAST`], [`DRY_LEAST`]) a
-/// render lays on OpenGL (ES) (see [`Canvas::pace_as_on_gl`]), on a GPU seen to get through `rate`
+/// render lays, on a GPU seen to get through `rate`
 /// of it a millisecond (none: not seen yet): no more than it gets through in [`PACED_MOST_MS`]. A
 /// render still lays the first piece of what waits, whatever it costs (cut where it always is: cut
 /// finer, paint laid in place, dry or wet, came out otherwise on an Adreno's OpenGL ES), so the
@@ -237,9 +251,11 @@ impl std::fmt::Display for RenderNote {
 /// tablet whose OpenGL ES got through paint laid in place at a few hundredths of the speed they
 /// were made for (a Mali-G68, a stamp of a small dry brush in Uniform Blending taking some 25 ms),
 /// each frame laid all of a stroke's last few hundred stamps: frames of 2 to 5 seconds, every touch
-/// and the system's own drawing waiting on them. (Elsewhere they stay the least: a fast GPU's rate,
-/// seen from a little work behind other work on it, is far under what it gets through, and held to
-/// it a stroke laid again crawled.)
+/// and the system's own drawing waiting on them. Held to them on OpenGL alone, a desktop's built-in
+/// GPU on DirectX 12, getting through a heavy wet dual brush's work at about 105k a millisecond, was
+/// given at least 80 million of it a frame: some 760 ms, frame after frame, until its driver took the
+/// device (the app gone). A fast GPU's rate is seen from what it laid over a frame's while, and a
+/// frame lays several times that: it reaches what the GPU gets through in a few frames.
 fn least_within(least: u64, rate: Option<f64>) -> u64 {
     match rate {
         Some(rate) if rate.is_finite() && rate >= 0.0 => least.min((rate * PACED_MOST_MS) as u64),
@@ -1165,10 +1181,136 @@ fn stamp_work(s: &StampInstance, full: IRect, in_place: bool) -> u64 {
 
 /// Where `stamps` reach (canvas pixels, as [`stamp_work`] counts them): where they show.
 fn stamps_reach(stamps: &[StampInstance]) -> IRect {
-    stamps.iter().fold(IRect::EMPTY, |r, s| {
-        let at = procraft_engine::geom::Vec2::new(s.center[0], s.center[1]);
-        r.union(IRect::around(at, s.radius * s.roundness.max(1.0) * std::f32::consts::SQRT_2))
-    })
+    stamps.iter().fold(IRect::EMPTY, |r, s| r.union(instance_reach(s)))
+}
+
+/// Where a stamp can draw.
+fn instance_reach(s: &StampInstance) -> IRect {
+    let at = procraft_engine::geom::Vec2::new(s.center[0], s.center[1]);
+    IRect::around(at, s.radius * s.roundness.max(1.0) * std::f32::consts::SQRT_2)
+}
+
+/// The side of the squares [`stamp_parts`] gathers stamps' reach in (canvas pixels).
+const PART_SIDE: i32 = 256;
+
+/// The most parts [`stamp_parts`] gives.
+const PARTS_MOST: usize = 64;
+
+/// Where stamps reaching `reaches` (within `full`) change the picture, in parts: in each row of
+/// [`PART_SIDE`] squares, each run of squares they reach, as tight about them as they reach there.
+/// None where those cover half the rectangle about them all or more, or are more than
+/// [`PARTS_MOST`]: that is made again whole. A long slanting line's rectangle is most of the
+/// canvas; its parts are a strip along it.
+fn stamp_parts(reaches: impl Iterator<Item = IRect>, full: IRect) -> Option<Vec<IRect>> {
+    // (the canvas's squares in rows, each as tight about the stamps as they reach there: a lookup
+    // a stamp, as cheap as the stamps' own reach, for the thousands a long line lays each move)
+    let cols = full.width().div_ceil(PART_SIDE.unsigned_abs()) as usize;
+    let rows = full.height().div_ceil(PART_SIDE.unsigned_abs()) as usize;
+    let mut squares = vec![IRect::EMPTY; cols * rows];
+    let mut all = IRect::EMPTY;
+    for reach in reaches {
+        let reach = reach.intersect(full);
+        if reach.is_empty() {
+            continue;
+        }
+        all = all.union(reach);
+        for row in (reach.y0 - full.y0) / PART_SIDE..=(reach.y1 - 1 - full.y0) / PART_SIDE {
+            for col in (reach.x0 - full.x0) / PART_SIDE..=(reach.x1 - 1 - full.x0) / PART_SIDE {
+                let (x0, y0) = (full.x0 + col * PART_SIDE, full.y0 + row * PART_SIDE);
+                let square = IRect { x0, y0, x1: x0 + PART_SIDE, y1: y0 + PART_SIDE };
+                if let Some(part) = squares.get_mut(row as usize * cols + col as usize) {
+                    *part = part.union(reach.intersect(square));
+                }
+            }
+        }
+    }
+    let mut parts: Vec<IRect> = Vec::new();
+    for row in squares.chunks(cols.max(1)) {
+        let mut run = IRect::EMPTY;
+        for &part in row {
+            if !part.is_empty() {
+                run = run.union(part);
+            } else if !run.is_empty() {
+                parts.push(std::mem::replace(&mut run, IRect::EMPTY));
+            }
+        }
+        if !run.is_empty() {
+            parts.push(run);
+        }
+        if parts.len() > PARTS_MOST {
+            return None;
+        }
+    }
+    let area = |r: &IRect| u64::from(r.width()) * u64::from(r.height());
+    (parts.iter().map(area).sum::<u64>() * 2 < area(&all)).then_some(parts)
+}
+
+#[cfg(test)]
+mod stamp_parts_tests {
+    use super::*;
+
+    fn dabs(from: (f32, f32), to: (f32, f32), n: usize, radius: f32) -> Vec<IRect> {
+        (0..=n)
+            .map(|i| {
+                let t = i as f32 / n as f32;
+                let at = procraft_engine::geom::Vec2::new(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+                IRect::around(at, radius)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_long_slanting_line_is_shown_again_in_a_strip_along_it_holding_every_dab() {
+        // (on a canvas a whole number of squares a side, and one not, the line running off it)
+        for (full, to, most) in
+            [(IRect::from_size(4096, 4096), 3860.0, 1_500_000), (IRect::from_size(3001, 2900), 3200.0, 1_300_000)]
+        {
+            let line = dabs((240.0, 240.0), (to, to), 4000, 20.0);
+            let parts = stamp_parts(line.iter().copied(), full).expect("parts");
+            let area: u64 = parts.iter().map(|p| u64::from(p.width()) * u64::from(p.height())).sum();
+            // (its rectangle is 3660 square: 13.4 million pixels; on the other, 2660 by 2760)
+            assert!(area < most, "{} parts, {area} pixels", parts.len());
+            assert!(parts.len() <= PARTS_MOST);
+            assert!(parts.iter().all(|p| p.intersect(full) == *p), "{parts:?} past {full:?}");
+            for dab in &line {
+                let mut left = 0u64;
+                let dab = dab.intersect(full);
+                for y in dab.y0..dab.y1 {
+                    for x in (dab.x0..dab.x1).step_by(7) {
+                        let p = IRect { x0: x, y0: y, x1: x + 1, y1: y + 1 };
+                        left += u64::from(!parts.iter().any(|part| part.intersect(p) == p));
+                    }
+                }
+                assert_eq!(left, 0, "{dab:?} not all within the parts");
+            }
+        }
+    }
+
+    /// Finding the parts takes a lookup a stamp: the thousands of stamps a long line lays each
+    /// move cost well under a millisecond (a sorted map of squares took several on a tablet).
+    #[test]
+    fn finding_a_long_line_s_parts_is_quick() {
+        let full = IRect::from_size(4096, 4096);
+        let line = dabs((240.0, 240.0), (3860.0, 3860.0), 6000, 20.0);
+        let started = std::time::Instant::now();
+        let mut found = 0;
+        for _ in 0..20 {
+            found += stamp_parts(line.iter().copied(), full).map_or(0, |p| p.len());
+        }
+        let each = started.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        println!("{} parts of 6000 stamps found in {each:.3} ms", found / 20);
+        assert!(found > 0);
+        // (timed in a release build only)
+        assert!(cfg!(debug_assertions) || each < 0.5, "{each:.3} ms");
+    }
+
+    #[test]
+    fn a_short_or_level_line_is_shown_again_in_its_rectangle() {
+        let full = IRect::from_size(4096, 4096);
+        assert_eq!(stamp_parts(dabs((300.0, 300.0), (360.0, 360.0), 60, 20.0).into_iter(), full), None);
+        assert_eq!(stamp_parts(dabs((100.0, 2000.0), (4000.0, 2000.0), 4000, 20.0).into_iter(), full), None);
+        assert_eq!(stamp_parts(std::iter::empty(), full), None);
+    }
 }
 
 /// How fast the GPU gets through a kind of a stroke's stamps (work a millisecond, at least), by
@@ -1222,6 +1364,29 @@ fn rate_looked_at(rate: Option<f64>, work: u64, ms: f64, done: bool) -> f64 {
 fn paced_most(rate: f64, queued: u64, held: u64, least: u64) -> u64 {
     let most = ((rate * PACED_MOST_MS) as u64).max(least);
     queued.saturating_sub(held).saturating_add(held / 2).clamp(least, most)
+}
+
+/// The most work of a kind of a stroke's stamps a render lays whatever the last sighting's rate
+/// says: the most a render of this brush's strokes laid that the GPU was seen through within
+/// [`PACED_MOST_MS`] of the render's beginning (`kept` so far), after a look at a render that laid
+/// `work`, `ms` after it began and `done` or not; `busy`: the GPU was at its work all that while
+/// (the render itself took that long, or the frame waited for the GPU). What it got through within
+/// a render's share once, it gets through again. A rate seen (see [`seen_rate`]) counts the wait
+/// for the next render too, so after a render that laid little (the pen slow for a moment, a
+/// stroke's first stamp, the app idle since) it is far under what the GPU gets through; and held
+/// to it (as the least shares are, see [`least_within`]) a stroke was laid over
+/// the frames after each time the pen sped up, the GPU idle: it showed bit by bit behind the pen
+/// (see the model in this file's tests, and the core's `a_gpu_that_keeps_up_...` test). Past a
+/// render's share with the GPU at it all the while, no more is kept than it then gets through
+/// within one; done by a later look with the GPU maybe idle meanwhile, the look tells nothing.
+fn kept_up_after(kept: u64, work: u64, ms: f64, done: bool, busy: bool) -> u64 {
+    if ms <= PACED_MOST_MS {
+        if done { kept.max(work) } else { kept }
+    } else if !done || busy {
+        kept.min((work as f64 * PACED_MOST_MS / ms) as u64)
+    } else {
+        kept
+    }
 }
 
 /// The work of the paint laid in place, and of the stamps laid in a stroke's textures, among
@@ -1892,6 +2057,9 @@ struct DisplayUniform {
     edge: [f32; 4],
     /// The look's rows (see [`Target::look`]), applied while `m1`'s last number is 1.
     look: [[f32; 4]; 3],
+    /// A target pixel's step in the canvas's 0..1, across (the first two) and down (the last
+    /// two), where the edge is smoothed: zoomed far out, where the average's taps go; else all 0.
+    pixel: [f32; 4],
 }
 
 impl DisplayUniform {
@@ -1918,6 +2086,7 @@ impl DisplayUniform {
                 c2: row(r2, 0.0),
                 edge: [0.0; 4],
                 look: [[0.0; 4]; 3],
+                pixel: [0.0; 4],
             },
             None => DisplayUniform {
                 m0,
@@ -1927,8 +2096,16 @@ impl DisplayUniform {
                 c2: [0.0; 4],
                 edge: [0.0; 4],
                 look: [[0.0; 4]; 3],
+                pixel: [0.0; 4],
             },
         }
+    }
+
+    /// With the canvas pixels a target pixel spans (`span`), for the veil's hole's edge (see
+    /// `fs_veil`).
+    fn spanning(mut self, span: f32) -> DisplayUniform {
+        self.edge[3] = span;
+        self
     }
 
     /// A line `width` target pixels wide in `color` (sRGB) just outside the canvas's edge, for the
@@ -1952,15 +2129,105 @@ impl DisplayUniform {
     /// With the canvas's edge smoothed, for the map `m` (the unit square to clip space) onto a
     /// target `size` pixels: the quad reaches a target pixel past each side, and each pixel along
     /// the edge shows as much of the canvas as covers it, not all or none (steps along a turned
-    /// canvas's sides).
+    /// canvas's sides). Zoomed out, each pixel shows the average of the canvas pixels it spans,
+    /// which that reach gives too, and the target pixel's step on the canvas (see `canvas_at` in
+    /// display.wgsl).
     fn smoothed(mut self, m: &Affine, size: (f32, f32)) -> DisplayUniform {
         let across = (m.a * size.0 / 2.0).hypot(m.b * size.1 / 2.0);
         let down = (m.c * size.0 / 2.0).hypot(m.d * size.1 / 2.0);
         if across.is_finite() && down.is_finite() && across > 0.0 && down > 0.0 {
             self.edge = [1.0 / across, 1.0 / down, 1.0, 0.0];
         }
+        // target pixels per canvas 0..1 (x and y each along u and v; clip space runs up), turned
+        // about: canvas 0..1 per target pixel across and down
+        let (xu, xv) = (m.a * size.0 / 2.0, m.c * size.0 / 2.0);
+        let (yu, yv) = (-m.b * size.1 / 2.0, -m.d * size.1 / 2.0);
+        let det = xu * yv - xv * yu;
+        let pixel = [yv / det, -yu / det, -xv / det, xu / det];
+        if pixel.iter().all(|v| v.is_finite()) {
+            self.pixel = pixel;
+        }
         self
     }
+
+    /// The average the canvas shows by through this, from a composite `size` pixels: the canvas
+    /// pixels a target pixel spans worked out as `canvas_at` in display.wgsl works them out, the
+    /// same all over the quad.
+    fn average(&self, size: (u32, u32)) -> Average {
+        let span = (self.edge[0] * size.0 as f32).max(self.edge[1] * size.1 as f32);
+        // (a span that is no number too)
+        if self.edge[2] <= 0.5 || span.is_nan() || span <= 1.001 {
+            return Average::One;
+        }
+        if span >= 4.1 {
+            return Average::Grid;
+        }
+        if span > 4.0 {
+            return Average::Blend;
+        }
+        // as far as the weights reach either side of the middle (`shape_of`'s second), and so
+        // how many pairs of canvas pixels they cover from the first a side
+        let s = span.clamp(1.0, 7.0);
+        let all = (s + (s - 1.0).min(7.0 - s).max(0.0)) * 0.5;
+        let pairs = (((2.0 * all).ceil() + 1.0) * 0.5).ceil();
+        Average::Exact(pairs.clamp(2.0, 4.0) as u8)
+    }
+}
+
+/// The average the canvas's display takes of the canvas pixels under a target pixel (see
+/// `canvas_at` in display.wgsl), each a pipeline of its own picked for the view's zoom
+/// ([`DisplayUniform::average`]): a pipeline holds only the taps it takes, each written out with
+/// no loop (on an Adreno 750's Vulkan, the same taps read in loops cost three to four times as long).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Average {
+    /// One tap: at 100% or closer, or for a quad drawn exactly.
+    One,
+    /// The exact average by area, of this many by this many taps, each two by two canvas pixels
+    /// (2 to 4: to 2, 3 and 4 canvas pixels a target pixel).
+    Exact(u8),
+    /// The exact average of 4 by 4 taps and the grid, blended (from 4 to 4.1 canvas pixels a
+    /// target pixel).
+    Blend,
+    /// A grid of 4 by 4 taps along the target's pixels (from 4.1).
+    Grid,
+}
+
+impl Average {
+    /// Each of them, a pipeline each.
+    #[cfg(test)]
+    const ALL: [Average; 6] =
+        [Average::One, Average::Exact(2), Average::Exact(3), Average::Exact(4), Average::Blend, Average::Grid];
+
+    /// The display shader's constants for it (`PAIRS`, `GRID`).
+    fn constants(self) -> [(&'static str, f64); 2] {
+        let (pairs, grid) = match self {
+            Average::One => (0, false),
+            Average::Exact(pairs) => (pairs.clamp(2, 4), false),
+            Average::Blend => (4, true),
+            Average::Grid => (0, true),
+        };
+        [("PAIRS", f64::from(pairs)), ("GRID", if grid { 1.0 } else { 0.0 })]
+    }
+}
+
+/// The display's shader with each average's constants as its overrides' own (see [`Average`]),
+/// labelled: for the checks that take a module's overrides as they stand (OpenGL ES's and
+/// Vulkan's), so that they check every pipeline the canvas is shown by.
+#[cfg(test)]
+pub(crate) fn display_sources() -> Vec<(String, String)> {
+    let source = include_str!("shaders/display.wgsl");
+    let (pairs, grid) = ("override PAIRS: u32 = 0u;", "override GRID: bool = false;");
+    assert!(source.contains(pairs) && source.contains(grid), "the display's overrides are not as they were");
+    Average::ALL
+        .into_iter()
+        .map(|average| {
+            let [(_, p), (_, g)] = average.constants();
+            let set = source
+                .replace(pairs, &format!("override PAIRS: u32 = {p}u;"))
+                .replace(grid, &format!("override GRID: bool = {};", g > 0.0));
+            (format!("display, {average:?}"), set)
+        })
+        .collect()
 }
 
 /// The most points a veil's hole has (see [`Canvas::veil_hole`]).
@@ -2200,6 +2467,7 @@ struct TransformUniform {
     r1: [f32; 4],
     r2: [f32; 4],
     p: [f32; 4],
+    tile: [f32; 4],
 }
 
 #[repr(C)]
@@ -3240,6 +3508,8 @@ struct Transforming {
     /// The copy's pyramid of blurs for a Gaussian blur painted on, made the first time it is
     /// wanted (the copy stays as it is while the edit is open).
     pyramid: OnceLock<Option<wgpu::TextureView>>,
+    retained: Option<Arc<procraft_engine::outside::Paint>>,
+    outside: OnceLock<Result<wgpu::BindGroup, GpuError>>,
 }
 
 /// What a slow frame's line calls a filter layer composited: its filter's name (`<plugin id>.<key>`).
@@ -3270,11 +3540,11 @@ pub enum Filter {
     PyramidBlur { amount: f32 },
     /// Each pixel pushed away from its neighbours by `amount`.
     Sharpen { amount: f32 },
-    /// Fractal noise of `kind` (0 clouds, 1 billows, 2 ridges): `amount`, `frequency` (per canvas
-    /// pixel), `octaves` (1..5, each twice as fine and half as strong as the one before) and
-    /// `turbulence` (how far a noise twice as fine swirls where each pixel's noise is read from, in
-    /// the coarsest octave's lumps); each channel its own when `multi`; added to the colour, or else
-    /// mixed in.
+    /// Fractal noise of `kind` (0 clouds, 1 billows, 2 ridges): `amount` (0..3: mixed in, all of
+    /// it from 1 and stronger beyond), `frequency` (per canvas pixel), `octaves` (1..5, each twice
+    /// as fine and half as strong as the one before) and `turbulence` (how far a noise twice as fine
+    /// swirls where each pixel's noise is read from, in the coarsest octave's lumps); each channel
+    /// its own when `multi`; added to the colour, or else mixed in.
     Noise { amount: f32, frequency: f32, octaves: u32, turbulence: f32, kind: u32, multi: bool, added: bool },
     /// Each pixel the mean along `along` (canvas pixels), centred on it.
     Motion { along: [f32; 2] },
@@ -3535,17 +3805,18 @@ struct Snapshot {
     layer: LayerId,
     rect: IRect,
     pixels: Held,
+    saved: Arc<std::sync::OnceLock<procraft_engine::canvas_history::Pixels>>,
 }
 
 enum Held {
     Texture(wgpu::Texture),
     /// See [`procraft_engine::applz4`].
-    Packed(Vec<u8>),
+    Packed(procraft_engine::canvas_history::Pixels),
 }
 
 impl Snapshot {
     fn on_gpu(layer: LayerId, rect: IRect, texture: wgpu::Texture) -> Snapshot {
-        Snapshot { layer, rect, pixels: Held::Texture(texture) }
+        Snapshot { layer, rect, pixels: Held::Texture(texture), saved: Arc::default() }
     }
 
     /// Its texture, if it is on the GPU.
@@ -3567,8 +3838,8 @@ impl Snapshot {
     /// What it takes compressed off the GPU.
     fn packed_bytes(&self) -> u64 {
         match &self.pixels {
-            Held::Texture(_) => 0,
-            Held::Packed(bytes) => bytes.len() as u64,
+            Held::Texture(_) => self.saved.get().map_or(0, |bytes| bytes.0.len() as u64),
+            Held::Packed(bytes) => bytes.0.len() as u64,
         }
     }
 }
@@ -3710,7 +3981,14 @@ impl Step {
 
     /// What its pixels kept compressed off the GPU take.
     fn packed_bytes(&self) -> u64 {
-        self.pixels.iter().map(Snapshot::packed_bytes).sum()
+        let outside = self
+            .doc
+            .iter()
+            .flat_map(|doc| doc.layers())
+            .filter_map(|l| l.outside.as_ref())
+            .map(|p| p.bytes())
+            .sum::<u64>();
+        self.pixels.iter().map(Snapshot::packed_bytes).sum::<u64>() + outside
     }
 }
 
@@ -3787,7 +4065,8 @@ pub(crate) struct LiquifyPipelines {
 pub(crate) struct Pipelines {
     /// A 3D colour table and its sampler, for the display.
     lut_layout: wgpu::BindGroupLayout,
-    /// The display's: the canvas, the uniforms and the colour table.
+    /// The display's through a colour table: the canvas, the uniforms and the table (see
+    /// [`display_pipeline`]).
     display_lut_layout: wgpu::PipelineLayout,
     quad_layout: wgpu::BindGroupLayout,
     brush_layout: wgpu::BindGroupLayout,
@@ -3815,6 +4094,8 @@ pub(crate) struct Pipelines {
     mesh: wgpu::RenderPipeline,
     /// What a transform leaves where it was (with a selection).
     transform_static: wgpu::RenderPipeline,
+    outside: OnceLock<outside::Pipelines>,
+    outside_output: OnceLock<outside::OutputPipelines>,
     transform_layout: wgpu::BindGroupLayout,
     /// Where a layer is painted, across its rows and down its columns; and where it differs from
     /// another.
@@ -3873,7 +4154,9 @@ pub(crate) struct Pipelines {
 /// A canvas's own pipelines for drawing to a window, made for each target format as it comes.
 #[derive(Default)]
 struct ScreenPipelines {
-    display: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    /// The canvas's own, per target format, whether it goes through a colour table and the
+    /// average it takes (see [`display_pipeline`]).
+    display: HashMap<(wgpu::TextureFormat, bool, Average), wgpu::RenderPipeline>,
     surround: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     surround_picture: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     overlay: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
@@ -4070,6 +4353,10 @@ pub struct Canvas {
     selection_sent: u64,
     /// Pieces of work sent early, there being too much for one.
     pieces_sent: u64,
+    /// The stamps' work (paint laid in place, the rest) of the submission that held the most of it,
+    /// and of the one being recorded: for tests.
+    piece_most: (u64, u64),
+    piece_now: (u64, u64),
     /// The most strokes a piece of work laid since last asked (see
     /// [`Canvas::take_strokes_in_a_piece`]).
     strokes_in_a_piece: u32,
@@ -4187,6 +4474,13 @@ pub struct Canvas {
     dry_paced: bool,
     dry_held: u64,
     dry_laid_most: u64,
+    /// The most work of each kind (paint laid in place, the rest) a render laid that the GPU was
+    /// seen to keep up with (see [`kept_up_after`]); the brush and the size it was seen with, and
+    /// since when (renders begun before tell nothing of it); and whether renders go by it.
+    kept_up: (u64, u64),
+    kept_up_with: Option<(StrokeStyle, Option<f32>)>,
+    kept_up_since: std::time::Instant,
+    keeps_up_proven: bool,
     /// The most GPU time (ms, by the rates it went by) a render that showed the canvas gave a
     /// stroke's stamps, and the stamps the last render uploaded: for tests.
     paced_spent_most: f64,
@@ -4203,6 +4497,13 @@ pub struct Canvas {
     caps_set_rates: bool,
     /// Whether this render holds its least shares to the GPU's rate (see [`Canvas::least_share`]).
     caps_now: bool,
+    /// Whether the rate kept for each kind of a stroke's work is another brush's, no render of this
+    /// one's having been seen done yet (see [`Canvas::unproven_most`]), and the brush (its style
+    /// but for its colour) last begun, and how wide it was told to be.
+    in_place_unproven: bool,
+    dry_unproven: bool,
+    rated_style: Option<StrokeStyle>,
+    rated_across: Option<f32>,
     /// The stamps renders that showed nothing have laid, and the pixels of fill strokes' regions
     /// laid: for tests.
     unshown_laid: u64,
@@ -4211,6 +4512,8 @@ pub struct Canvas {
     filter_run: Option<plugin_filter::FilterRun>,
     /// How many times the composite has been redrawn.
     composites: u64,
+    /// The pixels those redraws made again, all told (see [`Canvas::composited_pixels`]).
+    composited: u64,
     /// How many times a layer shown was left out of the composite, having no texture (see
     /// [`Canvas::layers_left_out`]), and how many of those the log has been told of.
     left_out: AtomicU64,
@@ -4300,6 +4603,15 @@ pub struct Canvas {
     stroke_step: Option<(u64, u64)>,
     ops: Vec<Op>,
     dirty: IRect,
+    /// Where stamps laid from scratch changed the picture, in parts each composited on its own
+    /// rather than in the rectangle about them all (see [`stamp_parts`]): a long slanting line
+    /// dragged about made most of the canvas's composite again at each move.
+    parted: Vec<IRect>,
+    /// Where the open stroke's stamps as last laid from scratch reach, in parts, with its bounds
+    /// then; none once it has more than those.
+    first_parts: Option<(IRect, Vec<IRect>)>,
+    /// Whether [`Canvas::parted`] is used (see [`Canvas::set_parted_composite`]).
+    parted_on: bool,
     /// Whether the composite is made around pictures of what isn't being worked on, and them.
     cache_composites: bool,
     /// The ways of making the composite said in the log so far (see `tell_composite_path`): 1
@@ -4353,6 +4665,7 @@ pub struct Canvas {
     transforming: Option<Transforming>,
     /// Other layers transformed along with it (layers picked together, the planes of their stores).
     transform_more: Vec<Transforming>,
+    outside_changed: Vec<(LayerId, Option<Arc<procraft_engine::outside::Paint>>)>,
     /// What layers keep for the brushes that paint into them (see [`LayerStore`]), and the planes
     /// numbered so far.
     stores: HashMap<LayerId, LayerStore>,
@@ -4668,6 +4981,8 @@ impl Canvas {
             strokes_at_once: STROKES_AT_ONCE,
             stamps_at_once: STAMPS_AT_ONCE,
             pieces_sent: 0,
+            piece_most: (0, 0),
+            piece_now: (0, 0),
             strokes_in_a_piece: 0,
             rule_lists_at_once: RULE_LISTS_AT_ONCE,
             lists_waits: 0,
@@ -4728,6 +5043,10 @@ impl Canvas {
             dry_paced: true,
             dry_held: 0,
             dry_laid_most: 0,
+            kept_up: (0, 0),
+            kept_up_with: None,
+            kept_up_since: std::time::Instant::now(),
+            keeps_up_proven: true,
             paced_spent_most: 0.0,
             render_laid: (0, 0),
             render_sent: 0,
@@ -4735,11 +5054,16 @@ impl Canvas {
             as_on_gl: gpu.is_gl(),
             caps_set_rates: false,
             caps_now: false,
+            in_place_unproven: false,
+            dry_unproven: false,
+            rated_style: None,
+            rated_across: None,
             uploaded_last: 0,
             unshown_laid: 0,
             region_laid: 0,
             filter_run: None,
             composites: 0,
+            composited: 0,
             left_out: AtomicU64::new(0),
             left_out_told: AtomicU64::new(0),
             last_composited: IRect::EMPTY,
@@ -4799,6 +5123,9 @@ impl Canvas {
             needed_at: HashMap::new(),
             renders: 0,
             dirty: IRect::from_size(width, height),
+            parted: Vec::new(),
+            first_parts: None,
+            parted_on: true,
             undo: Vec::new(),
             redo: Vec::new(),
             packing: None,
@@ -4809,6 +5136,7 @@ impl Canvas {
             trimmed: (0, None),
             transforming: None,
             transform_more: Vec::new(),
+            outside_changed: Vec::new(),
             stores: HashMap::new(),
             next_plane: 0,
             backdrop: None,
@@ -5406,6 +5734,13 @@ impl Canvas {
         self.composites
     }
 
+    /// The pixels of the composite made again, all told (each redraw's rectangle): for tests and
+    /// benches of how much of the picture a change makes again.
+    #[doc(hidden)]
+    pub fn composited_pixels(&self) -> u64 {
+        self.composited
+    }
+
     /// How many times a layer shown was left out of a composite because it had no texture (kept off
     /// the GPU and not brought back for it): the picture showed without it. None ever should be.
     pub fn layers_left_out(&self) -> u64 {
@@ -5447,6 +5782,11 @@ impl Canvas {
         // (another brush's renders tell nothing of how this one's work goes beside a render's own)
         self.in_place_seen = Seen::default();
         self.dry_seen = Seen::default();
+        // (nor do its rates tell how fast this one's work goes, until one of its renders is done)
+        let brush = StrokeStyle { color: [0.0; 3], opacity: 0.0, ..style };
+        if self.rated_style.replace(brush).is_some_and(|was| was != brush) {
+            self.rates_unproven();
+        }
         self.may_lay_again = true;
         self.second_may_lay_again = true;
         // (another brush may take more or less: its tips find how much the GPU keeps up with anew)
@@ -5614,6 +5954,7 @@ impl Canvas {
         let full = self.full();
         let Some(active) = self.active.as_mut() else { return };
         let bounds = bounds.intersect(full);
+        self.first_parts = None;
         active.bounds = active.bounds.union(bounds);
         self.dirty = self.dirty.union(bounds);
     }
@@ -5970,7 +6311,11 @@ impl Canvas {
             drawn.into_iter().filter(|s| within.is_none_or(|w| !reach(s).intersect(w).is_empty())).collect();
         if clear && !second {
             if !self.measuring {
-                self.dirty = self.dirty.union(active.bounds);
+                // (where its stamps reached, in parts, while those are all it has)
+                match self.first_parts.take() {
+                    Some((was, parts)) if was == active.bounds && active.second.is_none() => self.parted.extend(parts),
+                    _ => self.dirty = self.dirty.union(active.bounds),
+                }
             }
             // (a dual brush's second shows wherever it reaches, past the first's stamps too)
             let past = if active.second.is_some() { active.second_reach } else { IRect::EMPTY };
@@ -6037,7 +6382,23 @@ impl Canvas {
                 }
             })
             .collect();
-        self.dirty = self.dirty.union(bounds);
+        // stamps laid from scratch, the stroke's only part: the picture made again in parts where
+        // they reach (see `stamp_parts`)
+        let parts = (clear && !second && !tip && !active.pencil && active.second.is_none() && self.parted_on)
+            .then(|| stamp_parts(instances.iter().map(instance_reach), full))
+            .flatten();
+        match parts {
+            Some(parts) => {
+                self.parted.extend_from_slice(&parts);
+                self.first_parts = Some((active.bounds, parts));
+            }
+            None => {
+                self.dirty = self.dirty.union(bounds);
+                if !second && !instances.is_empty() {
+                    self.first_parts = None;
+                }
+            }
+        }
         self.stamps_queued += instances.len() as u64;
         if second {
             self.second_stamps_queued += instances.len() as u64;
@@ -6212,6 +6573,7 @@ impl Canvas {
         let rect = on;
         // where its paint was is drawn again too, cleared
         self.dirty = self.dirty.union(active.bounds).union(rect);
+        self.first_parts = None;
         active.bounds = active.bounds.union(rect);
         active.first = active.bounds;
         if self.measuring {
@@ -6252,6 +6614,7 @@ impl Canvas {
         }
         for (rect, _) in &parts {
             self.dirty = self.dirty.union(*rect);
+            self.first_parts = None;
             active.bounds = active.bounds.union(*rect);
         }
         active.first = active.bounds;
@@ -6333,7 +6696,7 @@ impl Canvas {
     /// Whether work is queued, or the picture is to be composited again: what shows is about to
     /// change.
     pub fn changes_queued(&self) -> bool {
-        !self.ops.is_empty() || !self.dirty.is_empty() || self.active.is_some()
+        !self.ops.is_empty() || !self.dirty.is_empty() || !self.parted.is_empty() || self.active.is_some()
     }
 
     /// Whether part of the canvas shows drawn again sharper (see [`Canvas::set_sharp`]).
@@ -6463,6 +6826,23 @@ impl Canvas {
     /// tiles it keeps of its layer are sized to it (see `smudge::tile_for`). Told after it begins.
     pub fn brush_across(&mut self, diameter: f32) {
         self.brush_across = diameter.is_finite().then_some(diameter);
+        // (a size's rates tell nothing of another's either: the same brush at a size six times as
+        // big went by the smaller one's rate, nine times what the GPU got through, and laid a
+        // second of a built-in GPU's work a frame)
+        if let Some(across) = self.brush_across
+            && self.rated_across.replace(across).is_some_and(|was| was != across)
+        {
+            self.rates_unproven();
+        }
+    }
+
+    /// The rates kept are another brush's (or size's), until one of this one's renders is seen done
+    /// (see [`Canvas::unproven_most`]): a render the other sent and not yet seen done is no longer
+    /// looked at for them.
+    fn rates_unproven(&mut self) {
+        self.in_place_unproven = self.in_place_rate.is_some();
+        self.dry_unproven = self.dry_rate.is_some();
+        (self.in_place_sent, self.dry_sent) = (None, None);
     }
 
     /// How wide the open stroke's brush was told to be (see [`Canvas::brush_across`]), if it was.
@@ -6617,43 +6997,70 @@ impl Canvas {
     }
 
     /// The most work of paint laid in place a render lays, `queued` waiting (see [`paced_most`]),
-    /// [`IN_PLACE_LEAST`] at least (on OpenGL within what the GPU gets through in a render's while,
-    /// see [`least_within`]); before the GPU's rate is known, all of it, and all of it in a render
+    /// [`IN_PLACE_LEAST`] at least (within what the GPU gets through in a render's while, see
+    /// [`least_within`]); before the GPU's rate is known, all of it, and all of it in a render
     /// that doesn't show the canvas. The last render that laid such work is looked at here (see
     /// [`look_at_rate`]).
-    fn in_place_most(&mut self, gpu: &Gpu, shown: bool, queued: u64) -> u64 {
+    fn in_place_most(&mut self, gpu: &Gpu, shown: bool, queued: u64, busy: bool) -> u64 {
         let looked = self.in_place_sent.as_ref().map(|(_, at, work)| (*at, *work));
         look_at_rate(gpu, &mut self.in_place_sent, &mut self.in_place_rate, self.as_on_gl);
-        if self.in_place_sent.is_none()
-            && let Some((at, work)) = looked
-        {
-            self.in_place_seen.add(work, at.elapsed().as_secs_f64() * 1000.0);
+        if let Some((at, work)) = looked {
+            let (ms, done) = (at.elapsed().as_secs_f64() * 1000.0, self.in_place_sent.is_none());
+            if done {
+                self.in_place_seen.add(work, ms);
+                self.in_place_unproven = false;
+            }
+            if at >= self.kept_up_since {
+                self.kept_up.0 = kept_up_after(self.kept_up.0, work, ms, done, busy);
+            }
         }
         match self.in_place_rate_set.or(self.in_place_rate) {
+            Some(_) if shown && self.in_place_paced && self.in_place_unproven && self.in_place_rate_set.is_none() => {
+                Self::unproven_most()
+            }
             Some(rate) if shown && self.in_place_paced => {
                 let set = self.in_place_rate_set.is_some();
                 let beside = if set { rate } else { self.in_place_seen.rate_beside(rate) };
-                paced_most(rate, queued, self.in_place_held, self.least_share(IN_PLACE_LEAST, Some(beside), set))
+                let least = self.least_share(IN_PLACE_LEAST, Some(beside), set).max(self.kept_up_floor(true));
+                paced_most(rate, queued, self.in_place_held, least)
             }
             _ => u64::MAX,
         }
     }
 
+    /// The most work of a kind of a stroke's stamps a render that shows the canvas lays while the
+    /// rate kept for it is another brush's: [`PACED_WORK`], in pieces no bigger (see
+    /// [`Canvas::pieces_within`]), until one such render is seen done. A lighter brush's rate,
+    /// twenty times what a heavy wet dual brush's work got on a desktop's built-in GPU, let that
+    /// brush's first renders lay three seconds of the GPU's work each until the first was seen done.
+    fn unproven_most() -> u64 {
+        PACED_WORK
+    }
+
     /// The most work of stamps in a stroke's textures a render lays, as [`Canvas::in_place_most`]
     /// does for paint laid in place, [`DRY_LEAST`] at least.
-    fn dry_most(&mut self, gpu: &Gpu, shown: bool, queued: u64) -> u64 {
+    fn dry_most(&mut self, gpu: &Gpu, shown: bool, queued: u64, busy: bool) -> u64 {
         let looked = self.dry_sent.as_ref().map(|(_, at, work)| (*at, *work));
         look_at_rate(gpu, &mut self.dry_sent, &mut self.dry_rate, self.as_on_gl);
-        if self.dry_sent.is_none()
-            && let Some((at, work)) = looked
-        {
-            self.dry_seen.add(work, at.elapsed().as_secs_f64() * 1000.0);
+        if let Some((at, work)) = looked {
+            let (ms, done) = (at.elapsed().as_secs_f64() * 1000.0, self.dry_sent.is_none());
+            if done {
+                self.dry_seen.add(work, ms);
+                self.dry_unproven = false;
+            }
+            if at >= self.kept_up_since {
+                self.kept_up.1 = kept_up_after(self.kept_up.1, work, ms, done, busy);
+            }
         }
         match self.dry_rate_set.or(self.dry_rate) {
+            Some(_) if shown && self.dry_paced && self.dry_unproven && self.dry_rate_set.is_none() => {
+                Self::unproven_most()
+            }
             Some(rate) if shown && self.dry_paced => {
                 let set = self.dry_rate_set.is_some();
                 let beside = if set { rate } else { self.dry_seen.rate_beside(rate) };
-                paced_most(rate, queued, self.dry_held, self.least_share(DRY_LEAST, Some(beside), set))
+                let least = self.least_share(DRY_LEAST, Some(beside), set).max(self.kept_up_floor(false));
+                paced_most(rate, queued, self.dry_held, least)
             }
             _ => u64::MAX,
         }
@@ -6763,6 +7170,40 @@ impl Canvas {
         self.relay_paced = on;
     }
 
+    /// Whether stamps laid from scratch are shown again in parts where they reach (see
+    /// [`Canvas::parted`]), or in the rectangle about them all: for benches comparing the two.
+    #[doc(hidden)]
+    pub fn set_parted_composite(&mut self, on: bool) {
+        self.parted_on = on;
+    }
+
+    /// The parts of [`Canvas::parted`] to composite now, beside `dirty` (composited already): each
+    /// once, as filter layers widen it, none within `dirty`, two that mostly lie over each other
+    /// (a line's where it was and where it is now) as the rectangle about both; the rectangle
+    /// about them all if they are many or cover most of it.
+    fn parts_to_composite(&mut self, doc: &Document, dirty: IRect) -> Vec<IRect> {
+        let full = self.full();
+        let area = |r: &IRect| u64::from(r.width()) * u64::from(r.height());
+        let mut parts: Vec<IRect> = Vec::new();
+        for part in std::mem::take(&mut self.parted) {
+            let part = self.reached(doc, part.intersect(full));
+            if part.is_empty() || part.intersect(dirty) == part {
+                continue;
+            }
+            // (each pass over a part costs a tiled GPU a while of its own: no part made again twice)
+            let over = parts.iter().position(|p| area(&p.union(part)) <= area(p) + area(&part));
+            match over.and_then(|at| parts.get_mut(at)) {
+                Some(p) => *p = p.union(part),
+                None => parts.push(part),
+            }
+        }
+        let all = parts.iter().fold(IRect::EMPTY, |all, part| all.union(*part));
+        if parts.len() > PARTS_MOST || parts.iter().map(area).sum::<u64>() * 2 > area(&all) {
+            return vec![all];
+        }
+        parts
+    }
+
     /// Whether paint laid in place is laid only as fast as the GPU gets through it (see
     /// [`PACED_MOST_MS`]): for tests comparing it with all of it laid in each render.
     #[doc(hidden)]
@@ -6848,6 +7289,22 @@ impl Canvas {
     #[doc(hidden)]
     pub fn pieces_sent(&self) -> u64 {
         self.pieces_sent
+    }
+
+    /// The stamps' work (paint laid in place, the rest) of the submission that held the most of it
+    /// since this was last asked: for tests.
+    #[doc(hidden)]
+    pub fn take_piece_most(&mut self) -> (u64, u64) {
+        std::mem::take(&mut self.piece_most)
+    }
+
+    /// The submission recorded is sent: what it holds of strokes' stamps noted (see
+    /// [`Canvas::take_piece_most`]).
+    fn note_piece(&mut self) {
+        let (in_place, dry) = std::mem::take(&mut self.piece_now);
+        if in_place.saturating_add(dry) > self.piece_most.0.saturating_add(self.piece_most.1) {
+            self.piece_most = (in_place, dry);
+        }
     }
 
     /// Takes at most `bytes` of the rule's lists in a render before sending what it has recorded,
@@ -7031,7 +7488,10 @@ impl Canvas {
             let Some(bytes) = bytes else { continue };
             let held = self.undo.iter_mut().flat_map(|s| s.pixels.iter_mut()).find(|s| s.texture() == Some(texture));
             if let Some(s) = held
-                && let Held::Texture(old) = std::mem::replace(&mut s.pixels, Held::Packed(bytes))
+                && let Held::Texture(old) = std::mem::replace(
+                    &mut s.pixels,
+                    Held::Packed(procraft_engine::canvas_history::Pixels(Arc::new(bytes))),
+                )
             {
                 gone.push(old);
             }
@@ -7070,7 +7530,7 @@ impl Canvas {
             let Held::Packed(bytes) = &s.pixels else { continue };
             let (w, h) = (s.rect.width(), s.rect.height());
             let size = w as usize * h as usize * 4;
-            let Some(rows) = procraft_engine::applz4::decode(bytes, size).filter(|r| r.len() == size) else {
+            let Some(rows) = bytes.unpack(size) else {
                 log::error!("an undo step's kept pixels are damaged");
                 continue;
             };
@@ -8484,7 +8944,16 @@ impl Canvas {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.table_view) },
             ],
         });
-        Some(Transforming { layer: id, before, bind, masked, before_bind, pyramid: OnceLock::new() })
+        Some(Transforming {
+            layer: id,
+            before,
+            bind,
+            masked,
+            before_bind,
+            pyramid: OnceLock::new(),
+            retained: None,
+            outside: OnceLock::new(),
+        })
     }
 
     /// The liquify field's bind group with the edit's copy: its bits where the field is kept in
@@ -8734,9 +9203,76 @@ impl Canvas {
         self.caps_set_rates = on;
     }
 
+    /// Whether renders lay what the GPU was seen to keep up with whatever the last sighting's rate
+    /// says (see [`kept_up_after`]): for tests and benches comparing it with the rate alone.
+    #[doc(hidden)]
+    pub fn keep_up_proven(&mut self, on: bool) {
+        self.keeps_up_proven = on;
+    }
+
+    /// The most work of paint laid in place, and of the rest of a stroke's stamps, a render laid
+    /// that the GPU was seen to keep up with (see [`kept_up_after`]): for tests.
+    #[doc(hidden)]
+    pub fn kept_up(&self) -> (u64, u64) {
+        self.kept_up
+    }
+
+    /// What a render lays of a kind of a stroke's work (`in_place`: paint laid in place, else the
+    /// rest) whatever the last sighting's rate says: what the GPU was seen to keep up with (see
+    /// [`kept_up_after`]). None by a rate a test set (such tests lay by that rate alone).
+    fn kept_up_floor(&self, in_place: bool) -> u64 {
+        let (set, kept) = if in_place {
+            (self.in_place_rate_set.is_some(), self.kept_up.0)
+        } else {
+            (self.dry_rate_set.is_some(), self.kept_up.1)
+        };
+        if self.keeps_up_proven && !set { kept } else { 0 }
+    }
+
+    /// What the GPU was seen to keep up with (see [`kept_up_after`]) is forgotten as a stroke of
+    /// another brush, or of this one at another size, comes to be laid: its stamps may cost the
+    /// GPU more a pixel, and the renders begun before it tell nothing of them. (A colour costs
+    /// what another does.)
+    fn kept_up_with_this_brush(&mut self) {
+        let Some(style) = self.active.as_ref().map(|a| a.style) else { return };
+        let color = self.kept_up_with.map_or(style.color, |(was, _)| was.color);
+        let with = (StrokeStyle { color, ..style }, self.brush_across);
+        if self.kept_up_with != Some(with) {
+            self.kept_up_with = Some(with);
+            self.kept_up = (0, 0);
+            self.kept_up_since = std::time::Instant::now();
+        }
+    }
+
+    /// The most work of paint laid in place, and of the rest, a render sends as one piece (see
+    /// [`PIECE_MOST_MS`]): what the GPU was seen to get through in that while, [`PIECE_LEAST`] at
+    /// least; before it has been seen (in a render that shows the canvas), [`PACED_WORK`]; and never
+    /// more than [`Canvas::set_work_at_once`] says. On OpenGL, on a paced canvas, and while the
+    /// open stroke is the shape it snapped to (as its least shares are, see [`Canvas::least_share`]),
+    /// as ever: cut finer, paint laid in place came out otherwise on an Adreno's OpenGL ES, a paced
+    /// canvas cuts the same each time, and a shape laid in place of the stroke as drawn (a dual
+    /// brush's, a render recording a piece) took 100 renders and more, the stroke as drawn showing
+    /// beside it in six of them, where it took six, the stroke showing in one.
+    fn pieces_within(&self, shown: bool) -> (u64, u64) {
+        let whole = self.work_at_once;
+        if self.as_on_gl || self.paced || self.drawn_replaced {
+            return (whole, whole);
+        }
+        let within = |rate: Option<f64>| match rate {
+            Some(rate) if rate.is_finite() && rate >= 0.0 => {
+                ((rate * PIECE_MOST_MS) as u64).max(PIECE_LEAST).min(whole)
+            }
+            _ if shown => PACED_WORK.min(whole),
+            _ => whole,
+        };
+        let in_place = self.in_place_rate.filter(|_| !self.in_place_unproven);
+        let dry = self.dry_rate.filter(|_| !self.dry_unproven);
+        (within(self.in_place_rate_set.or(in_place)), within(self.dry_rate_set.or(dry)))
+    }
+
     /// A render's least share of a kind of a stroke's work (`least`), the GPU's rate at it as
-    /// `rate` (`set` by a test, else seen): on OpenGL within what the GPU gets through in a render's
-    /// while (see [`least_within`]), else as it is. As it is too while the open stroke is the shape
+    /// `rate` (`set` by a test, else seen): within what the GPU gets through in a render's while
+    /// (see [`least_within`]). As it is while the open stroke is the shape
     /// it snapped to, laid again in place of the stroke as drawn (see
     /// [`Canvas::replace_drawn_with_shape`]): held to a rate seen beside the rest of a render's work,
     /// it showed the stroke as drawn for a dozen renders on an Adreno's OpenGL ES; and by a rate a
@@ -8793,10 +9329,16 @@ impl Canvas {
         // carried from lot to lot rounds each piece's sums: cut only as it always is)
         let target_shown = target.is_some();
         let (queued_in_place, queued_dry) = paced_work(&ops, self.full());
-        self.caps_now = self.as_on_gl && !self.drawn_replaced;
-        let dry_most = self.dry_most(gpu, target_shown, queued_dry);
+        self.caps_now = !self.drawn_replaced;
+        // (a frame that waited for the GPU finds the render before it done as it begins: the GPU
+        // was at that one all the while)
+        let gpu_was_busy = self.waited_for_gpu;
+        self.kept_up_with_this_brush();
+        let dry_most = self.dry_most(gpu, target_shown, queued_dry, gpu_was_busy);
         let most = self.work_at_once.min(relay_most);
-        let ops = in_pieces(ops, self.full(), (self.work_at_once, most, most.min(dry_most)), most_stamps);
+        let (in_place_piece, dry_piece) = self.pieces_within(target_shown);
+        let cuts = (in_place_piece, most, most.min(dry_most).min(dry_piece));
+        let ops = in_pieces(ops, self.full(), cuts, most_stamps);
         if target_shown {
             self.keep_tips_to_the_gpu(gpu);
         }
@@ -8804,7 +9346,7 @@ impl Canvas {
         // paint laid in place, in a render that shows the canvas: what came since the last and some
         // of what waits, within what the GPU gets through in a while (see `PACED_MOST_MS`), the rest
         // left to the renders after
-        let in_place_most = self.in_place_most(gpu, target_shown, queued_in_place);
+        let in_place_most = self.in_place_most(gpu, target_shown, queued_in_place, gpu_was_busy);
         let full = self.full();
         // the uniforms: the display takes four slots, and frosted panels three and one for each;
         // remaking the caches composites the layers once more
@@ -9036,7 +9578,7 @@ impl Canvas {
                 let least = self.least_share(IN_PLACE_LEAST, in_place_beside, self.in_place_rate_set.is_some());
                 let past_both = spent_ms > 0.0
                     && spent_ms + ms > PACED_MOST_MS
-                    && in_place_laid.saturating_add(work) > least
+                    && in_place_laid.saturating_add(work) > least.max(self.kept_up_floor(true))
                     && (in_place_laid > 0 || least == IN_PLACE_LEAST);
                 if past_own || past_both {
                     let rest: Vec<Op> = std::iter::once(op).chain(ops.by_ref()).collect();
@@ -9056,7 +9598,7 @@ impl Canvas {
                 let least = self.least_share(DRY_LEAST, dry_beside, self.dry_rate_set.is_some());
                 let past_both = spent_ms > 0.0
                     && spent_ms + ms > PACED_MOST_MS
-                    && dry_laid.saturating_add(work) > least
+                    && dry_laid.saturating_add(work) > least.max(self.kept_up_floor(false))
                     && (dry_laid > 0 || least == DRY_LEAST);
                 if past_own || past_both {
                     let rest: Vec<Op> = std::iter::once(op).chain(ops.by_ref()).collect();
@@ -9110,7 +9652,10 @@ impl Canvas {
             // what is recorded goes first if this would make it too much for one piece, or (laying
             // a stroke again) once it has taken a while to record, so the GPU starts on it
             if let Op::Stamps { instances, style, second, .. } = &op {
-                let work = stamps_work(instances, self.full(), style.in_place() && !second);
+                let in_place = style.in_place() && !second;
+                let laid = stamps_work(instances, self.full(), in_place);
+                let piece = if in_place { in_place_piece } else { dry_piece };
+                let work = as_of_whole(laid, piece, self.work_at_once);
                 let due = relay_until.is_some() && self.relay_paced && relay_sent_at.elapsed() >= RELAY_SEND_EVERY;
                 // (and once the lists it took come to the most a render takes before sending)
                 let lists = self.rule_lists.taken.saturating_add(self.fragments.rule_taken) >= self.rule_lists_at_once;
@@ -9122,6 +9667,12 @@ impl Canvas {
                     relay_sent_at = std::time::Instant::now();
                 }
                 recorded = recorded.saturating_add(work);
+                let now = &mut self.piece_now;
+                if in_place {
+                    now.0 = now.0.saturating_add(laid);
+                } else {
+                    now.1 = now.1.saturating_add(laid);
+                }
             }
             // a paced canvas sends a stroke's end as a piece of its own: no stamps' work, and on a
             // slow GPU among its slowest
@@ -9237,7 +9788,14 @@ impl Canvas {
                     // that queued them (see `PACED_MOST_MS`), they come after the composite there
                     // was made again without them
                     let reach = stamps_reach(&instances);
-                    self.dirty = self.dirty.union(reach.intersect(full));
+                    let alone = self.active.is_none_or(|a| a.second.is_none());
+                    let parts = (clear && !pencil && !second && !tip && alone && self.parted_on)
+                        .then(|| stamp_parts(instances.iter().map(instance_reach), full))
+                        .flatten();
+                    match parts {
+                        Some(parts) => self.parted.extend(parts),
+                        None => self.dirty = self.dirty.union(reach.intersect(full)),
+                    }
                     let (grain, grain_scale, grain_depth) =
                         style.moving_grain().map_or((-1, 1.0, 0.0), |(g, s, d)| (g as i32, s, d));
                     let own_grain = self.full_grain_bind(device, &style);
@@ -9589,13 +10147,17 @@ impl Canvas {
                     }
                 }
                 Op::Clear(id, painted) => {
+                    let before_doc = doc.layer(id).and_then(|l| l.outside.as_ref()).map(|_| Box::new(doc.clone()));
+                    if before_doc.is_some() {
+                        doc.set_outside(id, None);
+                    }
                     let full = self.full();
                     let kept = painted.map_or(full, |r| r.intersect(full));
                     if let Some(snapshot) = self.snapshot(gpu, &mut encoder, id, kept) {
                         self.push_step(Step {
                             made: 0,
                             name: None,
-                            doc: None,
+                            doc: before_doc,
                             pixels: vec![snapshot],
                             selection: None,
                             flip: None,
@@ -9676,6 +10238,7 @@ impl Canvas {
                             r1: [0.0, 1.0, -y, 0.0],
                             r2: [0.0, 0.0, 1.0, 0.0],
                             p: [0.0, w as f32, h as f32, 0.0],
+                            tile: [0.0; 4],
                         });
                         if let Some(layer) = self.layers.get(&id) {
                             let mut pass = render_pass(&mut encoder, "laid over", &layer.view, wgpu::LoadOp::Load);
@@ -9720,6 +10283,7 @@ impl Canvas {
                             r1: [d, e, f, 0.0],
                             r2: [g, h, i, 0.0],
                             p: [filter, size.0 as f32, size.1 as f32, 0.0],
+                            tile: [0.0; 4],
                         });
                         let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
                         let mut pass = render_pass(&mut encoder, "redrawn from", &layer.view, clear);
@@ -9831,12 +10395,14 @@ impl Canvas {
                 }
                 Op::TransformBegin(id) => {
                     self.transform_more.clear();
-                    if let Some(t) = self.copy_aside(gpu, &mut encoder, id) {
+                    if let Some(mut t) = self.copy_aside(gpu, &mut encoder, id) {
+                        t.retained = doc.layer(id).and_then(|l| l.outside.clone());
                         self.transforming = Some(t);
                     }
                 }
                 Op::TransformAlso(id) => {
-                    if let Some(t) = self.copy_aside(gpu, &mut encoder, id) {
+                    if let Some(mut t) = self.copy_aside(gpu, &mut encoder, id) {
+                        t.retained = doc.layer(id).and_then(|l| l.outside.clone());
                         self.transform_more.push(t);
                     }
                 }
@@ -9856,6 +10422,7 @@ impl Canvas {
                             r1: [d, e, f, 0.0],
                             r2: [g, h, i, 0.0],
                             p: [filter, self.width as f32, self.height as f32, if t.masked { 1.0 } else { 0.0 }],
+                            tile: [0.0; 4],
                         });
                         let mut pass = render_pass(
                             &mut encoder,
@@ -9869,7 +10436,12 @@ impl Canvas {
                             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
                             pass.draw(0..3, 0..1);
                         }
-                        pass.set_pipeline(&self.pipelines.transform);
+                        if let Some((pipes, bind)) = self.outside_source(gpu, t) {
+                            pass.set_pipeline(&pipes.transform);
+                            pass.set_bind_group(2, bind, &[]);
+                        } else {
+                            pass.set_pipeline(&self.pipelines.transform);
+                        }
                         pass.set_bind_group(0, &t.bind, &[]);
                         pass.set_bind_group(1, &self.uniform_bind, &[offset]);
                         pass.draw(0..3, 0..1);
@@ -9908,6 +10480,7 @@ impl Canvas {
                             r1: [0.0; 4],
                             r2: [0.0; 4],
                             p: [filter, self.width as f32, self.height as f32, if t.masked { 1.0 } else { 0.0 }],
+                            tile: [0.0; 4],
                         });
                         let mut pass = render_pass(
                             &mut encoder,
@@ -9922,7 +10495,12 @@ impl Canvas {
                             pass.draw(0..3, 0..1);
                         }
                         if count > 0 {
-                            pass.set_pipeline(&self.pipelines.mesh);
+                            if let Some((pipes, bind)) = self.outside_source(gpu, t) {
+                                pass.set_pipeline(&pipes.mesh);
+                                pass.set_bind_group(2, bind, &[]);
+                            } else {
+                                pass.set_pipeline(&self.pipelines.mesh);
+                            }
                             pass.set_bind_group(0, &t.bind, &[]);
                             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
                             pass.set_vertex_buffer(0, buffer.slice(..));
@@ -10043,6 +10621,17 @@ impl Canvas {
                 }
                 Op::LiquifyForget => self.kept_liquify = None,
                 Op::TransformEnd { commit, within } => {
+                    let outside = std::mem::take(&mut self.outside_changed);
+                    let before_doc = (commit && !outside.is_empty()).then(|| Box::new(doc.clone()));
+                    let mut stores = Vec::new();
+                    if commit {
+                        for (id, paint) in outside {
+                            if let Some(store) = self.stores.remove(&id) {
+                                stores.push((id, Some(store)));
+                            }
+                            doc.set_outside(id, paint);
+                        }
+                    }
                     self.liquify = None;
                     self.blur_textures.lock().unwrap_or_else(PoisonError::into_inner).clear();
                     let painted = self.pencil.take().map(|p| p.bounds.intersect(self.full()));
@@ -10091,11 +10680,11 @@ impl Canvas {
                             self.push_step(Step {
                                 made: 0,
                                 name: None,
-                                doc: None,
+                                doc: before_doc,
                                 pixels,
                                 selection: None,
                                 flip: None,
-                                stores: Vec::new(),
+                                stores,
                             });
                             history_changed = true;
                         } else {
@@ -10317,10 +10906,24 @@ impl Canvas {
                 self.tell_composite_path(gpu);
                 self.composite(gpu, doc, &mut encoder, &mut uniforms, dirty);
                 self.composites = self.composites.wrapping_add(1);
+                self.composited = self.composited.wrapping_add(u64::from(dirty.width()) * u64::from(dirty.height()));
                 self.last_composited = dirty;
                 self.frost_stale = self.frost_stale.union(dirty);
             }
             self.dirty = IRect::EMPTY;
+            // and where stamps laid from scratch changed it, a part at a time
+            let parts = self.parts_to_composite(doc, dirty);
+            if dirty.is_empty() && !parts.is_empty() {
+                self.last_composited = IRect::EMPTY;
+            }
+            for &part in &parts {
+                self.composite(gpu, doc, &mut encoder, &mut uniforms, part);
+                self.composites = self.composites.wrapping_add(1);
+                self.composited = self.composited.wrapping_add(u64::from(part.width()) * u64::from(part.height()));
+                self.last_composited = self.last_composited.union(part);
+                self.frost_stale = self.frost_stale.union(part);
+            }
+            let dirty = parts.iter().fold(dirty, |all, part| all.union(*part));
             // and what the screen shows of it while traced
             let was = self.trace.as_ref().and_then(|t| t.shows);
             self.draw_trace(gpu, doc, &mut encoder, &mut uniforms, dirty);
@@ -10362,6 +10965,7 @@ impl Canvas {
         }
         self.write_uniforms(gpu, &uniforms);
         let at = std::time::Instant::now();
+        self.note_piece();
         crate::slow_model::laid(&gpu.device, in_place_laid, dry_laid, target_shown);
         let sent = gpu.queue.submit([encoder.finish()]);
         self.sent_whole();
@@ -10371,6 +10975,15 @@ impl Canvas {
         }
         // (the lists past those kept go with its work, not held until the next render)
         self.rule_lists_again();
+        // (a render that took more than its share itself, the driver at its work as it was sent or
+        // its recording that slow: no more is kept up with than it then gets through in a share)
+        let own_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if target_shown && in_place_laid > 0 {
+            self.kept_up.0 = kept_up_after(self.kept_up.0, in_place_laid, own_ms, false, true);
+        }
+        if target_shown && dry_laid > 0 {
+            self.kept_up.1 = kept_up_after(self.kept_up.1, dry_laid, own_ms, false, true);
+        }
         // (how fast the GPU gets through paint laid in place is seen once this is done: from when
         // this began, as OpenGL does much of the work as it is sent)
         let looked_at = (in_place_laid > 0 && self.in_place_sent.is_none())
@@ -11741,7 +12354,7 @@ impl Canvas {
         let mut pixels = Vec::with_capacity(step.pixels.len());
         // what the history's textures hold changes: packing under way reads what they held
         self.history_generation = self.history_generation.wrapping_add(1);
-        for s in step.pixels {
+        for mut s in step.pixels {
             // (a step's pixels kept compressed are back on the GPU by now: see `Canvas::unpacked`)
             let Some(texture) = s.texture().cloned() else {
                 log::error!("an undo step's pixels couldn't be brought back");
@@ -11767,6 +12380,7 @@ impl Canvas {
                     size,
                 );
                 gpu.copy_texture_to_texture(encoder, copy_at(scratch, 0, 0), copy_at(&texture, 0, 0), size);
+                s.saved = Arc::default();
                 pixels.push(s);
             } else if let Some(layer) = self.layers.get(&s.layer) {
                 if let Some(current) = self.snapshot(gpu, encoder, s.layer, s.rect) {
@@ -11791,7 +12405,14 @@ impl Canvas {
             self.dirty = self.full();
         }
         let selection = step.selection.map(|before| {
-            let now = self.selection.take().map(|s| s.coverage);
+            let now = self.selection.take().map(|s| {
+                // a fill shown over what was selected goes with it (the selection put back below
+                // is made afresh, so only where it selects is composited again there)
+                if self.fill_preview.is_some() {
+                    self.dirty = self.dirty.union(s.bounds);
+                }
+                s.coverage
+            });
             self.put_selection(gpu, before.map(std::borrow::Cow::Owned));
             now
         });
@@ -13154,84 +13775,93 @@ impl Canvas {
             bounds = snapped.intersect(full);
         }
         let part = RULE_PART as i32;
-        let mut y0 = bounds.y0;
-        while y0 < bounds.y1 {
-            let mut x0 = bounds.x0;
-            while x0 < bounds.x1 {
-                let whole = IRect { x0, y0, x1: (x0 + part).min(bounds.x1), y1: (y0 + part).min(bounds.y1) };
-                x0 += part;
-                for (rect, mut words) in rule_lists(instances, first, whole, rule, most) {
-                    let (width, height) = (self.width, self.height);
-                    if let Some(carried) = carry.and_then(|at| self.carried.get_mut(at)) {
-                        words.extend(carried.fresh(rect, width, height));
+        // only where the stamps reach, in parts along them, where the rectangle about them is mostly
+        // left alone (a long slanting line's), each part laid at most [`RULE_PART`] a side at a time
+        let strips =
+            (carry.is_none() && self.parted_on).then(|| stamp_parts(instances.iter().map(quad_reach), full)).flatten();
+        let mut wholes = Vec::new();
+        for strip in strips.unwrap_or_else(|| vec![bounds]) {
+            let mut y0 = strip.y0;
+            while y0 < strip.y1 {
+                let mut x0 = strip.x0;
+                while x0 < strip.x1 {
+                    wholes.push(IRect { x0, y0, x1: (x0 + part).min(strip.x1), y1: (y0 + part).min(strip.y1) });
+                    x0 += part;
+                }
+                y0 += part;
+            }
+        }
+        for whole in wholes {
+            for (rect, mut words) in rule_lists(instances, first, whole, rule, most) {
+                let (width, height) = (self.width, self.height);
+                if let Some(carried) = carry.and_then(|at| self.carried.get_mut(at)) {
+                    words.extend(carried.fresh(rect, width, height));
+                }
+                let Some(bind) = self.rule_list(gpu, &words, &binds, layout) else { continue };
+                if let Some(carried) = carry.and_then(|at| self.carried.get_mut(at)) {
+                    carried.hold(rect);
+                }
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("stamp rule"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bind, &[uniform]);
+                pass.set_bind_group(1, brush, &[]);
+                pass.dispatch_workgroups(rect.width().div_ceil(RULE_TILE), rect.height().div_ceil(RULE_TILE), 1);
+                drop(pass);
+                self.dispatched.fetch_add(1, Ordering::Relaxed);
+                let size = extent(rect.width(), rect.height());
+                let RulePartOut::Buffer(out) = &out else {
+                    // the part's textures copied on the GPU, its half floats and a carried
+                    // part's full floats
+                    if let (Some(half), _) = &out_textures {
+                        gpu.copy_texture_to_texture(
+                            encoder,
+                            copy_at(half, 0, 0),
+                            copy_at(texture, rect.x0, rect.y0),
+                            size,
+                        );
                     }
-                    let Some(bind) = self.rule_list(gpu, &words, &binds, layout) else { continue };
-                    if let Some(carried) = carry.and_then(|at| self.carried.get_mut(at)) {
-                        carried.hold(rect);
+                    if let (Some((carried, _)), (_, Some(full))) = (&carried, &out_textures) {
+                        gpu.copy_texture_to_texture(
+                            encoder,
+                            copy_at(full, 0, 0),
+                            copy_at(carried, rect.x0, rect.y0),
+                            size,
+                        );
                     }
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("stamp rule"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &bind, &[uniform]);
-                    pass.set_bind_group(1, brush, &[]);
-                    pass.dispatch_workgroups(rect.width().div_ceil(RULE_TILE), rect.height().div_ceil(RULE_TILE), 1);
-                    drop(pass);
-                    self.dispatched.fetch_add(1, Ordering::Relaxed);
-                    let size = extent(rect.width(), rect.height());
-                    let RulePartOut::Buffer(out) = &out else {
-                        // the part's textures copied on the GPU, its half floats and a carried
-                        // part's full floats
-                        if let (Some(half), _) = &out_textures {
-                            gpu.copy_texture_to_texture(
-                                encoder,
-                                copy_at(half, 0, 0),
-                                copy_at(texture, rect.x0, rect.y0),
-                                size,
-                            );
-                        }
-                        if let (Some((carried, _)), (_, Some(full))) = (&carried, &out_textures) {
-                            gpu.copy_texture_to_texture(
-                                encoder,
-                                copy_at(full, 0, 0),
-                                copy_at(carried, rect.x0, rect.y0),
-                                size,
-                            );
-                        }
-                        continue;
-                    };
+                    continue;
+                };
+                gpu.copy_buffer_to_texture(
+                    encoder,
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: out,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(RULE_PART * 8),
+                            rows_per_image: Some(rect.height()),
+                        },
+                    },
+                    copy_at(texture, rect.x0, rect.y0),
+                    size,
+                );
+                if let Some((carried, _)) = &carried {
                     gpu.copy_buffer_to_texture(
                         encoder,
                         wgpu::TexelCopyBufferInfo {
                             buffer: out,
                             layout: wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(RULE_PART * 8),
+                                offset: u64::from(RULE_PART * RULE_PART) * 8,
+                                bytes_per_row: Some(RULE_PART * 16),
                                 rows_per_image: Some(rect.height()),
                             },
                         },
-                        copy_at(texture, rect.x0, rect.y0),
-                        size,
+                        copy_at(carried, rect.x0, rect.y0),
+                        extent(rect.width(), rect.height()),
                     );
-                    if let Some((carried, _)) = &carried {
-                        gpu.copy_buffer_to_texture(
-                            encoder,
-                            wgpu::TexelCopyBufferInfo {
-                                buffer: out,
-                                layout: wgpu::TexelCopyBufferLayout {
-                                    offset: u64::from(RULE_PART * RULE_PART) * 8,
-                                    bytes_per_row: Some(RULE_PART * 16),
-                                    rows_per_image: Some(rect.height()),
-                                },
-                            },
-                            copy_at(carried, rect.x0, rect.y0),
-                            extent(rect.width(), rect.height()),
-                        );
-                    }
                 }
             }
-            y0 += part;
         }
     }
 
@@ -13524,6 +14154,7 @@ impl Canvas {
         }
         let at = std::time::Instant::now();
         let sent = self.send_now(gpu, encoder, uniforms);
+        self.note_piece();
         *smudge = UniformData::default();
         *wet = UniformData::default();
         self.passes_given = 0;
@@ -14214,33 +14845,22 @@ impl Canvas {
             border: border_pipelines,
             ..
         } = &mut self.screen;
-        let pipeline = display.entry(target.format).or_insert_with(|| {
-            // over the surround, which shows through see-through parts (a hidden background)
-            blended_pipeline(
-                device,
-                kept,
-                display_lut_layout,
-                display_module,
-                "display",
-                ("vs_display", "fs_display"),
-                target.format,
-                Some(PREMULTIPLIED_OVER),
-            )
-        });
         let (w, h) = (target.size.0.max(1) as f32, target.size.1.max(1) as f32);
         let to_clip = Affine { a: 2.0 / w, b: 0.0, c: 0.0, d: -2.0 / h, e: -1.0, f: 1.0 };
         let unit_to_canvas = Affine { a: self.width as f32, b: 0.0, c: 0.0, d: self.height as f32, e: 0.0, f: 0.0 };
         let m = unit_to_canvas.then(target.to_screen).then(to_clip);
-        let offset = uniforms.push(
-            &DisplayUniform::new(
-                [m.a, m.b, m.c, m.d],
-                [m.e, m.f, if srgb { 1.0 } else { 0.0 }, 0.0],
-                target.convert,
-                target.lut.is_some(),
-            )
-            .looking(target.look)
-            .smoothed(&m, (w, h)),
-        );
+        let display_uniform = DisplayUniform::new(
+            [m.a, m.b, m.c, m.d],
+            [m.e, m.f, if srgb { 1.0 } else { 0.0 }, 0.0],
+            target.convert,
+            target.lut.is_some(),
+        )
+        .looking(target.look)
+        .smoothed(&m, (w, h));
+        let layouts = (display_pipeline_layout, display_lut_layout);
+        let average = display_uniform.average((self.width, self.height));
+        let pipeline = display_pipeline(display, device, kept, display_module, layouts, target, average);
+        let offset = uniforms.push(&display_uniform);
         let surround = target.surround.map(|c| if srgb { srgb_to_linear(c) } else { c });
         let clear =
             wgpu::Color { r: f64::from(surround[0]), g: f64::from(surround[1]), b: f64::from(surround[2]), a: 1.0 };
@@ -14304,7 +14924,9 @@ impl Canvas {
         };
         pass.set_bind_group(0, if crisp { crisp_bind } else { smooth_bind }, &[]);
         pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-        pass.set_bind_group(2, target.lut.map_or(&self.identity_lut, |l| &l.bind), &[]);
+        if let Some(lut) = target.lut {
+            pass.set_bind_group(2, &lut.bind, &[]);
+        }
         pass.draw(0..6, 0..1);
 
         // part of the canvas drawn again sharper, in its place
@@ -14337,7 +14959,7 @@ impl Canvas {
                 blended_pipeline(
                     device,
                     kept,
-                    display_lut_layout,
+                    display_pipeline_layout,
                     display_module,
                     "canvas border",
                     ("vs_display", "fs_border"),
@@ -14376,7 +14998,8 @@ impl Canvas {
                     target.convert,
                     target.lut.is_some(),
                 )
-                .looking(target.look),
+                .looking(target.look)
+                .spanning(1.0 / target.to_screen.scale_factor().max(1e-6)),
             );
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, if crisp { &veil.crisp } else { &veil.bind }, &[]);
@@ -14695,19 +15318,6 @@ impl Canvas {
             &*self.pipelines;
         let kept = self.pipelines.cache.as_ref();
         let ScreenPipelines { display, blur, frost, .. } = &mut self.screen;
-        let display = display.entry(target.format).or_insert_with(|| {
-            // over the surround, which shows through see-through parts (a hidden background)
-            blended_pipeline(
-                device,
-                kept,
-                display_lut_layout,
-                display_module,
-                "display",
-                ("vs_display", "fs_display"),
-                target.format,
-                Some(PREMULTIPLIED_OVER),
-            )
-        });
         let blur = blur.entry(target.format).or_insert_with(|| {
             sampled_pipeline(
                 device,
@@ -14758,16 +15368,18 @@ impl Canvas {
         let unit_to_canvas = Affine { a: self.width as f32, b: 0.0, c: 0.0, d: self.height as f32, e: 0.0, f: 0.0 };
         let shrink = Affine { a: 1.0 / k, b: 0.0, c: 0.0, d: 1.0 / k, e: 0.0, f: 0.0 };
         let m = unit_to_canvas.then(target.to_screen).then(shrink).then(to_clip);
-        let offset = uniforms.push(
-            &DisplayUniform::new(
-                [m.a, m.b, m.c, m.d],
-                [m.e, m.f, if srgb { 1.0 } else { 0.0 }, 0.0],
-                target.convert,
-                target.lut.is_some(),
-            )
-            .looking(target.look)
-            .smoothed(&m, (w, h)),
-        );
+        let display_uniform = DisplayUniform::new(
+            [m.a, m.b, m.c, m.d],
+            [m.e, m.f, if srgb { 1.0 } else { 0.0 }, 0.0],
+            target.convert,
+            target.lut.is_some(),
+        )
+        .looking(target.look)
+        .smoothed(&m, (w, h));
+        let layouts = (display_pipeline_layout, display_lut_layout);
+        let average = display_uniform.average((self.width, self.height));
+        let display = display_pipeline(display, device, kept, display_module, layouts, target, average);
+        let offset = uniforms.push(&display_uniform);
         let surround = target.surround.map(|c| if srgb { srgb_to_linear(c) } else { c });
         let clear =
             wgpu::Color { r: f64::from(surround[0]), g: f64::from(surround[1]), b: f64::from(surround[2]), a: 1.0 };
@@ -14779,7 +15391,9 @@ impl Canvas {
             let shown = self.trace.as_ref().filter(|_| target.traced);
             pass.set_bind_group(0, shown.map_or(&self.display_bind, |t| &t.display_bind), &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-            pass.set_bind_group(2, target.lut.map_or(&self.identity_lut, |l| &l.bind), &[]);
+            if let Some(lut) = target.lut {
+                pass.set_bind_group(2, &lut.bind, &[]);
+            }
             pass.draw(0..6, 0..1);
         }
         // blurred across, then down
@@ -14854,11 +15468,7 @@ impl Canvas {
         if !panels_redrawn && self.windows_glass.as_ref().is_some_and(|w| w.made == Some(made)) {
             return Some((origin, k));
         }
-        let (Some(display), Some(blur)) =
-            (self.screen.display.get(&target.format), self.screen.blur.get(&target.format))
-        else {
-            return None;
-        };
+        let blur = self.screen.blur.get(&target.format)?;
         let w = self.windows_glass.as_mut()?;
         // the scene where the windows are, drawn small as the panels' is
         let srgb = target.format.is_srgb();
@@ -14867,16 +15477,25 @@ impl Canvas {
         let unit_to_canvas = Affine { a: self.width as f32, b: 0.0, c: 0.0, d: self.height as f32, e: 0.0, f: 0.0 };
         let there = Affine { a: 1.0 / k, b: 0.0, c: 0.0, d: 1.0 / k, e: -x0 / k, f: -y0 / k };
         let m = unit_to_canvas.then(target.to_screen).then(there).then(to_clip);
-        let offset = uniforms.push(
-            &DisplayUniform::new(
-                [m.a, m.b, m.c, m.d],
-                [m.e, m.f, if srgb { 1.0 } else { 0.0 }, 0.0],
-                target.convert,
-                target.lut.is_some(),
-            )
-            .looking(target.look)
-            .smoothed(&m, (tw, th)),
+        let display_uniform = DisplayUniform::new(
+            [m.a, m.b, m.c, m.d],
+            [m.e, m.f, if srgb { 1.0 } else { 0.0 }, 0.0],
+            target.convert,
+            target.lut.is_some(),
+        )
+        .looking(target.look)
+        .smoothed(&m, (tw, th));
+        let Pipelines { display_module, display_pipeline_layout, display_lut_layout, .. } = &*self.pipelines;
+        let display = display_pipeline(
+            &mut self.screen.display,
+            &gpu.device,
+            self.pipelines.cache.as_ref(),
+            display_module,
+            (display_pipeline_layout, display_lut_layout),
+            target,
+            display_uniform.average((self.width, self.height)),
         );
+        let offset = uniforms.push(&display_uniform);
         let surround = target.surround.map(|c| if srgb { srgb_to_linear(c) } else { c });
         let clear =
             wgpu::Color { r: f64::from(surround[0]), g: f64::from(surround[1]), b: f64::from(surround[2]), a: 1.0 };
@@ -14886,7 +15505,9 @@ impl Canvas {
             let shown = self.trace.as_ref().filter(|_| target.traced);
             pass.set_bind_group(0, shown.map_or(&self.display_bind, |t| &t.display_bind), &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-            pass.set_bind_group(2, target.lut.map_or(&self.identity_lut, |l| &l.bind), &[]);
+            if let Some(lut) = target.lut {
+                pass.set_bind_group(2, &lut.bind, &[]);
+            }
             pass.draw(0..6, 0..1);
         }
         // blurred across, then down
@@ -15026,8 +15647,10 @@ impl Canvas {
         if ids.is_empty() {
             return PendingAlphas { paint, ids, parked, read: None };
         }
-        // one pixel of each layer, each in its own 256-byte row of a buffer
-        let size = 256 * ids.len() as u64;
+        // one pixel of each layer, each in its own row of a buffer, the rows as far apart as a copy
+        // can start anywhere (see `crate::placed`)
+        let row = crate::placed::PLACEMENT;
+        let size = row * ids.len() as u64;
         let buffer = gpu.readback_buffer(size);
         let mut encoder =
             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("layer pixels") });
@@ -15039,8 +15662,8 @@ impl Canvas {
                 wgpu::TexelCopyBufferInfo {
                     buffer: &buffer,
                     layout: wgpu::TexelCopyBufferLayout {
-                        offset: 256 * i as u64,
-                        bytes_per_row: Some(256),
+                        offset: row * i as u64,
+                        bytes_per_row: u32::try_from(row).ok(),
                         rows_per_image: Some(1),
                     },
                 },
@@ -15060,7 +15683,7 @@ impl Canvas {
             size,
             kept: gpu.readbacks.clone(),
             row: 4,
-            padded: 256,
+            padded: row as usize,
             mapped: rx,
         };
         PendingAlphas { paint, ids, parked, read: Some(read) }
@@ -16586,6 +17209,8 @@ impl Pipelines {
                 LAYER_FORMAT,
                 Some(PREMULTIPLIED_OVER),
             ),
+            outside: OnceLock::new(),
+            outside_output: OnceLock::new(),
             transform_static: sampled_pipeline(
                 device,
                 kept,
@@ -16616,38 +17241,7 @@ impl Pipelines {
             filter_layout: filter_pipeline_layout,
             liquify,
             liquify_bits,
-            mesh: crate::render_pipeline(
-                device,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("warp"),
-                    layout: Some(&transform_pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &transform_module,
-                        entry_point: Some("vs_mesh"),
-                        compilation_options: Default::default(),
-                        buffers: &[Some(wgpu::VertexBufferLayout {
-                            array_stride: size_of::<[f32; 4]>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &MESH_ATTRIBUTES,
-                        })],
-                    },
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &transform_module,
-                        entry_point: Some("fs_mesh"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: LAYER_FORMAT,
-                            blend: Some(PREMULTIPLIED_OVER),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: kept,
-                },
-            ),
+            mesh: mesh_pipeline(device, kept, &transform_pipeline_layout, &transform_module, "vs_mesh"),
             thumb: sampled_pipeline(
                 device,
                 kept,
@@ -16876,6 +17470,62 @@ const FILTER_PASSES: [&str; 18] = [
 ];
 
 /// A full-screen pipeline (no vertex buffers) with its blending.
+/// The pipeline the canvas is drawn onto `target` with taking `average`, made once for its format:
+/// through a colour table where the target has one (`with_table`, the table bound third), or else
+/// with no table bound at all (`plain`). Neither reads the composite by the shader's derivatives,
+/// nor works out the canvas's edge by them (see `edge_cover` in display.wgsl): a PowerVR B-Series
+/// BXM-8-256 on Vulkan drew nothing of the canvas, the surround and its grid alone showing, while
+/// everything it laid and read back (the layers, the composite, the thumbnails) was right.
+fn display_pipeline<'a>(
+    made: &'a mut HashMap<(wgpu::TextureFormat, bool, Average), wgpu::RenderPipeline>,
+    device: &wgpu::Device,
+    kept: Option<&wgpu::PipelineCache>,
+    module: &wgpu::ShaderModule,
+    (plain, with_table): (&wgpu::PipelineLayout, &wgpu::PipelineLayout),
+    target: &Target<'_>,
+    average: Average,
+) -> &'a wgpu::RenderPipeline {
+    let table = target.lut.is_some();
+    made.entry((target.format, table, average)).or_insert_with(|| {
+        let (layout, fs) = if table { (with_table, "fs_display_table") } else { (plain, "fs_display") };
+        // (once an artwork, format and average: which build a report's log comes from shows by it)
+        let through = if table { "through a colour table" } else { "no colour table bound" };
+        log::info!("the canvas's display made for {:?}, {through}, its edge from the view, {average:?}", target.format);
+        // over the surround, which shows through see-through parts (a hidden background)
+        crate::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("display"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some("vs_display"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(fs),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &average.constants(),
+                        ..Default::default()
+                    },
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target.format,
+                        blend: Some(PREMULTIPLIED_OVER),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: kept,
+            },
+        )
+    })
+}
+
 fn blended_pipeline(
     device: &wgpu::Device,
     cache: Option<&wgpu::PipelineCache>,
@@ -16908,6 +17558,47 @@ fn blended_pipeline(
             }),
             multiview_mask: None,
             cache,
+        },
+    )
+}
+
+fn mesh_pipeline(
+    device: &wgpu::Device,
+    kept: Option<&wgpu::PipelineCache>,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    vs: &str,
+) -> wgpu::RenderPipeline {
+    crate::render_pipeline(
+        device,
+        &wgpu::RenderPipelineDescriptor {
+            label: Some("warp"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some(vs),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<[f32; 4]>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &MESH_ATTRIBUTES,
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs_mesh"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: LAYER_FORMAT,
+                    blend: Some(PREMULTIPLIED_OVER),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: kept,
         },
     )
 }
@@ -17223,6 +17914,16 @@ fn relay_budget(work: u64, after: f64) -> u64 {
     } else {
         u64::MAX
     }
+}
+
+/// `work` of a kind sent in pieces of `piece` as the work of one sent in pieces of `whole` (no less
+/// than `piece`): a submission holds no more than `whole` of it.
+fn as_of_whole(work: u64, piece: u64, whole: u64) -> u64 {
+    if piece >= whole {
+        return work;
+    }
+    let scaled = u128::from(work) * u128::from(whole) / u128::from(piece.max(1));
+    u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
 /// The work of `stamps` on a canvas `full` (see [`stamp_work`]).
@@ -18893,6 +19594,153 @@ fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readba
 
 #[cfg(test)]
 mod tests {
+    /// The shaders that draw the canvas onto the screen (and the glass's picture of it) take no
+    /// derivatives and read nothing by them: on a PowerVR B-Series BXM-8-256's Vulkan, where they
+    /// were the only shaders that did (`dpdx` and `dpdy` for the edge, `textureSample` for the
+    /// composite), the canvas drew nothing and the rest drew right. And the one without a colour
+    /// table reads none (its pipeline binds none): the 3D table was the only other thing they
+    /// alone took.
+    #[test]
+    fn the_canvas_s_display_takes_no_derivatives_and_without_a_table_reads_none() {
+        use wgpu::naga::{Expression, Function, SampleLevel};
+        let module = wgpu::naga::front::wgsl::parse_str(include_str!("shaders/display.wgsl")).unwrap();
+        let by_derivatives = |f: &Function| {
+            f.expressions.iter().any(|(_, e)| match e {
+                Expression::Derivative { .. } => true,
+                Expression::ImageSample { level, .. } => {
+                    matches!(level, SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Gradient { .. })
+                }
+                _ => false,
+            })
+        };
+        for (_, f) in module.functions.iter() {
+            assert!(!by_derivatives(f), "{:?} takes derivatives", f.name);
+        }
+        let entries: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+        for name in ["fs_display", "fs_display_table", "fs_border", "fs_veil", "vs_display"] {
+            assert!(entries.contains(&name), "{name} is gone");
+        }
+        for entry in &module.entry_points {
+            assert!(!by_derivatives(&entry.function), "{} takes derivatives", entry.name);
+        }
+        // whether an entry point reads the colour table, itself or in a function it calls
+        let table = module.global_variables.iter().find(|(_, g)| g.name.as_deref() == Some("lut")).map(|(h, _)| h);
+        let reads_table = |name: &str| {
+            let entry = module.entry_points.iter().find(|e| e.name == name).unwrap();
+            let mut to_look = vec![&entry.function];
+            let mut seen = Vec::new();
+            while let Some(f) = to_look.pop() {
+                for (_, e) in f.expressions.iter() {
+                    match e {
+                        Expression::GlobalVariable(g) if Some(*g) == table => return true,
+                        Expression::CallResult(h) if !seen.contains(h) => {
+                            seen.push(*h);
+                            to_look.push(&module.functions[*h]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        };
+        assert!(!reads_table("fs_display"), "the canvas without a table reads one");
+        assert!(!reads_table("fs_border"), "the line round the canvas reads the table");
+        assert!(reads_table("fs_display_table"), "the canvas through a table reads none");
+        assert!(reads_table("fs_veil"), "the veil reads no table");
+    }
+
+    /// The canvas's display takes the average its zoom wants, each its own pipeline picked on the
+    /// CPU (`DisplayUniform::average`, the canvas pixels a target pixel spans the same all over
+    /// the quad): one tap to 1.001 canvas pixels a target pixel, the exact average of 4 taps to 2,
+    /// 9 to 3 and 16 to 4 (the fewest whose pairs of canvas pixels reach as far as its weights
+    /// do), both blended to 4.1 and the grid past that; one tap for a quad drawn exactly. The
+    /// further of the two ways counts. Each average's constants are the shader's own overrides,
+    /// and the module takes them for both of the canvas's entry points, each of whose taps is
+    /// written out with no loop.
+    #[test]
+    fn the_canvas_s_display_takes_the_average_its_zoom_wants() {
+        use super::{Average, DisplayUniform};
+        let average = |across: f32, down: f32, smoothed: bool| {
+            let mut shown = DisplayUniform::new([0.0; 4], [0.0; 4], None, false);
+            let size = (4096u32, 2048u32);
+            shown.edge = [across / size.0 as f32, down / size.1 as f32, if smoothed { 1.0 } else { 0.0 }, 0.0];
+            shown.average(size)
+        };
+        let wanted = [
+            (0.25, Average::One),
+            (1.0, Average::One),
+            (1.001, Average::One),
+            (1.002, Average::Exact(2)),
+            (1.5, Average::Exact(2)),
+            (2.0, Average::Exact(2)),
+            (2.001, Average::Exact(3)),
+            (3.0, Average::Exact(3)),
+            (3.001, Average::Exact(4)),
+            (4.0, Average::Exact(4)),
+            (4.001, Average::Blend),
+            (4.099, Average::Blend),
+            (4.1, Average::Grid),
+            (30.0, Average::Grid),
+        ];
+        for (span, want) in wanted {
+            assert_eq!(average(span, span, true), want, "at {span} canvas pixels a target pixel");
+            assert_eq!(average(span, 0.5, true), want, "at {span} across");
+            assert_eq!(average(0.5, span, true), want, "at {span} down");
+            assert_eq!(average(span, span, false), Average::One, "drawn exactly at {span}");
+        }
+        // the fewest pairs that reach as far as the weights do (see `averaged` in display.wgsl):
+        // from the first canvas pixel they touch, at most as many as twice their reach and one
+        for step in 1..=3000 {
+            let span = 1.001 + 2.999 * step as f32 / 3000.0;
+            let Average::Exact(pairs) = average(span, span, true) else {
+                panic!("no exact average at {span}");
+            };
+            let reach = span - 0.5;
+            let needed = (2.0 * reach).ceil() + 1.0;
+            let pairs = f32::from(pairs);
+            assert!(2.0 * pairs >= needed && 2.0 * (pairs - 1.0) < needed, "{pairs} pairs at {span}");
+        }
+        let module = wgpu::naga::front::wgsl::parse_str(include_str!("shaders/display.wgsl")).unwrap();
+        let overrides: Vec<&str> = module.overrides.iter().filter_map(|(_, o)| o.name.as_deref()).collect();
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module).unwrap();
+        // whether anything in `block` runs in a loop
+        fn loops(block: &wgpu::naga::Block) -> bool {
+            use wgpu::naga::Statement;
+            block.iter().any(|statement| match statement {
+                Statement::Loop { .. } => true,
+                Statement::Block(inner) => loops(inner),
+                Statement::If { accept, reject, .. } => loops(accept) || loops(reject),
+                Statement::Switch { cases, .. } => cases.iter().any(|case| loops(&case.body)),
+                _ => false,
+            })
+        }
+        for average in Average::ALL {
+            let constants = average.constants();
+            for (name, _) in constants {
+                assert!(overrides.contains(&name), "{name} is no override of the display's");
+            }
+            let constants: wgpu::naga::back::PipelineConstants =
+                constants.iter().map(|&(name, value)| (name.to_owned(), value)).collect();
+            for entry in ["fs_display", "fs_display_table"] {
+                let entry = Some((wgpu::naga::ShaderStage::Fragment, entry));
+                let made = wgpu::naga::back::pipeline_constants::process_overrides(&module, &info, entry, &constants);
+                let (made, _) = made.unwrap_or_else(|e| panic!("{entry:?} {average:?}: {e:?}"));
+                // each tap written out: on an Adreno 750's Vulkan, taps read in loops cost three to
+                // four times as long (everything the entry point reaches, kept by the override pass)
+                let looped: Vec<_> = made
+                    .functions
+                    .iter()
+                    .map(|(_, f)| f)
+                    .chain(made.entry_points.iter().map(|e| &e.function))
+                    .filter(|f| loops(&f.body))
+                    .map(|f| f.name.clone())
+                    .collect();
+                assert!(looped.is_empty(), "{entry:?} {average:?} runs loops in {looped:?}");
+            }
+        }
+    }
+
     /// The round tip's edge, softened as a disc picture's is read through its levels (blend.wgsl's
     /// `round_cover`, its levels worked out here as there), lays nothing past where a stroke counts
     /// its stamp as reaching (√2 its radius, and the pixel `IRect::around` adds): its spline goes
@@ -19097,6 +19945,122 @@ mod tests {
             assert!(longest <= 2.5 * PACED_MOST_MS, "a render's stamps took {longest:.0} ms of the GPU");
             assert!(worst > 1000.0, "kept up with stamps too slow?");
         }
+    }
+
+    /// What the GPU was seen to keep up with is laid whatever the last sighting's rate says (see
+    /// `kept_up_after`), on a model of the canvas's renders on OpenGL (ES): four strokes of a brush
+    /// of `stamp` work a stamp, the pen slow (a stamp a frame) and fast (`fast` a frame) by turns of
+    /// 15 frames, the app idle half a second between strokes, each render `own` ms of its own and
+    /// the GPU getting through `gpu` work a ms. Over the strokes after the first (the brush's first
+    /// finds what the GPU keeps up with): the frames that left some of the stroke for the frames
+    /// after, those of them whose stamps took the GPU under a millisecond (idle), the frames in all,
+    /// the most frames a stamp waited to be laid, and the longest a render's stamps took the GPU.
+    /// By the last sighting's rate alone, a GPU that keeps up (2M work a ms) left some of the stroke
+    /// for later each time the pen sped up: 9 frames of 270 at 60 frames a second, a stamp shown a
+    /// frame late, and 27 of 270 where a render takes 50 ms of its own (20 frames a second), a stamp
+    /// shown two frames (100 ms) late; now none, no stamp late. A heavy brush on a slow GPU (25 ms a
+    /// stamp, the pen's stamps far past it) falls behind as before, and no render gives its stamps
+    /// much more than its share.
+    #[test]
+    fn what_the_gpu_kept_up_with_is_laid_whatever_the_last_rate() {
+        use super::{DRY_LEAST, PACED_MOST_MS, Seen, kept_up_after, least_within, paced_most, seen_rate};
+        // done within a render's share: kept, the most of them
+        assert_eq!(kept_up_after(0, 500, 16.7, true, false), 500);
+        assert_eq!(kept_up_after(500, 40, 16.7, true, false), 500);
+        assert_eq!(kept_up_after(500, 900, PACED_MOST_MS, true, true), 900);
+        // not yet done, within it: nothing told yet
+        assert_eq!(kept_up_after(500, 900, 100.0, false, false), 500);
+        // past it with the GPU at it all the while: no more than it then gets through in one
+        assert_eq!(kept_up_after(900, 600, 300.0, false, false), 300);
+        assert_eq!(kept_up_after(900, 600, 300.0, true, true), 300);
+        assert_eq!(kept_up_after(200, 600, 300.0, false, true), 200);
+        // done by a later look, the app idle meanwhile: nothing told
+        assert_eq!(kept_up_after(900, 600, 2000.0, true, false), 900);
+
+        const REFRESH: f64 = 1000.0 / 60.0;
+        let model = |keeps: bool, own: f64, gpu: f64, stamp: u64, fast: u64| -> (u32, u32, u32, u32, f64) {
+            let (mut rate, mut kept) = (None::<f64>, 0u64);
+            // the last render that laid some, until the next looks at it: its work, its while, and
+            // whether the GPU was at it all that while
+            let mut sent: Option<(u64, f64, bool)> = None;
+            let (mut paced, mut idle, mut frames, mut waited, mut longest) = (0u32, 0u32, 0u32, 0u32, 0.0f64);
+            for stroke in 0..4 {
+                let mut seen = Seen::default();
+                // (the frame each stamp not yet laid came in)
+                let mut waiting: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+                let mut held = 0u64;
+                let mut k = 0u32;
+                loop {
+                    if k < 90 {
+                        let n = if (k / 15) & 1 == 0 { 1 } else { fast };
+                        waiting.extend((0..n).map(|_| k));
+                    } else if waiting.is_empty() {
+                        break;
+                    }
+                    if let Some((work, ms, busy)) = sent.take() {
+                        rate = Some(seen_rate(work, ms));
+                        seen.add(work, ms);
+                        kept = kept_up_after(kept, work, ms, true, busy);
+                    }
+                    let queued = waiting.len() as u64 * stamp;
+                    let most = match rate {
+                        None => u64::MAX,
+                        Some(r) => {
+                            let least = least_within(DRY_LEAST, Some(seen.rate_beside(r)));
+                            paced_most(r, queued, held, least.max(if keeps { kept } else { 0 }))
+                        }
+                    };
+                    // (whole stamps, the first whatever it costs)
+                    let n = (most / stamp).max(1).min(waiting.len() as u64);
+                    for _ in 0..n {
+                        let came = waiting.pop_front().unwrap_or(k);
+                        if stroke > 0 {
+                            waited = waited.max(k - came);
+                        }
+                    }
+                    let laid = n * stamp;
+                    held = queued - laid;
+                    let work_ms = laid as f64 / gpu;
+                    let took = (own + work_ms).max(REFRESH);
+                    if stroke > 0 {
+                        frames += 1;
+                        longest = longest.max(work_ms);
+                        paced += u32::from(held > 0);
+                        idle += u32::from(held > 0 && work_ms < 1.0);
+                    }
+                    if laid > 0 {
+                        sent = Some((laid, took, own + work_ms >= took));
+                    }
+                    k += 1;
+                }
+                // (the app idle until the next stroke: its first render looks at this one's last)
+                if let Some(last) = sent.as_mut() {
+                    (last.1, last.2) = (last.1 + 500.0, false);
+                }
+            }
+            (paced, idle, frames, waited, longest)
+        };
+        for (what, own) in [("60 frames a second", 4.0), ("renders 50 ms of their own", 50.0)] {
+            let before = model(false, own, 2e6, 4_000, 30);
+            let now = model(true, own, 2e6, 4_000, 30);
+            println!(
+                "a GPU that keeps up, {what}: {} of {} frames left some of the stroke for later before ({} with the \
+                 GPU idle), a stamp {} frames late at most; now {} of {}, {} frames late",
+                before.0, before.2, before.1, before.3, now.0, now.2, now.3
+            );
+            assert!(before.0 > 0 && before.1 == before.0, "the rate alone kept under the pen? {before:?}");
+            assert_eq!((now.0, now.3), (0, 0), "{what}: some of the stroke left for later: {now:?}");
+        }
+        // 25 ms a stamp of 50k work, 30 of them a frame while the pen is fast
+        let before = model(false, 20.0, 2_000.0, 50_000, 30);
+        let now = model(true, 20.0, 2_000.0, 50_000, 30);
+        println!(
+            "a heavy brush on a slow GPU: the longest render's stamps {:.0} ms of the GPU before, {:.0} ms now; {} of \
+             {} frames left some for later before, {} of {} now",
+            before.4, now.4, before.0, before.2, now.0, now.2
+        );
+        assert!(now.0 > 0, "kept up with stamps too slow? {now:?}");
+        assert!(now.4 <= 2.5 * PACED_MOST_MS, "a render's stamps took {:.0} ms of the GPU", now.4);
     }
 
     /// A stroke's stamps paced as renders lay them (see `paced_most` and `seen_rate`) on a model of

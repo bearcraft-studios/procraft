@@ -447,6 +447,357 @@ fn zoomed_in_to_its_mark_the_canvas_shows_each_pixel_as_a_square() {
 }
 
 #[test]
+fn zoomed_out_the_canvas_averages_its_pixels() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let mut doc = Document::new(16, 16);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    // Alternating black and white columns on a 16x16 canvas: zoomed out 4x onto a 4x4 target,
+    // a single bilinear sample aliases to mostly one colour, while multi-tap downsampling averages.
+    let mut stamps = Vec::new();
+    for y in 0..16 {
+        for x in (0..16).step_by(2) {
+            stamps.push(dot(Vec2::new(x as f32 + 0.5, y as f32 + 0.5), 0.5));
+        }
+    }
+    canvas.begin_stroke(doc.current(), style(StrokeTool::Paint, 1.0));
+    canvas.add_stamps(&stamps);
+    canvas.end_stroke();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let to_screen = View::fit((16, 16), (4, 4)).to_screen();
+    canvas.render(
+        &gpu,
+        &mut doc,
+        Some(Target {
+            view: &view,
+            format,
+            size: (4, 4),
+            to_screen,
+            surround: [0.2, 0.2, 0.2],
+            grid: None,
+            selection: None,
+            backdrop: None,
+            convert: None,
+            lut: None,
+            crisp_from: f32::INFINITY,
+            look: None,
+            traced: false,
+        }),
+    );
+    let px = read(&gpu, &target, 4, 4);
+    let center = pixel(&px, 4, 1, 1);
+    assert!(
+        (40..=215).contains(&center[0]) && (40..=215).contains(&center[1]) && (40..=215).contains(&center[2]),
+        "expected antialiased gray when zoomed out 4x, got {center:?}"
+    );
+}
+
+/// A white canvas `side` pixels square with `layer` (premultiplied RGBA8) over it, shown through
+/// each of `views` onto a white target `size` pixels: what each shows.
+fn shown_zoomed(gpu: &Gpu, side: u32, layer: Vec<u8>, size: (u32, u32), views: &[View]) -> Vec<Vec<u8>> {
+    let mut doc = Document::new(side, side);
+    doc.background = [1.0, 1.0, 1.0];
+    let mut canvas = Canvas::new(gpu, &doc).unwrap();
+    canvas.put_layer(doc.current(), layer);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("zoomed out"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    views
+        .iter()
+        .map(|view| {
+            canvas.render(
+                gpu,
+                &mut doc,
+                Some(Target {
+                    view: &target_view,
+                    format,
+                    size,
+                    to_screen: view.to_screen(),
+                    surround: [1.0, 1.0, 1.0],
+                    grid: None,
+                    selection: None,
+                    backdrop: None,
+                    convert: None,
+                    lut: None,
+                    crisp_from: f32::INFINITY,
+                    look: None,
+                    traced: false,
+                }),
+            );
+            read(gpu, &target, size.0, size.1)
+        })
+        .collect()
+}
+
+/// A canvas `side` pixels square, a black line a pixel wide down its middle (premultiplied RGBA8).
+fn line_down_the_middle(side: u32) -> Vec<u8> {
+    let mut layer = vec![0u8; (side * side * 4) as usize];
+    for y in 0..side {
+        layer[((y * side + side / 2) * 4 + 3) as usize] = 255;
+    }
+    layer
+}
+
+/// How much ink a row of target pixels shows (each pixel's darkness, summed: the target pixels a
+/// line takes up across it).
+fn ink_along(px: &[u8], width: u32, y: u32) -> f32 {
+    (0..width).map(|x| 1.0 - f32::from(pixel(px, width, x, y)[0]) / 255.0).sum()
+}
+
+/// Zoomed out to 4 canvas pixels a target pixel, a line a canvas pixel wide shows the same ink
+/// (what its target pixels take of it, summed across it) wherever it lies against them: no gap
+/// where it falls between their middles, no beat as it moves. One tap a target pixel showed it
+/// whole at one place and not at all at another (from 1.6 canvas pixels a target pixel: between 2
+/// middles), and a grid of 2 by 2 taps beat by a tenth (at 2.5). Turned, its ink along it keeps
+/// within a tenth of what it should be (an average along the canvas's sides alone beat by up to
+/// two fifths along a line turned an eighth).
+#[test]
+fn zoomed_out_a_thin_line_shows_the_same_ink_wherever_it_lies() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let side = 512u32;
+    let layer = line_down_the_middle(side);
+    let middle = side as f32 / 2.0;
+    // a level for each target pixel the line touches, and one more
+    let slack = |span: f32| (2.0 + (1.0 / span).ceil()) / 255.0;
+    let size = (48u32, 8u32);
+    for span in [1.1f32, 1.6, 2.5, 3.3, 4.0] {
+        // the line moved across a target pixel in sixteenths
+        let views: Vec<View> = (0..16)
+            .map(|p| View::centred(Vec2::new(middle + p as f32 / 16.0 * span, middle), 1.0 / span, 0.0, size).unwrap())
+            .collect();
+        let inks: Vec<f32> = shown_zoomed(&gpu, side, layer.clone(), size, &views)
+            .iter()
+            .map(|px| ink_along(px, size.0, size.1 / 2))
+            .collect();
+        let (least, most) = inks.iter().fold((f32::MAX, f32::MIN), |(l, m), &i| (l.min(i), m.max(i)));
+        let wide = 1.0 / span;
+        println!("{span} canvas pixels a target pixel: ink {least:.4} to {most:.4}, the line {wide:.4} wide");
+        assert!(least >= wide - slack(span) && most <= wide + slack(span), "{span}: {least} to {most}, not {wide}");
+    }
+    // turned: each row of target pixels crosses the line once, slanting
+    let size = (64u32, 64u32);
+    for (span, degrees) in [(4.0f32, 20.0f32), (4.0, 45.0), (2.5, 33.0), (3.0, 30.0), (1.6, 45.0)] {
+        let turned = View::centred(Vec2::new(middle + 0.3, middle), 1.0 / span, degrees.to_radians(), size).unwrap();
+        let px = shown_zoomed(&gpu, side, layer.clone(), size, &[turned]).remove(0);
+        let inks: Vec<f32> = (8..size.1 - 8).map(|y| ink_along(&px, size.0, y)).collect();
+        let (least, most) = inks.iter().fold((f32::MAX, f32::MIN), |(l, m), &i| (l.min(i), m.max(i)));
+        let wide = 1.0 / span / degrees.to_radians().cos();
+        println!("{span} turned {degrees}°: ink along it {least:.4} to {most:.4}, the line {wide:.4} across");
+        let off = (most - wide).max(wide - least);
+        assert!(off <= wide * 0.1 + slack(span) * 2.0, "{span} turned {degrees}°: {least} to {most}, not {wide}");
+    }
+}
+
+/// Zoomed further out than 4 canvas pixels a target pixel, 16 taps can't take in every canvas
+/// pixel under a target pixel, and a thin line's ink beats as it moves: but by no more than a grid
+/// of 4 by 4 taps along the target pixels' sides shows it (worked out here for the same views), or
+/// than a twentieth of its true width where the exact average is blended into that (4 to 4.1).
+#[test]
+fn zoomed_far_out_a_thin_line_shows_no_worse_than_a_grid_of_taps() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let side = 512u32;
+    let layer = line_down_the_middle(side);
+    let middle = side as f32 / 2.0;
+    let size = (48u32, 48u32);
+    // the line's darkness a tap at canvas point `p` reads: canvas pixels' middles in proportion
+    // (the line fills column side / 2, top to bottom)
+    let column = (side / 2) as f32 + 0.5;
+    let tap = |p: Vec2| (1.0 - (p.x - column).abs()).max(0.0);
+    let cases = [(4.05f32, 0.0f32), (4.05, 20.0), (5.5, 0.0), (5.5, 20.0), (5.5, 45.0), (8.0, 0.0), (8.0, 30.0)];
+    for (span, degrees) in cases.into_iter().chain([(12.0, 0.0), (12.0, 45.0)]) {
+        let wide = 1.0 / span / degrees.to_radians().cos();
+        // the worst either is off the line's true width, across 8 places a target pixel apart
+        let (mut ours, mut grid) = (0.0f32, 0.0f32);
+        let views: Vec<View> = (0..8)
+            .map(|p| {
+                let at = Vec2::new(middle + p as f32 / 8.0 * span, middle);
+                View::centred(at, 1.0 / span, degrees.to_radians(), size).unwrap()
+            })
+            .collect();
+        let shots = shown_zoomed(&gpu, side, layer.clone(), size, &views);
+        for (view, px) in views.iter().zip(&shots) {
+            let to_canvas = view.to_screen().inverse().unwrap();
+            let on_canvas = |x: f32, y: f32| to_canvas.apply(Vec2::new(x, y));
+            for y in 12..size.1 - 12 {
+                let read: f32 = (0..size.0)
+                    .map(|x| {
+                        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+                        let at = on_canvas(x, y);
+                        let across = on_canvas(x + 1.0, y) - at;
+                        let down = on_canvas(x, y + 1.0) - at;
+                        let taps = (0..16).map(|k| {
+                            let (i, j) = ((k % 4) as f32 - 1.5, (k / 4) as f32 - 1.5);
+                            tap(at + across * (i / 4.0) + down * (j / 4.0))
+                        });
+                        taps.sum::<f32>() / 16.0
+                    })
+                    .sum();
+                ours = ours.max((ink_along(px, size.0, y) - wide).abs());
+                grid = grid.max((read - wide).abs());
+            }
+        }
+        println!("{span} turned {degrees}°: ink off by {ours:.4} at most, a grid's by {grid:.4}, the line {wide:.4}");
+        // a level for each target pixel the line touches, and two more
+        let slack = (4.0 + wide.ceil()) / 255.0;
+        assert!(ours <= grid.max(wide * 0.05) + slack, "{span} turned {degrees}°: {ours} off, a grid {grid}");
+    }
+}
+
+/// Zooming out, nothing jumps: just under and just over the spans where the average starts (1
+/// canvas pixel a target pixel), where it takes another tap (2, 3, 4), where it blends into a grid
+/// of taps and where the grid alone takes over (4, 4.1), and where a grid of taps went from 2 by 2
+/// to 4 by 4 (2.5), the view shows the same, to a level or three (the view itself moves a 300th
+/// of a pixel at its sides, and a tap's weights are kept to 256ths). Further out the grid's taps
+/// follow the view as it zooms, and noise a pixel apart moves with them, but nothing switches.
+#[test]
+fn zooming_out_the_canvas_changes_only_as_smoothly_as_the_view() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let side = 512u32;
+    // opaque greys at random, each pixel its own
+    let mut seed = 0x2545_f491_u32;
+    let layer: Vec<u8> = (0..side * side)
+        .flat_map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let v = (seed >> 24) as u8;
+            [v, v, v, 255]
+        })
+        .collect();
+    let size = (64u32, 64u32);
+    let centre = Vec2::new(256.37, 255.71);
+    let mut views = Vec::new();
+    let spans = [1.001f32, 2.0, 2.5, 3.0, 4.0, 4.1];
+    for span in spans {
+        for by in [0.9999f32, 1.0001] {
+            views.push(View::centred(centre, 1.0 / (span * by), 0.0, size).unwrap());
+        }
+    }
+    let shots = shown_zoomed(&gpu, side, layer, size, &views);
+    let jumps: Vec<(f32, u8)> = spans
+        .iter()
+        .zip(shots.chunks(2))
+        .map(|(&span, pair)| {
+            let most = pair[0].chunks(4).zip(pair[1].chunks(4)).map(|(a, b)| a[0].abs_diff(b[0])).max().unwrap();
+            println!("across {span} canvas pixels a target pixel: {most} levels at most");
+            (span, most)
+        })
+        .collect();
+    assert!(jumps.iter().all(|&(_, most)| most <= 3), "{jumps:?}");
+}
+
+/// What the canvas costs a frame on a tablet's screen (2560 by 1600) zoomed out, a 4096 pixel
+/// square canvas of noise: at 100% (one tap a pixel, the whole screen), then further out, waiting
+/// for the GPU each time. A target pixel takes 16 taps at most (32 while the exact average blends
+/// into a grid of taps, from 4 to 4.1 canvas pixels a target pixel), however far out and however
+/// large the canvas; past 100% each frame costs at most 4 ms more than at 100% (the blend's sliver
+/// is printed, not held to that). Run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn zoomed_out_cost() {
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (2560u32, 1600u32);
+    let side = 4096u32;
+    let mut doc = Document::new(side, side);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    let mut seed = 0x9e37_79b9_u32;
+    let layer: Vec<u8> = (0..side * side)
+        .flat_map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let v = (seed >> 24) as u8;
+            [v, v, v, 255]
+        })
+        .collect();
+    canvas.put_layer(doc.current(), layer);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("zoomed out cost"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let centre = Vec2::new(side as f32 / 2.0, side as f32 / 2.0);
+    let mut frames = |span: f32| {
+        let to_screen = View::centred(centre, 1.0 / span, 0.0, (w, h)).unwrap().to_screen();
+        let mut each: Vec<f64> = (0..120)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                canvas.render(
+                    &gpu,
+                    &mut doc,
+                    Some(Target {
+                        view: &view,
+                        format,
+                        size: (w, h),
+                        to_screen,
+                        surround: [0.15, 0.15, 0.15],
+                        grid: None,
+                        selection: None,
+                        backdrop: None,
+                        convert: None,
+                        lut: None,
+                        crisp_from: f32::INFINITY,
+                        look: None,
+                        traced: false,
+                    }),
+                );
+                gpu.flush();
+                t.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        each.drain(..20);
+        each.sort_by(f64::total_cmp);
+        (each[each.len() / 2], each[each.len() * 9 / 10])
+    };
+    frames(1.0);
+    let mut over = Vec::new();
+    for round in 0..2 {
+        let (whole, whole_90) = frames(1.0);
+        println!("round {round}: 100% {whole:.3} ms (90% {whole_90:.3})");
+        for span in [1.1f32, 1.6, 2.56, 4.0, 4.05, 4.25, 8.0, 15.0, 30.0] {
+            let (ms, ms_90) = frames(span);
+            println!("round {round}: {:.1}% {ms:.3} ms (90% {ms_90:.3}), {:+.3} ms", 100.0 / span, ms - whole);
+            let blending = span > 4.0 && span < 4.1;
+            if round == 1 && ms - whole > 4.0 && !blending {
+                over.push((span, ms, whole));
+            }
+        }
+    }
+    // (each printed before any fails)
+    assert!(over.is_empty(), "more than 4 ms over 100% (span, ms, ms at 100%): {over:?}");
+}
+
+#[test]
 fn the_surround_grid_is_fixed_to_the_target() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
@@ -1049,6 +1400,28 @@ fn a_turned_canvas_s_sides_are_smooth_and_an_upright_one_s_stay_sharp() {
     assert_eq!(pixel(&px, 400, 249, 149)[0], 255);
     assert_eq!(pixel(&px, 400, 250, 150)[0], 0);
     assert_eq!(pixel(&px, 400, 149, 49)[0], 0);
+}
+
+/// A turned canvas, its edge worked out from the view as it is drawn (not by the shader's
+/// derivatives, which a PowerVR B-Series' Vulkan drew nothing of the canvas with), covers as many
+/// target pixels as its area at the zoom, at every turn: the white 100 square at 1.2, 14400
+/// pixels (170 across its diagonal, within the 200 high target); within 0.2% (a wrong pixel size along the edge, the edge smoothed over a canvas pixel
+/// in place of a target pixel, say, is 10 or more times that), and its middle all canvas.
+#[test]
+fn a_turned_canvas_covers_its_area_in_target_pixels_with_its_edge_smoothed_from_the_view() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let area = 100.0 * 100.0 * 1.2f64 * 1.2;
+    for degrees in [0.0f32, 7.0, 30.0, 45.0, 90.0, 133.0] {
+        let view =
+            View::centred(procraft_engine::geom::Vec2::new(50.0, 50.0), 1.2, degrees.to_radians(), (400, 200)).unwrap();
+        let px = shown_on_black(&gpu, &view);
+        let covered: f64 = px.chunks(4).map(|p| f64::from(p[0]) / 255.0).sum();
+        let off = (covered / area - 1.0).abs();
+        println!("turned {degrees}°: {covered:.1} target pixels covered against {area:.1} ({:.3}% off)", off * 100.0);
+        assert!(off < 0.002, "turned {degrees}°: {covered:.1} pixels covered against {area:.1}");
+        assert_eq!(pixel(&px, 400, 200, 100)[0], 255, "turned {degrees}°: the middle");
+    }
 }
 
 /// What the glass over the bars costs a frame: the canvas shown with and without it, at the
@@ -2102,7 +2475,7 @@ fn every_adjustment_draws_and_changes_the_layer() {
 /// `amount`, `scale`, `octaves` and `turbulence` 0..1, added to the layer.
 fn noise_filter(kind: u32, amount: f32, scale: f32, octaves: f32, turbulence: f32) -> procraft_gpu::Filter {
     procraft_gpu::Filter::Noise {
-        amount: amount * 3.0 * 0.6,
+        amount: amount * 3.0,
         frequency: 0.0000517 + 0.4564 * (scale - 1.0).powi(4),
         octaves: (octaves * 4.0) as u32 + 1,
         turbulence: turbulence * 0.32,
@@ -3867,6 +4240,67 @@ fn smudge_windows_drawn_back_come_out_as_copied_back() {
         assert!(parts > 0, "{name}: nothing drawn back");
         assert_eq!(off, 0, "{name}: {off} pixels unlike copied back");
     }
+}
+
+/// A wet stroke's window parts copied back from offsets not placed go through a buffer the window
+/// keeps (see the gpu crate's `placed.rs`), let go with the window as the stroke ends. Kept by the
+/// device instead, the one made as a library drew its brushes' sample strokes stayed after all
+/// else they made was let go, holding on to a block of 64 MB of the GPU's memory (the core's
+/// `hundreds_of_brushes_...` test). Where the backend tells what wgpu's allocator holds (Direct3D
+/// 12): one such buffer while the stroke is open, none once it has ended, nor with the canvas gone.
+#[test]
+fn a_wet_strokes_placed_copies_go_through_a_buffer_let_go_with_the_stroke() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let placed = |gpu: &Gpu| {
+        let report = gpu.device.generate_allocator_report()?;
+        Some(report.allocations.iter().filter(|a| a.name == "placed copy").count())
+    };
+    let Some(before) = placed(&gpu) else {
+        return eprintln!("skipped: the backend tells nothing of what its allocator holds");
+    };
+    let wet = StrokeStyle {
+        wet_pull: Some(0.6),
+        dilution: 0.4,
+        load: 0.5,
+        rendering: Rendering::Gradual,
+        wet_edges: 0.5,
+        ..StrokeStyle::new(StrokeTool::Paint, [0.1, 0.3, 0.8], 1.0)
+    };
+    let mut doc = Document::new(160, 96);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    // (parts copied back, not drawn; in windows on any GPU)
+    canvas.set_windows_drawn_back(false);
+    canvas.set_wet_textures(false);
+    let layer = doc.current();
+    canvas.fill_layer(layer, [164, 92, 72]);
+    canvas.begin_stroke(layer, wet);
+    let stamps: Vec<Stamp> = (0..36)
+        .map(|i| Stamp {
+            time_ms: f64::from(i) * 9.0,
+            distance: i as f32 * 3.0,
+            ..Stamp::round(Vec2::new(24.0 + i as f32 * 3.0, 48.0 + (i as f32 * 0.4).sin() * 14.0), 14.0, 0.7)
+        })
+        .collect();
+    for lot in stamps.chunks(5) {
+        canvas.add_stamps(lot);
+        canvas.render(&gpu, &mut doc, None);
+    }
+    let _ = gpu.wait();
+    let open = placed(&gpu).unwrap_or(0);
+    canvas.end_stroke();
+    canvas.render(&gpu, &mut doc, None);
+    let _ = gpu.wait();
+    let ended = placed(&gpu).unwrap_or(0);
+    drop(canvas);
+    let _ = gpu.wait();
+    let gone = placed(&gpu).unwrap_or(0);
+    println!(
+        "buffers placed copies go through: {before} before the stroke, {open} with it open, {ended} once it \
+         ended, {gone} with the canvas gone"
+    );
+    assert_eq!(open, before + 1, "the stroke's parts went through {} buffers", open - before.min(open));
+    assert_eq!((ended, gone), (before, before), "buffers placed copies went through kept after the stroke");
 }
 
 #[test]
@@ -8828,4 +9262,132 @@ fn a_plain_grain_is_read_as_it_is_even_sharp() {
     }
     let (_, sharp) = laid(Some((0..n * n).map(|i| if i % 2 == 0 { 255 } else { 128 }).collect()));
     assert!(sharp, "a grain with detail is still read sharp");
+}
+
+#[test]
+#[ignore = "timing comparison on the same GPU"]
+fn painting_and_transform_frame_times() {
+    use std::time::Instant;
+
+    let gpu = gpu().unwrap();
+    let _check = NoErrors(&gpu);
+    let adapter = gpu.adapter.get_info();
+    let mut doc = Document::new(4096, 4096);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    let layer = doc.current();
+    let mut draw = |canvas: &mut Canvas| {
+        canvas.render_finished(&gpu, &mut doc);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    };
+    let report = |name, mut times: Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "{name}: p50 {:.3} ms, p95 {:.3} ms ({} frames)",
+            times[times.len() / 2],
+            times[times.len() * 95 / 100],
+            times.len()
+        );
+    };
+    eprintln!("{} ({:?})", adapter.name, adapter.backend);
+    canvas.begin_stroke(layer, style(StrokeTool::Paint, 1.0));
+    let mut times = Vec::new();
+    for frame in 0..112 {
+        let stamps: Vec<_> =
+            (0..24).map(|n| dot(Vec2::new(120.0 + frame as f32 * 25.0 + n as f32, 800.0), 52.0)).collect();
+        let start = Instant::now();
+        canvas.add_stamps(&stamps);
+        draw(&mut canvas);
+        if frame >= 16 {
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    report("painting", times);
+    canvas.end_stroke();
+    draw(&mut canvas);
+
+    canvas.begin_transform(layer);
+    draw(&mut canvas);
+    let mut times = Vec::new();
+    for frame in 0..112 {
+        let start = Instant::now();
+        canvas.set_transform([1.0, 0.0, -(frame as f32), 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], Resample::Bilinear);
+        draw(&mut canvas);
+        if frame >= 16 {
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    canvas.end_transform(true);
+    draw(&mut canvas);
+    report("transform", times);
+}
+
+/// On a GPU seen to be slow, a stroke's stamps go in pieces of no more than it gets through in a
+/// short while (a desktop's built-in GPU lost its device to 640 ms pieces of a heavy wet dual
+/// brush's work): cut so, paint laid in place (dry and wet), stamps in a stroke's textures and
+/// smudges come out bit for bit as sent whole, in many more pieces. (On OpenGL they go as ever.)
+#[test]
+fn a_slow_gpus_stamps_are_cut_into_short_pieces_and_come_out_alike() {
+    let Some(gpu) = gpu() else { return };
+    if gpu.is_gl() {
+        return;
+    }
+    let _check = NoErrors(&gpu);
+    let stamps = |n: usize| -> Vec<Stamp> {
+        (0..n)
+            .map(|i| {
+                let t = i as f32;
+                Stamp {
+                    time_ms: i as f64 * 2.0,
+                    distance: t * 1.6,
+                    ..Stamp::round(Vec2::new(60.0 + t * 1.6, 120.0 + 40.0 * (t * 0.05).sin()), 120.0, 0.5)
+                }
+            })
+            .collect()
+    };
+    let wet = StrokeStyle {
+        wet_pull: Some(0.9),
+        dilution: 0.6,
+        load: 0.3,
+        ..StrokeStyle::new(StrokeTool::Paint, [0.8, 0.3, 0.1], 1.0)
+    };
+    let in_place = StrokeStyle {
+        rendering: Rendering::Gradual,
+        laid_in_place: true,
+        ..StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.8], 0.6)
+    };
+    let styles = [
+        ("paint", StrokeStyle::new(StrokeTool::Paint, [0.1, 0.4, 0.9], 0.7)),
+        ("paint laid in place", in_place),
+        ("smudge", StrokeStyle::new(StrokeTool::Smudge, [0.0; 3], 1.0)),
+        ("wet paint", wet),
+    ];
+    for (name, stroke) in styles {
+        // (`rate`: the GPU taken to get through this much work a ms, of each kind)
+        let laid = |rate: Option<f64>| {
+            let mut doc = Document::new(800, 240);
+            let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+            canvas.begin_stroke(doc.current(), StrokeStyle::new(StrokeTool::Paint, [0.5, 0.6, 0.2], 1.0));
+            canvas.add_stamps(
+                &(0..40).map(|i| Stamp::round(Vec2::new(i as f32 * 20.0, 120.0), 80.0, 1.0)).collect::<Vec<_>>(),
+            );
+            canvas.end_stroke();
+            canvas.render(&gpu, &mut doc, None);
+            canvas.set_in_place_rate(rate);
+            canvas.set_dry_paced(true, rate);
+            let before = canvas.pieces_sent();
+            canvas.begin_stroke(doc.current(), stroke);
+            canvas.add_stamps(&stamps(300));
+            canvas.render(&gpu, &mut doc, None);
+            canvas.replace_stamps(&stamps(420));
+            canvas.end_stroke();
+            canvas.render(&gpu, &mut doc, None);
+            (canvas.read_layer(&gpu, doc.current()).unwrap(), canvas.pieces_sent() - before)
+        };
+        let (whole, sent_whole) = laid(None);
+        // (a millionth of the work a ms: every piece the least one)
+        let (cut, sent_cut) = laid(Some(1.0));
+        assert!(sent_cut >= sent_whole + 4, "{name}: {sent_cut} pieces, {sent_whole} sent whole");
+        assert!(whole.chunks(4).filter(|p| p[3] > 0).count() > 4000, "{name}: laid");
+        assert!(whole == cut, "{name}: laid differently in short pieces");
+    }
 }
