@@ -215,6 +215,16 @@ pub(crate) enum GuideGrab {
     Turn,
 }
 
+/// The guide editor's Assisted Drawing while it is open: the current layer's Drawing Assist as
+/// the editor opened, and what Done gives it. Its switch sets that; Symmetry, shown as it opens or
+/// chosen in it, turns it on for any layer but a text layer (another kind puts back the layer's
+/// own). Cancel leaves the layer as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EditorAssist {
+    pub(crate) on_entry: bool,
+    pub(crate) for_done: bool,
+}
+
 impl State {
     /// Stroke input kept to the guide when assisted drawing is on: along the guide direction
     /// the stroke heads in once it has gone [`ASSIST_SETTLE`] window pixels, kept to its end,
@@ -294,7 +304,7 @@ impl State {
                 SymmetryKind::Radial => SymmetryType::Radial,
             },
             rotational: g.rotational,
-            assisted: self.doc.is_assisted(self.doc.current()),
+            assisted: self.guide_assist.map_or_else(|| self.doc.is_assisted(self.doc.current()), |a| a.for_done),
             centre: point(c).to_vec(),
             handle: point(c + up).to_vec(),
             vanishing: g.vanishing.iter().flat_map(|v| point(Vec2::new(v[0], v[1]))).collect(),
@@ -308,6 +318,38 @@ impl State {
 
     fn to_canvas_point(&self, x: f32, y: f32) -> Option<Vec2> {
         self.view?.screen_to_canvas(Vec2::new(x, y)).filter(|p| p.is_finite())
+    }
+
+    /// The layer whose Drawing Assist the current layer follows: a mask's layer, for a mask.
+    fn assist_owner(&self) -> procraft_engine::document::LayerId {
+        let current = self.doc.current();
+        match self.doc.layer(current) {
+            Some(l) if l.kind == procraft_engine::document::LayerKind::Mask => l.parent.unwrap_or(current),
+            _ => current,
+        }
+    }
+
+    /// What the guide editor's Done gives the current layer as `kind` is shown: Symmetry turns
+    /// Drawing Assist on for any layer but a text layer; other kinds leave it as it was.
+    fn assist_for_kind(&self, kind: GuideKind, on_entry: bool) -> bool {
+        let text = self.doc.layer(self.assist_owner()).is_some_and(|l| l.text.is_some());
+        (kind == GuideKind::Symmetry && !text) || on_entry
+    }
+
+    /// The current layer's Drawing Assist set to `on`, one step named as measured ("Undo
+    /// Drawing Assist on"); nothing where it already is.
+    fn set_layer_assisted(&mut self, on: bool) {
+        let owner = self.assist_owner();
+        if self.doc.layer(owner).is_some_and(|l| l.assisted != on) {
+            self.finish_stroke();
+            self.settle();
+            let before = self.doc.clone();
+            self.doc.set_assisted(owner, on);
+            if let Some(canvas) = self.canvas.as_mut() {
+                canvas.name_next_step(if on { "Drawing Assist on" } else { "Drawing Assist off" });
+                canvas.record_document(before);
+            }
+        }
     }
 }
 
@@ -324,7 +366,18 @@ impl CanvasSession {
         self.change_guide(|g| g.on = on)
     }
 
+    /// The guide's kind. In the guide editor, choosing Symmetry turns its Assisted Drawing on
+    /// for the current layer (any but a text layer), given at Done; another kind puts back what
+    /// the layer had as the editor opened.
     pub fn set_guide_kind(&self, kind: GuideType) -> GuideInfo {
+        {
+            let mut guard = self.shared.lock();
+            let st = &mut *guard;
+            if let Some(a) = st.guide_assist {
+                let for_done = st.assist_for_kind(kind_of(kind), a.on_entry);
+                st.guide_assist = Some(EditorAssist { for_done, ..a });
+            }
+        }
         self.change_guide(|g| g.kind = kind_of(kind))
     }
 
@@ -402,24 +455,14 @@ impl CanvasSession {
     }
 
     /// Drawing assist on the current layer (a mask's layer, for a mask): strokes on it follow the
-    /// guide. One step, named as measured ("Undo Drawing Assist on").
+    /// guide. One step, named as measured ("Undo Drawing Assist on"). In the guide editor, its
+    /// switch: the layer gets it at Done.
     pub fn set_guide_assisted(&self, assisted: bool) -> GuideInfo {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        let current = st.doc.current();
-        let owner = match st.doc.layer(current) {
-            Some(l) if l.kind == procraft_engine::document::LayerKind::Mask => l.parent.unwrap_or(current),
-            _ => current,
-        };
-        if st.doc.layer(owner).is_some_and(|l| l.assisted != assisted) {
-            st.finish_stroke();
-            st.settle();
-            let before = st.doc.clone();
-            st.doc.set_assisted(owner, assisted);
-            if let Some(canvas) = st.canvas.as_mut() {
-                canvas.name_next_step(if assisted { "Drawing Assist on" } else { "Drawing Assist off" });
-                canvas.record_document(before);
-            }
+        match st.guide_assist.as_mut() {
+            Some(a) => a.for_done = assisted,
+            None => st.set_layer_assisted(assisted),
         }
         st.revision += 1;
         self.shared.frame(st);
@@ -495,6 +538,9 @@ impl CanvasSession {
         // (settling somewhere, the view goes back there)
         let before = st.view_motion.take().map(|m| m.to).or(st.view);
         st.guide_before = Some((st.doc.guide.clone(), before));
+        let on_entry = st.doc.layer(st.assist_owner()).is_some_and(|l| l.assisted);
+        let for_done = st.assist_for_kind(st.doc.guide.kind, on_entry);
+        st.guide_assist = Some(EditorAssist { on_entry, for_done });
         if st.doc.guide.centre == [0.0, 0.0] {
             st.doc.guide.centre = [st.doc.width() as f32 / 2.0, st.doc.height() as f32 / 2.0];
         }
@@ -506,11 +552,15 @@ impl CanvasSession {
         st.guide_info()
     }
 
-    /// Closes the guide editor: `keep` keeps the changes, otherwise the guide goes back. The view
-    /// goes back as it was either way, as it came.
+    /// Closes the guide editor: `keep` keeps the changes (the current layer's Drawing Assist as
+    /// its switch was left, a step if it changed), otherwise the guide goes back. The view goes
+    /// back as it was either way, as it came.
     pub fn guide_edit_end(&self, keep: bool) -> GuideInfo {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if let Some(a) = st.guide_assist.take().filter(|_| keep) {
+            st.set_layer_assisted(a.for_done);
+        }
         if let Some((guide, view)) = st.guide_before.take() {
             if !keep {
                 st.doc.guide = guide;

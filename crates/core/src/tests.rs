@@ -10804,6 +10804,76 @@ fn a_new_layer_starts_without_drawing_assist_until_it_is_turned_on_for_it() {
     assert!(pixel(&s, 80, 80)[0] < 128, "mirrored once it is turned on for the new layer");
 }
 
+/// "Symmetry not working at all" (a radial guide set up, a stroke not mirrored): as the
+/// reference's guide editor does, Symmetry chosen there (or shown as it opens) turns its Assisted
+/// Drawing on for the current layer, given at Done, so strokes are mirrored without the switch
+/// touched, a slightly turned guide too. Cancel, the switch turned off, or another kind chosen
+/// leave the layer as it was; a text layer never gets it.
+#[test]
+fn symmetry_chosen_in_the_guide_editor_assists_the_current_layer_at_done() {
+    use crate::guide::{GuideType, SymmetryType};
+    let Some(s) = session(100, 100) else { return };
+    s.set_color(0.0, 0.0, 0.0);
+    s.set_brush_size(0.3);
+    let assisted = |id| s.layers().iter().find(|l| l.id == id).is_some_and(|l| l.assisted);
+    let dot = |x: f32, y: f32| {
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, y, 0.0)]);
+        s.stroke_end(vec![]);
+    };
+    // the guide editor opened on a grid, Symmetry chosen, radial: on in the editor, the layer's at Done
+    let first = s.layers()[0].id;
+    s.set_guide_on(true);
+    assert!(!s.guide_edit_begin().assisted);
+    assert!(s.set_guide_kind(GuideType::Symmetry).assisted);
+    s.set_guide_symmetry(SymmetryType::Radial, false);
+    assert!(!assisted(first), "given at Done");
+    s.shared.lock().doc.guide.angle = 0.8f32.to_radians();
+    assert!(s.guide_edit_end(true).assisted && assisted(first));
+    // a quarter turn round the centre is one of radial's eight parts, however the guide is turned
+    dot(20.0, 20.0);
+    assert!(pixel(&s, 80, 20)[0] < 128 && pixel(&s, 80, 80)[0] < 128, "mirrored");
+    assert_eq!(s.undo().as_deref(), Some("Paint stroke"));
+    assert_eq!(s.undo().as_deref(), Some("Drawing Assist on"));
+    assert!(!assisted(first));
+    s.redo();
+    // a new layer: the editor opened on Symmetry shows it on; Cancel leaves the layer without it
+    let new = s.add_layer();
+    assert!(!s.guide().assisted);
+    assert!(s.guide_edit_begin().assisted);
+    assert!(!s.guide_edit_end(false).assisted && !assisted(new));
+    // opened again and Done: the new layer has it too
+    s.guide_edit_begin();
+    s.guide_edit_end(true);
+    assert!(assisted(new) && assisted(first));
+    dot(20.0, 50.0);
+    assert!(pixel(&s, 80, 50)[0] < 128, "mirrored on the new layer");
+    // the switch turned off in the editor is what Done gives
+    let off = s.add_layer();
+    s.guide_edit_begin();
+    assert!(!s.set_guide_assisted(false).assisted);
+    s.guide_edit_end(true);
+    assert!(!assisted(off));
+    // another kind chosen puts back the layer's own, on or off
+    let grid = s.add_layer();
+    s.guide_edit_begin();
+    assert!(!s.set_guide_kind(GuideType::Grid).assisted);
+    s.guide_edit_end(true);
+    assert!(!assisted(grid));
+    assert!(s.select_layer(first));
+    s.guide_edit_begin();
+    assert!(s.guide().assisted);
+    s.guide_edit_end(true);
+    assert!(assisted(first));
+    // a text layer never has it
+    s.set_guide_kind(GuideType::Symmetry);
+    let text = s.text_begin(None, text_info("Hi")).expect("a text layer");
+    s.text_end(true);
+    assert!(s.layers().iter().any(|l| l.id == text && l.current && l.text));
+    assert!(!s.guide_edit_begin().assisted);
+    s.guide_edit_end(true);
+    assert!(!assisted(text));
+}
+
 #[test]
 fn a_layer_s_options_follow_what_it_is() {
     use crate::layers::{LayerOption as O, LayerOptionRow, LayerType};

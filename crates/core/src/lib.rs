@@ -1170,13 +1170,16 @@ pub(crate) struct State {
     unkept_shape: Option<Box<quickshape::KeptShape>>,
     /// Strokes follow the drawing guide even where drawing assist is off (□ held down).
     force_assist: bool,
-    /// Where the stroke began (canvas pixels), for assisted drawing; the guide and view as the
-    /// guide editor opened.
+    /// Where the stroke began (canvas pixels), for assisted drawing.
     assist_from: Option<Vec2>,
     /// The direction (radians) an assisted stroke is kept to, once it has gone far enough to
     /// tell: chosen then and kept to its end, so a wavering hand doesn't switch it.
     assist_angle: Option<f32>,
+    /// The guide and view as the guide editor opened, while it is open.
     pub(crate) guide_before: Option<(procraft_engine::guide::Guide, Option<View>)>,
+    /// The current layer's Drawing Assist as the guide editor opened and what its Done gives it,
+    /// while it is open (see [`guide::EditorAssist`]).
+    pub(crate) guide_assist: Option<guide::EditorAssist>,
 }
 
 impl State {
@@ -3386,6 +3389,7 @@ impl CanvasSession {
             assist_from: None,
             assist_angle: None,
             guide_before: None,
+            guide_assist: None,
             name,
             pending_pixels: project::opened(pixels),
             canvas_failed: false,
