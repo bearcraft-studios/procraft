@@ -1371,8 +1371,29 @@ private val KeypadSwitchOff = Color(0xFFC2C1C5)
 private enum class KeypadPage { NUMERIC, PRESSURE, TILT }
 
 /**
+ * Where a slider's keypad opens beside its value ([left] to [right]), all in window pixels: to its right as
+ * measured (its arrow on its left, [ArrowSide.LEFT]) where the keypad, [width] with its arrow, fits in the window
+ * ([window] wide), its arrow reaching [reach] into the value; else to the value's left (its arrow on its right),
+ * where it fits there; else on the side with the more room, kept in the window. A window too narrow for it on the
+ * right (a phone's, or the app beside another) had it open past the window's edge, out of sight (#552). The
+ * keypad's left edge, with the side its arrow is on.
+ */
+internal fun keypadPlace(left: Float, right: Float, window: Float, width: Float, reach: Float): Pair<Float, ArrowSide> {
+    val rightward = right - reach
+    val leftward = left + reach - width
+    val most = (window - width).coerceAtLeast(0f)
+    return when {
+        rightward + width <= window -> rightward to ArrowSide.LEFT
+        leftward >= 0f -> leftward to ArrowSide.RIGHT
+        window - right >= left -> rightward.coerceIn(0f, most) to ArrowSide.LEFT
+        else -> leftward.coerceIn(0f, most) to ArrowSide.RIGHT
+    }
+}
+
+/**
  * A slider's keypad, a light popover to the right of its value ([pill], window pixels), its arrow
- * at the value: the slider's name, then 7 8 9 / 4 5 6 / 1 2 3 / 0 and backspace (81 x 66 keys),
+ * at the value (to its left where the window has no room on the right, see [keypadPlace]): the
+ * slider's name, then 7 8 9 / 4 5 6 / 1 2 3 / 0 and backspace (81 x 66 keys),
  * "-" 0 and backspace for a value that may be negative. Each key sets the value at once: the digits
  * typed so far are the number (beyond the most, the most); "-" makes it negative; backspace takes
  * the last one off (none left: nothing).
@@ -1406,20 +1427,24 @@ private fun SliderKeypad(
         onValue(typed.toValue(n))
     }
     val density = LocalDensity.current
-    val screen = with(density) { androidx.compose.ui.platform.LocalView.current.rootView.height.toDp() }
+    val root = androidx.compose.ui.platform.LocalView.current.rootView
+    val screen = with(density) { root.height.toDp() }
     val (top, arrowAt) = with(density) {
         val middle = (pill.top + pill.height / 2f).toDp()
         val top = (middle - height / 2).coerceIn(2.dp, (screen - height - 2.dp).coerceAtLeast(2.dp))
         top to (middle - top)
     }
-    // the arrow's tip a little into the pill, the body 3 past its end
-    val offset = with(density) { androidx.compose.ui.unit.IntOffset((pill.width - (Pc.ArrowHeight - 3.dp).toPx()).roundToInt(), (top.toPx() - pill.top).roundToInt()) }
+    // the arrow's tip a little into the pill, the body 3 past its end (on the side there is room for it)
+    val (left, side) = with(density) {
+        keypadPlace(pill.left, pill.right, root.width.toFloat(), (KeypadWidth + Pc.ArrowHeight).toPx(), (Pc.ArrowHeight - 3.dp).toPx())
+    }
+    val offset = with(density) { androidx.compose.ui.unit.IntOffset((left - pill.left).roundToInt(), (top.toPx() - pill.top).roundToInt()) }
     PcPopup(
         offset = offset,
         onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.PopupProperties(focusable = true, clippingEnabled = false),
     ) {
-        Popover(KeypadWidth, arrowAt, Modifier.height(height), fill = KeypadFill, corner = 22.dp, side = ArrowSide.LEFT) {
+        Popover(KeypadWidth, arrowAt, Modifier.height(height), fill = KeypadFill, corner = 22.dp, side = side) {
             Text(title, color = KeypadInk, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 25.dp, top = 19.dp).height(if (pages.size > 1) 43.dp else 51.dp))
             if (pages.size > 1) {
                 KeypadTabRow(pages, page) { page = it }
