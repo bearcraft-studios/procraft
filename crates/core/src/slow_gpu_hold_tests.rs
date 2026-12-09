@@ -504,3 +504,83 @@ fn trimming_memory_never_waits_on_a_held_canvas() {
     s.trim_memory();
     assert!(!s.shared.trim_wanted.load(Ordering::Acquire));
 }
+
+/// A tablet's Adreno 619 on Vulkan, roughly: the Mali's rates four times over, its frame's own
+/// while a third of the Mali's, and a driver that never holds a call that sends work.
+fn adreno_619_vulkan() -> SlowModel {
+    SlowModel { in_place_rate: 800_000.0, dry_rate: 80_000.0, render_ms: 13.0, queue_ms: None }
+}
+
+/// Watercolour strokes don't freeze a tablet with an Adreno 619 on Vulkan (Discord: on a Tab S7
+/// FE, Watercolor strokes' frames held the canvas 200 to 400 ms, once 1.1 s): on the modelled
+/// GPU, Watercolor strokes 60, 200 and 400 px wide drawn by the render loop never have a frame hold
+/// the canvas more than 50 ms waiting for the GPU, the touches and the interface wait no more than
+/// 50 ms, and each is all laid within half a second of the lift. With frames drawn at once (as
+/// before), the widest stroke's frames held the canvas for the GPU as the tablet's did: checked, so
+/// the model stays as slow as the tablet, and printed beside for the numbers.
+#[test]
+fn watercolour_strokes_on_a_modelled_adreno_619_never_hold_the_canvas_for_the_gpu() {
+    // the first stroke drawn in the test's process pays its one-offs (a frame and a touch of it
+    // held the canvas 80 to 100 ms on the PC, none of it waiting for the GPU): drawn first, only
+    // its waits for the GPU held to the bound
+    let Some(first) = stroke_on_a_slow_gpu("Watercolor", 60.0, adreno_619_vulkan(), true) else {
+        return eprintln!("skipped: no GPU");
+    };
+    println!("Watercolor 60 px, the process's first stroke: {first:?}");
+    assert!(
+        first.frame_hold_waited <= 50.0,
+        "the first stroke: a frame held the canvas {:.0} ms waiting for the GPU",
+        first.frame_hold_waited
+    );
+    for (diameter, before_too) in [(60.0, false), (200.0, false), (400.0, true)] {
+        let Some(now) = stroke_on_a_slow_gpu("Watercolor", diameter, adreno_619_vulkan(), true) else {
+            return eprintln!("skipped: no GPU");
+        };
+        println!("Watercolor {diameter} px, frames waiting for the GPU: {now:?}");
+        if before_too {
+            let before = stroke_on_a_slow_gpu("Watercolor", diameter, adreno_619_vulkan(), false).unwrap();
+            println!("Watercolor {diameter} px, frames drawn at once (as before): {before:?}");
+            println!(
+                "Watercolor {diameter} px: a frame held the canvas {:.0} ms ({:.0} waiting for the GPU) before, {:.1} ms \
+                 ({:.0}) now; the interface waited {:.0} ms before, {:.1} ms now; all laid {:.0} ms after the lift \
+                 before, {:.0} ms now",
+                before.frame_hold,
+                before.frame_hold_waited,
+                now.frame_hold,
+                now.frame_hold_waited,
+                before.interface_wait,
+                now.interface_wait,
+                before.laid_after_ms,
+                now.laid_after_ms
+            );
+            assert!(
+                before.frame_hold_waited > 100.0,
+                "the model's GPU is quicker than the tablet's: frames drawn at once held the canvas only {:.0} ms \
+                 waiting for it",
+                before.frame_hold_waited
+            );
+        }
+        assert!(now.frames > 0, "no frame drawn: {now:?}");
+        assert!(
+            now.frame_hold_waited <= 50.0,
+            "{diameter} px: a frame held the canvas {:.0} ms waiting for the GPU",
+            now.frame_hold_waited
+        );
+        assert!(now.touch_wait <= 50.0, "{diameter} px: the touches waited {:.0} ms for the canvas", now.touch_wait);
+        assert!(
+            now.interface_wait <= 50.0,
+            "{diameter} px: the interface waited {:.0} ms for the canvas",
+            now.interface_wait
+        );
+        assert!(
+            now.thumbnail_wait <= 50.0,
+            "{diameter} px: the thumbnails waited {:.0} ms for the canvas",
+            now.thumbnail_wait
+        );
+        assert!(
+            now.laid_after_ms < 500.0,
+            "{diameter} px: the stroke was all laid {:.0} ms after the lift",
+            now.laid_after_ms
+        );
+    }
+}
