@@ -1,27 +1,21 @@
 package io.github.artcraftandroid.procraft.ui
 
-import android.content.pm.ActivityInfo
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -29,7 +23,6 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -37,16 +30,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
-import org.junit.rules.TestWatcher
-import org.junit.runner.Description
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -209,31 +197,3 @@ private val Rows = SemanticsMatcher("a brush's row") { it.config.getOrNull(Seman
 
 /** An icon with nothing in it. */
 private val Blank = ImageVector.Builder("blank", 19.dp, 19.dp, 19f, 19f).build()
-
-/** A row as the library's were: sliding on Compose's own sideways drag. */
-@Composable
-private fun StockRow(content: @Composable () -> Unit) {
-    val at = remember { mutableFloatStateOf(0f) }
-    Box(
-        Modifier.offset { IntOffset(at.floatValue.roundToInt(), 0) }.pointerInput(Unit) {
-            // let go, it goes back at once (to be measured afresh)
-            detectHorizontalDragGestures(onDragEnd = { at.floatValue = 0f }, onDragCancel = { at.floatValue = 0f }) { change, amount ->
-                change.consume()
-                at.floatValue += amount
-            }
-        },
-    ) { content() }
-}
-
-/** The test's activity (no app manifest lists it) made known to Robolectric's package manager before it starts. */
-private class ActivityKnown : TestWatcher() {
-    override fun starting(description: Description) {
-        val app = RuntimeEnvironment.getApplication()
-        val info = ActivityInfo().apply {
-            name = ComponentActivity::class.java.name
-            packageName = app.packageName
-            applicationInfo = app.applicationInfo
-        }
-        Shadows.shadowOf(app.packageManager).addOrUpdateActivity(info)
-    }
-}

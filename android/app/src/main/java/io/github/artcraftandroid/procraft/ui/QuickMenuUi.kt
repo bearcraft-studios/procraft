@@ -28,7 +28,6 @@ import io.github.artcraftandroid.procraft.canvas.label
 import io.github.artcraftandroid.procraft.core.BrushInfo
 import io.github.artcraftandroid.procraft.core.BrushSetInfo
 import io.github.artcraftandroid.procraft.core.QuickAction
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -381,29 +380,8 @@ private fun MenusPopover(
                 val offset = swipe?.takeIf { it.first == i }?.second ?: 0f
                 BoxWithConstraints(
                     Modifier.fillMaxWidth().height(PickerRowHeight)
-                        .pointerInput(i, menus.size) {
-                            if (menus.size < 2) return@pointerInput
-                            val widthPx = size.width.toFloat()
-                            detectHorizontalDragGestures(
-                                onDragEnd = {
-                                    val o = swipe?.takeIf { it.first == i }?.second ?: 0f
-                                    // past most of the row it goes; past half the Delete it stays open
-                                    swipe = when {
-                                        o < -widthPx * 0.6f -> {
-                                            onDelete(i)
-                                            null
-                                        }
-                                        o < -openPx / 2 -> i to -openPx
-                                        else -> null
-                                    }
-                                },
-                                onDragCancel = { swipe = null },
-                            ) { change, dx ->
-                                change.consume()
-                                val o = swipe?.takeIf { it.first == i }?.second ?: 0f
-                                swipe = i to (o + dx).coerceIn(-widthPx, 0f)
-                            }
-                        }
+                        // started afresh as menus come and go
+                        .menuRowSwipe(i to menus.size, menus.size > 1, openPx, { swipe?.takeIf { it.first == i }?.second ?: 0f }, { swipe = it?.let { o -> i to o } }) { onDelete(i) }
                         .pointerInput(i) {
                             // a tap closes a row left open, renames the active menu, else chooses the menu
                             detectTapGestures {
@@ -456,6 +434,43 @@ private fun MenusPopover(
                 }
             }
         }
+    }
+}
+
+/**
+ * A menu's row ([key]) in the menus' list sliding left under a finger ([enabled]), told from the list's scroll as
+ * the brushes' are ([detectRowSwipe]): [slid] is how far it lies (pixels, left negative), [onSlide] moves it (null
+ * shut). Let go past most of the row it goes ([onDelete]); past half the Delete ([openPx]) it stays open on it.
+ */
+internal fun Modifier.menuRowSwipe(
+    key: Any,
+    enabled: Boolean,
+    openPx: Float,
+    slid: () -> Float,
+    onSlide: (Float?) -> Unit,
+    onDelete: () -> Unit,
+): Modifier = pointerInput(key, enabled) {
+    if (!enabled) return@pointerInput
+    val widthPx = size.width.toFloat()
+    detectRowSwipe(
+        onDragEnd = {
+            val o = slid()
+            // past most of the row it goes; past half the Delete it stays open
+            onSlide(
+                when {
+                    o < -widthPx * 0.6f -> {
+                        onDelete()
+                        null
+                    }
+                    o < -openPx / 2 -> -openPx
+                    else -> null
+                },
+            )
+        },
+        onDragCancel = { onSlide(null) },
+    ) { change, dx ->
+        change.consume()
+        onSlide((slid() + dx).coerceIn(-widthPx, 0f))
     }
 }
 

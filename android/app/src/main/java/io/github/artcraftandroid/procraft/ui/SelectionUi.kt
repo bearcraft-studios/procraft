@@ -5,7 +5,6 @@ import androidx.compose.animation.core.snap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +35,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -163,7 +163,7 @@ private fun SavedSelections(vm: CanvasViewModel) {
         items(vm.savedSelections) { row ->
             val i = vm.savedSelections - 1 - row
             SavedSelectionRow(
-                vm, i, open == i,
+                i, vm.savedThumbnails[i], open == i,
                 onOpen = { open = if (it) i else null },
                 onTap = { if (open != null) open = null else vm.loadSelection(i) },
                 onDelete = {
@@ -175,9 +175,12 @@ private fun SavedSelections(vm: CanvasViewModel) {
     }
 }
 
-/** A kept selection's row: a tap loads it; slid left under a finger, it shows Delete. */
+/**
+ * A kept selection's row ([i], its [thumbnail]): a tap loads it; slid left under a finger, told from the list's
+ * scroll as the brushes' are ([detectRowSwipe]), it shows Delete.
+ */
 @Composable
-private fun SavedSelectionRow(vm: CanvasViewModel, i: Int, open: Boolean, onOpen: (Boolean) -> Unit, onTap: () -> Unit, onDelete: () -> Unit) {
+internal fun SavedSelectionRow(i: Int, thumbnail: ImageBitmap?, open: Boolean, onOpen: (Boolean) -> Unit, onTap: () -> Unit, onDelete: () -> Unit) {
     val reveal = with(LocalDensity.current) { SavedReveal.toPx() }
     var dragging by remember { mutableStateOf(false) }
     var dragX by remember { mutableFloatStateOf(0f) }
@@ -192,7 +195,7 @@ private fun SavedSelectionRow(vm: CanvasViewModel, i: Int, open: Boolean, onOpen
         Row(
             Modifier.fillMaxSize().offset { IntOffset(x.roundToInt(), 0) }.clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup)
                 .pointerInput(i) {
-                    detectHorizontalDragGestures(
+                    detectRowSwipe(
                         onDragStart = {
                             dragX = x
                             dragging = true
@@ -211,7 +214,7 @@ private fun SavedSelectionRow(vm: CanvasViewModel, i: Int, open: Boolean, onOpen
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.size(64.dp, 46.dp).clip(RoundedCornerShape(topStart = MenuGroupCorner, bottomStart = MenuGroupCorner)).background(SavedThumb), contentAlignment = Alignment.Center) {
-                vm.savedThumbnails[i]?.let { Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
+                thumbnail?.let { Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
             }
             Spacer(Modifier.width(14.dp))
             MenuLabel("Selection ${i + 1}", modifier = Modifier.weight(1f))

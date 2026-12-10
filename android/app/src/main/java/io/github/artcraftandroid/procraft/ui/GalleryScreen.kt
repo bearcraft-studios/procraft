@@ -98,7 +98,6 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.layout.onSizeChanged
@@ -1940,11 +1939,11 @@ private fun NewCanvasPanel(
             )
             }
         }
-        PresetRow("Screen Size", "$sw × ${sh}px", CanvasPreset.P3, Modifier.padding(horizontal = 9.dp).height(38.dp).clip(CircleShape).background(Pc.LightRowStrong)) { onScreenSize(sw, sh) }
+        PresetRow("Screen Size", "$sw × ${sh}px", CanvasPreset.chip(CanvasPreset.P3), Modifier.padding(horizontal = 9.dp).height(38.dp).clip(CircleShape).background(Pc.LightRowStrong)) { onScreenSize(sw, sh) }
         // 1 under it, as tall: the picture on the clipboard, its size and profile
         if (clipboard != null) {
             PresetRow(
-                "Clipboard", "${clipboard.width} × ${clipboard.height}px", if (clipboard.p3) CanvasPreset.P3 else CanvasPreset.SRGB,
+                "Clipboard", "${clipboard.width} × ${clipboard.height}px", CanvasPreset.chip(if (clipboard.p3) CanvasPreset.P3 else CanvasPreset.SRGB),
                 Modifier.padding(start = 9.dp, end = 9.dp, top = 1.dp).height(38.dp).clip(CircleShape).background(Pc.LightRowStrong),
                 onClipboard,
             )
@@ -1956,8 +1955,8 @@ private fun NewCanvasPanel(
         ) {
             presets.forEachIndexed { i, p ->
                 if (i > 0) Box(Modifier.padding(start = 16.dp).fillMaxWidth().height(1.dp).background(Pc.LightSeparator))
-                SwipeRow(
-                    p, Modifier.height(if (i > 0) 44.dp else 45.dp), open = opened == i, onOpen = { opened = if (it) i else null },
+                PresetSwipeRow(
+                    p.name, p.label, CanvasPreset.chip(p.profile), Modifier.height(if (i > 0) 44.dp else 45.dp), open = opened == i, onOpen = { opened = if (it) i else null },
                     onEdit = {
                         opened = null
                         onEdit(i)
@@ -1975,80 +1974,10 @@ private fun NewCanvasPanel(
         kinds.forEachIndexed { k, kind ->
             val bottom = if (k == kinds.lastIndex) 30.dp else 0.dp
             PresetRow(
-                kind.label, "$sw × ${sh}px", CanvasPreset.P3,
+                kind.label, "$sw × ${sh}px", CanvasPreset.chip(CanvasPreset.P3),
                 Modifier.padding(start = 9.dp, end = 9.dp, top = 9.5.dp, bottom = bottom).height(38.dp).clip(CircleShape).background(Pc.LightRowStrong),
             ) { onKind(kind, sw, sh) }
         }
-    }
-}
-
-// A swiped preset row: how far it slides, and the two buttons it shows
-private val SwipeReveal = 159.dp
-private val SwipeBehind = Color(0xFFD6D6D6)
-private val EditFill = Color(0xFFC6C6C6)
-private val EditInk = Color(0xFF575757)
-private val DeleteFill = Color(0xFFFE604D)
-
-/** A preset row that slides left under a finger to show Edit and Delete; a tap picks it (or closes it, open). */
-@Composable
-private fun SwipeRow(p: CanvasPreset, modifier: Modifier, open: Boolean, onOpen: (Boolean) -> Unit, onEdit: () -> Unit, onDelete: () -> Unit, onClick: () -> Unit) {
-    val reveal = with(LocalDensity.current) { SwipeReveal.toPx() }
-    var dragging by remember { mutableStateOf(false) }
-    var dragX by remember { mutableFloatStateOf(0f) }
-    val x by animateFloatAsState(if (dragging) dragX else if (open) -reveal else 0f, if (dragging) snap() else Motion.swipeSettle(), label = "swipe")
-    Box(modifier.fillMaxWidth()) {
-        Row(
-            Modifier.matchParentSize().background(SwipeBehind).padding(end = 13.dp),
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SwipeButton("Edit", EditFill, EditInk, onEdit)
-            Spacer(Modifier.width(3.dp))
-            SwipeButton("Delete", DeleteFill, Color.White, onDelete)
-        }
-        PresetRow(
-            p.name, p.label, p.profile,
-            Modifier.fillMaxSize().offset { IntOffset(x.roundToInt(), 0) }.background(Pc.LightRow).pointerInput(Unit) {
-                detectHorizontalDragGestures(
-                    onDragStart = {
-                        dragX = x
-                        dragging = true
-                    },
-                    onDragEnd = {
-                        dragging = false
-                        onOpen(dragX < -reveal / 2f)
-                    },
-                    onDragCancel = { dragging = false },
-                ) { change, dx ->
-                    change.consume()
-                    dragX = (dragX + dx).coerceIn(-reveal, 0f)
-                }
-            },
-            onClick,
-        )
-    }
-}
-
-@Composable
-private fun SwipeButton(label: String, fill: Color, ink: Color, onClick: () -> Unit) {
-    Box(Modifier.size(69.dp, 33.dp).clip(RoundedCornerShape(7.dp)).background(fill).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
-        Text(label, color = ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-    }
-}
-
-@Composable
-private fun PresetRow(name: String, label: String, profile: String, modifier: Modifier, onClick: () -> Unit) {
-    Row(modifier.fillMaxWidth().clickable(onClick = onClick).padding(start = 17.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(name, color = Pc.LightText, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        Chip(CanvasPreset.chip(profile))
-        Chip(label, Modifier.padding(start = 4.dp))
-    }
-}
-
-@Composable
-private fun Chip(text: String, modifier: Modifier = Modifier) {
-    Box(modifier.height(18.dp).clip(CircleShape).background(Pc.LightChip).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-        Text(text, color = Pc.LightText, fontSize = 13.sp, maxLines = 1)
     }
 }
 

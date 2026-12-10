@@ -1345,11 +1345,12 @@ private val PrivateFill = Color(0xFF454545)
 private val PrivateInk = Color(0xFFA8A8A8)
 
 /**
- * A row that a swipe to the left slides open, its private action's button coming in from the
- * right; let go past halfway it stays open. A tap on the row closes it again.
+ * A row that a swipe to the left slides open, its private action's button ([label], doing [onPrivate]; dimmed
+ * without one) coming in from the right; let go past halfway it stays open. A tap on the row closes it again. The
+ * swipe is told from the list's scroll as the brushes' are ([detectRowSwipe]).
  */
 @Composable
-private fun PrivateSwipe(row: Act, content: @Composable () -> Unit) {
+internal fun PrivateSwipe(label: String, onPrivate: (() -> Unit)?, content: @Composable () -> Unit) {
     val scope = rememberCoroutineScope()
     val slide = remember { androidx.compose.animation.core.Animatable(0f) }
     val full = with(androidx.compose.ui.platform.LocalDensity.current) { PrivateSlide.toPx() }
@@ -1359,7 +1360,7 @@ private fun PrivateSwipe(row: Act, content: @Composable () -> Unit) {
     Box(
         Modifier.fillMaxWidth().height(44.dp).clipToBounds()
             .pointerInput(Unit) {
-                detectHorizontalDragGestures(
+                detectRowSwipe(
                     onDragEnd = { settle(slide.value > full / 2f) },
                     onDragCancel = { settle(false) },
                 ) { c, dx ->
@@ -1376,7 +1377,7 @@ private fun PrivateSwipe(row: Act, content: @Composable () -> Unit) {
                     .graphicsLayer { translationX = full - slide.value }
                     .clip(RoundedCornerShape(13.dp)).background(PrivateFill)
                     .then(
-                        row.onPrivate?.let { act ->
+                        onPrivate?.let { act ->
                             Modifier.clickable {
                                 scope.launch { slide.snapTo(0f) }
                                 act()
@@ -1385,7 +1386,7 @@ private fun PrivateSwipe(row: Act, content: @Composable () -> Unit) {
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(row.private.orEmpty(), color = if (row.onPrivate != null) PrivateInk else Pc.ActionsDisabled, fontSize = 17.sp, maxLines = 1)
+                Text(label, color = if (onPrivate != null) PrivateInk else Pc.ActionsDisabled, fontSize = 17.sp, maxLines = 1)
             }
         }
     }
@@ -1394,7 +1395,7 @@ private fun PrivateSwipe(row: Act, content: @Composable () -> Unit) {
 @Composable
 private fun ActionRowView(row: ActionRow) {
     if (row is Act && row.private != null) {
-        PrivateSwipe(row) { ActionRowContent(row) }
+        PrivateSwipe(row.private, row.onPrivate) { ActionRowContent(row) }
     } else {
         ActionRowContent(row)
     }

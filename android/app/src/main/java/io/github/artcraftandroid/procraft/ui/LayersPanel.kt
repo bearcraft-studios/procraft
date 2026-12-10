@@ -12,7 +12,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -20,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -706,7 +706,42 @@ private fun SwipeRow(
     onPick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val buttons = if (l.kind == LayerType.MASK) 2 else 3
+    SlidingLayerRow(l.id, if (l.kind == LayerType.MASK) 2 else 3, open, enabled, onOpen, onPick, actions = {
+        SwipeAction(if (l.locked) "Unlock" else "Lock", SwipeFill, SwipeInk) {
+            vm.toggleLocked(l)
+            onOpen(false)
+        }
+        if (l.kind != LayerType.MASK) SwipeAction("Duplicate", SwipeFill, SwipeInk) {
+            vm.duplicate(l)
+            onOpen(false)
+        }
+        // the only layer can't go: it is cleared instead
+        val alone = vm.layers.count { it.kind != LayerType.MASK } == 1
+        SwipeAction(if (alone) "Clear" else "Delete", SwipeDelete, Color.White) {
+            if (alone) vm.clear(l) else vm.deleteAsking(l)
+            onOpen(false)
+        }
+    }, content = content)
+}
+
+/**
+ * A layer's row ([key]) that slides left to show its [buttons] buttons ([actions]), or a little right to pick it
+ * ([onPick]), springing back. Let go, [opens] tells from the finger's whole way across (points, left negative) and
+ * whether it was [open] whether it is open now ([onOpen] when that changes). The row is told from the list's scroll
+ * as the brushes' are ([detectRowSwipe]).
+ */
+@Composable
+internal fun SlidingLayerRow(
+    key: Any,
+    buttons: Int,
+    open: Boolean,
+    enabled: Boolean,
+    onOpen: (Boolean) -> Unit,
+    onPick: () -> Unit,
+    opens: (moved: Float, open: Boolean) -> Boolean = { moved, was -> io.github.artcraftandroid.procraft.core.layerRowOpens(moved, was) },
+    actions: @Composable RowScope.() -> Unit,
+    content: @Composable () -> Unit,
+) {
     // the row slides 6 past the buttons
     val reach = with(LocalDensity.current) { (SwipeButton * buttons + SwipeGap * (buttons - 1) + 6.dp).toPx() }
     val pickReach = with(LocalDensity.current) { PickReach.toPx() }
@@ -726,29 +761,16 @@ private fun SwipeRow(
                     clipRect(left = from.toFloat()) { this@drawWithContent.drawContent() }
                 },
                 horizontalArrangement = Arrangement.spacedBy(SwipeGap, Alignment.End),
-            ) {
-                SwipeAction(if (l.locked) "Unlock" else "Lock", SwipeFill, SwipeInk) {
-                    vm.toggleLocked(l)
-                    onOpen(false)
-                }
-                if (l.kind != LayerType.MASK) SwipeAction("Duplicate", SwipeFill, SwipeInk) {
-                    vm.duplicate(l)
-                    onOpen(false)
-                }
-                // the only layer can't go: it is cleared instead
-                val alone = vm.layers.count { it.kind != LayerType.MASK } == 1
-                SwipeAction(if (alone) "Clear" else "Delete", SwipeDelete, Color.White) {
-                    if (alone) vm.clear(l) else vm.deleteAsking(l)
-                    onOpen(false)
-                }
-            }
+                content = actions,
+            )
         }
         Box(
-            Modifier.offset { IntOffset(offset.value.roundToInt(), 0) }.pointerInput(l.id, open, enabled, reach) {
+            Modifier.offset { IntOffset(offset.value.roundToInt(), 0) }.pointerInput(key, open, enabled, reach) {
                 if (!enabled) return@pointerInput
                 // where the row lay as the drag began
                 var start = 0f
-                detectHorizontalDragGestures(
+                // told from the list's scroll as the brushes' are (a slanted scroll slid rows open)
+                detectRowSwipe(
                     onDragStart = { start = offset.value },
                     onHorizontalDrag = { change, amount ->
                         change.consume()
@@ -759,10 +781,10 @@ private fun SwipeRow(
                         if (offset.value > pickReach / 2f) {
                             onPick()
                             scope.launch { offset.animateTo(0f, Motion.swipeSettle()) }
-                            return@detectHorizontalDragGestures
+                            return@detectRowSwipe
                         }
-                        val moved = layerSwipeMoved(offset.value, start, viewConfiguration.touchSlop, density)
-                        val opened = io.github.artcraftandroid.procraft.core.layerRowOpens(moved, open)
+                        val moved = layerSwipeMoved(offset.value, start, RowSwipeSlop.toPx(), density)
+                        val opened = opens(moved, open)
                         if (opened == open) scope.launch { offset.animateTo(if (open) -reach else 0f, Motion.swipeSettle()) } else onOpen(opened)
                     },
                     onDragCancel = { scope.launch { offset.animateTo(if (open) -reach else 0f, Motion.swipeSettle()) } },
@@ -774,7 +796,7 @@ private fun SwipeRow(
 
 /**
  * How far (points, left negative) the finger went across a layer's row that lay at [start] and slid to [at]
- * (pixels, [density] a point): the drag's moves leave out its touch slop ([slop] pixels), added back here, so the
+ * (pixels, [density] a point): the drag's moves leave out its slop ([slop] pixels, [RowSwipeSlop]), added back here, so the
  * core's slight swipe (`layerRowOpens`) is the finger's whole way.
  */
 internal fun layerSwipeMoved(at: Float, start: Float, slop: Float, density: Float): Float {
@@ -1539,58 +1561,73 @@ private fun SubmeshRow(vm: CanvasViewModel, index: Int, name: String, open: Bool
     val locked = vm.submeshesLocked.getOrNull(index) == true
     val picked = index in vm.activeSubmeshes
     // slid left it shows Lock (or Unlock); a little right, it joins the meshes picked
+    LockSlideRow(index, if (locked) "Unlock" else "Lock", onLock = { vm.toggleSubmeshLocked(index) }, onPickMore = { vm.pickMoreSubmeshes(index) }) { slide ->
+        Row(
+            slide
+                .fillMaxWidth().height(RowHeight).clip(shape).background(if (open || picked) SubmeshOpen else Pc.LayerRow)
+                .clickable { vm.openSubmesh(index) },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.padding(start = 4.dp).size(93.dp, 61.dp).clip(RoundedCornerShape(4.dp)).background(SubmeshTile), contentAlignment = Alignment.Center) {
+                vm.submeshThumbnails[index]?.let { Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().padding(4.dp)) }
+            }
+            Text(name, color = Pc.PanelTitle, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 29.dp, end = 6.dp))
+            if (locked) Icon(PcIcons.PageLocked, contentDescription = "Locked", tint = Pc.PanelTitle, modifier = Modifier.size(16.dp))
+            Box(Modifier.offset(x = 8.dp).size(44.dp, 51.dp).clickable { vm.openSubmesh(index) }, contentAlignment = Alignment.Center) {
+                Icon(if (open) PcIcons.ChevronDown else PcIcons.ChevronRight, contentDescription = if (open) "Close" else "Open", tint = Pc.PanelTitle, modifier = Modifier.size(16.dp))
+            }
+            Box(Modifier.size(44.dp, 47.dp).clickable { vm.toggleSubmeshHidden(index) }, contentAlignment = Alignment.Center) {
+                CheckBox(!hidden, Pc.CheckFill)
+            }
+            Spacer(Modifier.width(8.dp))
+        }
+    }
+}
+
+/**
+ * A row ([key]) that slides left to show one button, [lockLabel] ([onLock], closing it again), or a little right
+ * to be picked with the others ([onPickMore]), springing back; let go past half the button it stays open. [row] is
+ * the row itself, [Modifier] first: its slide and its drag, told from the list's scroll as the brushes' are
+ * ([detectRowSwipe]).
+ */
+@Composable
+internal fun LockSlideRow(key: Any, lockLabel: String, onLock: () -> Unit, onPickMore: () -> Unit, row: @Composable (Modifier) -> Unit) {
     val reach = with(LocalDensity.current) { (SwipeButton + 6.dp).toPx() }
     val pickReach = with(LocalDensity.current) { PickReach.toPx() }
     val offset = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     var opened by remember { mutableStateOf(false) }
     Box(Modifier.clipToBounds()) {
-    if (offset.value < 0f) {
-        Row(Modifier.matchParentSize(), horizontalArrangement = Arrangement.End) {
-            SwipeAction(if (locked) "Unlock" else "Lock", SwipeFill, SwipeInk) {
-                vm.toggleSubmeshLocked(index)
-                opened = false
-                scope.launch { offset.animateTo(0f, Motion.swipeSettle()) }
+        if (offset.value < 0f) {
+            Row(Modifier.matchParentSize(), horizontalArrangement = Arrangement.End) {
+                SwipeAction(lockLabel, SwipeFill, SwipeInk) {
+                    onLock()
+                    opened = false
+                    scope.launch { offset.animateTo(0f, Motion.swipeSettle()) }
+                }
             }
         }
-    }
-    Row(
-        Modifier.offset { IntOffset(offset.value.roundToInt(), 0) }
-            .pointerInput(index, opened, reach) {
-                detectHorizontalDragGestures(
-                    onHorizontalDrag = { change, amount ->
-                        change.consume()
-                        scope.launch { offset.snapTo((offset.value + amount).coerceIn(-reach, if (opened) 0f else pickReach)) }
-                    },
-                    onDragEnd = {
-                        if (offset.value > pickReach / 2f) {
-                            vm.pickMoreSubmeshes(index)
-                            opened = false
-                        } else {
-                            opened = offset.value < -reach / 2f
-                        }
-                        scope.launch { offset.animateTo(if (opened) -reach else 0f, Motion.swipeSettle()) }
-                    },
-                    onDragCancel = { scope.launch { offset.animateTo(if (opened) -reach else 0f, Motion.swipeSettle()) } },
-                )
-            }
-            .fillMaxWidth().height(RowHeight).clip(shape).background(if (open || picked) SubmeshOpen else Pc.LayerRow)
-            .clickable { vm.openSubmesh(index) },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(Modifier.padding(start = 4.dp).size(93.dp, 61.dp).clip(RoundedCornerShape(4.dp)).background(SubmeshTile), contentAlignment = Alignment.Center) {
-            vm.submeshThumbnails[index]?.let { Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().padding(4.dp)) }
-        }
-        Text(name, color = Pc.PanelTitle, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 29.dp, end = 6.dp))
-        if (locked) Icon(PcIcons.PageLocked, contentDescription = "Locked", tint = Pc.PanelTitle, modifier = Modifier.size(16.dp))
-        Box(Modifier.offset(x = 8.dp).size(44.dp, 51.dp).clickable { vm.openSubmesh(index) }, contentAlignment = Alignment.Center) {
-            Icon(if (open) PcIcons.ChevronDown else PcIcons.ChevronRight, contentDescription = if (open) "Close" else "Open", tint = Pc.PanelTitle, modifier = Modifier.size(16.dp))
-        }
-        Box(Modifier.size(44.dp, 47.dp).clickable { vm.toggleSubmeshHidden(index) }, contentAlignment = Alignment.Center) {
-            CheckBox(!hidden, Pc.CheckFill)
-        }
-        Spacer(Modifier.width(8.dp))
-    }
+        row(
+            Modifier.offset { IntOffset(offset.value.roundToInt(), 0) }
+                .pointerInput(key, opened, reach) {
+                    detectRowSwipe(
+                        onHorizontalDrag = { change, amount ->
+                            change.consume()
+                            scope.launch { offset.snapTo((offset.value + amount).coerceIn(-reach, if (opened) 0f else pickReach)) }
+                        },
+                        onDragEnd = {
+                            if (offset.value > pickReach / 2f) {
+                                onPickMore()
+                                opened = false
+                            } else {
+                                opened = offset.value < -reach / 2f
+                            }
+                            scope.launch { offset.animateTo(if (opened) -reach else 0f, Motion.swipeSettle()) }
+                        },
+                        onDragCancel = { scope.launch { offset.animateTo(if (opened) -reach else 0f, Motion.swipeSettle()) } },
+                    )
+                },
+        )
     }
 }
 
