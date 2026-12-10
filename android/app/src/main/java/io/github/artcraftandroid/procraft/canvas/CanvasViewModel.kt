@@ -2697,7 +2697,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     var studioName by mutableStateOf("")
         private set
-    private val studioValues = mutableStateMapOf<String, Float>()
+    private val studioValues = StudioValues()
     var studioCurve by mutableStateOf(listOf(Offset(0f, 0f), Offset(1f, 1f)))
         private set
     var studioPreview by mutableStateOf<ImageBitmap?>(null)
@@ -7717,7 +7717,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     // the brush studio
 
-    fun studio(key: String): Float = studioValues[key] ?: 0f
+    fun studio(key: String): Float = studioValues[key]
 
     /** The rows the plugins that are on add to the brush studio, kept with each brush. */
     fun pluginBrushControls(): List<io.github.artcraftandroid.procraft.core.PluginBrushControl> =

@@ -651,6 +651,122 @@ fn a_studio_slider_dragged_never_holds_the_pad_long_nor_keeps_its_strokes_steps(
     s.studio_end(false);
 }
 
+/// The longest a frame of the window may wait for the GPU behind the drawing pad being drawn again
+/// as a studio slider is dragged (the frame that shows the slider's knob and value where the finger
+/// moved them): two refreshes.
+const PAD_FRAME_WAIT_MOST: Duration = Duration::from_millis(33);
+
+/// How many times shorter than with the pad's second picture laid unpaced (as it was) the longest
+/// such wait is at least.
+const PAD_FRAME_WAIT_LESS: f64 = 2.0;
+
+/// The window's frames as the app's render thread sends them while `work` runs: every 16 ms a
+/// submission of its own to `gpu`, waited for, which the GPU gets to only once it is through what
+/// was sent before it. The longest any waited, and how many were sent.
+fn frames_beside(gpu: &Gpu, work: impl FnOnce()) -> (Duration, usize) {
+    use procraft_gpu::wgpu;
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let frames = scope.spawn(|| {
+            let (mut longest, mut count) = (Duration::ZERO, 0);
+            while !stop.load(Ordering::Acquire) {
+                let t = Instant::now();
+                let sent = gpu.queue.submit(std::iter::empty());
+                let wait =
+                    wgpu::PollType::Wait { submission_index: Some(sent), timeout: Some(Duration::from_secs(30)) };
+                procraft_gpu::poll(&gpu.device, wait).unwrap();
+                longest = longest.max(t.elapsed());
+                count += 1;
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            (longest, count)
+        });
+        work();
+        stop.store(true, Ordering::Release);
+        frames.join().unwrap()
+    })
+}
+
+/// A nightly's tester: the studio's sliders answered late, and their screen recording stood still
+/// 80 to 170 ms at a time, again and again, as a slider was dragged with strokes on the drawing
+/// pad (an empty pad, smoothly). The pad drawn again at each step laid its second picture as a
+/// frame lays a stroke, up to 150 ms of the GPU's time at once, and the window's frames waited
+/// behind it. Here: strokes of a wet dual brush on a tablet-sized pad, its render loop drawing as
+/// the app's, the Stylus page's Opacity slider dragged for two seconds as the app drags it (each
+/// step set, the pad asked to draw again), and the window's frames sent beside it on the same GPU:
+/// none waits past [`PAD_FRAME_WAIT_MOST`] for the GPU, and the pad shows the brush as it is within
+/// [`PAD_DONE_MOST`] of the last step. The same drag with the second picture laid unpaced, as it
+/// was, kept a frame waiting at least [`PAD_FRAME_WAIT_LESS`] times as long (on this PC's GPU 14
+/// ms against 3.8; a tablet's takes ten times as long over the same work): else the test would not
+/// see the fault. Printed: the longest wait each way, at rest beside, and how soon the pad was
+/// drawn again (paced, later: 1.8 s against 0.4 here).
+#[test]
+fn a_studio_slider_dragged_with_strokes_on_the_pad_never_keeps_the_window_s_frames_waiting() {
+    let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
+    let s = CanvasSession::new(256, 256);
+    s.use_gpu(gpu.clone());
+    s.show_in(256, 256);
+    let Some((set, index)) = named(&s, "Shorewalker") else { return eprintln!("skipped: the stock brushes changed") };
+    assert!(s.select_brush(set, index));
+    s.studio_begin();
+    let (pw, ph) = (1000u32, 1100u32);
+    let pad = CanvasSession::new(pw, ph);
+    pad.use_gpu(gpu.clone());
+    pad.show_in(pw, ph);
+    pad.set_refresh_rate(60.0);
+    pad.keep_strokes();
+    let sync = || Arc::clone(&pad).sync_pad(Arc::clone(&s), 1.0, 1.0, 1.0);
+    let running = run_loop(&pad, READY);
+    sync();
+    pad_await_drawn(&pad, "as it opens");
+    for y in PAD_BANDS {
+        pad_stroke(&pad, pw as f32, ph as f32, y);
+    }
+    pad_await_drawn(&pad, "after its strokes");
+    // drawn again once first, so that it has a second picture (made as the first redraw begins)
+    sync();
+    pad_await_drawn(&pad, "on its second picture");
+    let (rest, _) = frames_beside(&gpu, || std::thread::sleep(Duration::from_millis(500)));
+    let key = "pressure_flow".to_owned();
+    let start = s.studio_settings(vec![key.clone()])[0];
+    let drag = |unpaced: bool| {
+        pad.shared.pad_sync.lock().unwrap().unpaced = unpaced;
+        let mut last_step = Instant::now();
+        let (longest, frames) = frames_beside(&gpu, || {
+            for k in 0..120 {
+                let at = (start + 0.4 * (k as f32 / 12.0).sin()).clamp(0.0, 1.0);
+                s.set_studio_setting(key.clone(), at);
+                sync();
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            last_step = Instant::now();
+            pad_await_drawn(&pad, "after the drag");
+        });
+        (longest, frames, last_step.elapsed())
+    };
+    let (was, was_frames, was_done) = drag(true);
+    let (now, now_frames, now_done) = drag(false);
+    drop(running);
+    println!(
+        "the window's frames waited for the GPU {:.1} ms at most at rest; a slider dragged with the pad's second \
+         picture unpaced (as it was): {:.1} ms at most of {was_frames} frames, the pad drawn again {:.0} ms after the \
+         last step; paced: {:.1} ms at most of {now_frames} frames, drawn again {:.0} ms after",
+        ms(rest),
+        ms(was),
+        ms(was_done),
+        ms(now),
+        ms(now_done)
+    );
+    assert!(
+        now.as_secs_f64() * PAD_FRAME_WAIT_LESS <= was.as_secs_f64(),
+        "paced, a frame waited {now:?}, unpaced (as it was) {was:?}: no shorter"
+    );
+    assert!(now <= PAD_FRAME_WAIT_MOST, "a frame waited {now:?} for the GPU behind the pad");
+    assert!(now_done <= PAD_DONE_MOST, "drawn again {now_done:?} after the last step");
+    assert_eq!(gpu.errors(), 0);
+    s.studio_end(false);
+}
+
 /// Where down the drawing pad (0..1) the strokes of the test of its redraws are drawn, a band each.
 const PAD_BANDS: [f32; 5] = [0.10, 0.28, 0.46, 0.64, 0.82];
 

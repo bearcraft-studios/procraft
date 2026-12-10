@@ -758,9 +758,9 @@ impl CanvasSession {
         let pad = std::sync::Arc::clone(&self);
         std::thread::spawn(move || {
             loop {
-                let (waits, in_place) = {
+                let (waits, in_place, paced) = {
                     let sync = pad.shared.pad_sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (sync.waits, sync.in_place)
+                    (sync.waits, sync.in_place, !sync.unpaced)
                 };
                 // drawn again in place last, the frames lay what they still lay of that first, the
                 // pad let go meanwhile: with the frames held they couldn't, and the pad's clearing
@@ -786,7 +786,7 @@ impl CanvasSession {
                 crate::big_pictures::read_ahead(&crate::big_pictures::reached_at(&brush, size));
                 crate::brushes::draw_these(&crate::brushes::pictures_to_draw(&brush));
                 let redrawn =
-                    if in_place { Redrawn::InPlace } else { pad.draw_again_beside(&mut twin, &brush, colour) };
+                    if in_place { Redrawn::InPlace } else { pad.draw_again_beside(&mut twin, &brush, colour, paced) };
                 let told = match redrawn {
                     Redrawn::Shown(told) => told,
                     Redrawn::GivenUp | Redrawn::Changed => false,
@@ -931,12 +931,22 @@ impl CanvasSession {
     /// (see [`CanvasSession::sync_pad`]). The pad is held only to queue one stroke at a time,
     /// once no pen or finger is on it, and let go while that is laid: a stroke drawn on the pad
     /// meanwhile is kept after those there were, and laid on the second picture in its turn.
-    fn draw_again_beside(&self, twin: &mut Option<PadTwin>, brush: &Brush, colour: [f32; 3]) -> Redrawn {
+    ///
+    /// The second picture is `paced` ([`procraft_gpu::Canvas::pace`]), as a brush's sample stroke
+    /// is: its work goes to the GPU in short pieces, each waited for on this thread, so the
+    /// window's frames (the slider's knob and value among them) never queue behind more than two
+    /// of them. Laid as a frame lays a stroke, a share of up to 150 ms of the GPU's time went at
+    /// once, and on a tablet's GPU the whole screen stood still that long, again and again, as a
+    /// slider was dragged with strokes on the pad.
+    fn draw_again_beside(&self, twin: &mut Option<PadTwin>, brush: &Brush, colour: [f32; 3], paced: bool) -> Redrawn {
         // the pad paints with the brush from here on, and its second picture starts empty
         let (epoch, gpu, every) = {
             let mut guard = self.held_once_lifted();
             let st = &mut *guard;
             let Some(gpu) = st.twin_ready(twin) else { return Redrawn::InPlace };
+            if let Some(twin) = twin.as_mut() {
+                twin.canvas.pace(paced);
+            }
             st.finish_stroke();
             st.paint_with(brush.clone(), colour);
             if let Some(twin) = twin.as_mut() {
@@ -966,6 +976,10 @@ impl CanvasSession {
                 st.finish_stroke();
                 st.settle();
                 st.swap_twin(twin);
+                // the pad's own frames lay strokes drawn on it as ever, without waiting
+                if let Some(canvas) = st.canvas.as_mut() {
+                    canvas.pace(false);
+                }
                 // (a table to the screen's colours was made by the canvas that showed)
                 st.display_lut = None;
                 self.shared.frame(st);
@@ -1689,6 +1703,9 @@ pub(crate) struct PadSync {
     /// The pad is drawn again in place even where it could be on its second picture, as it was
     /// before it had one: for tests comparing the two.
     pub(crate) in_place: bool,
+    /// The pad's second picture is laid as a frame lays a stroke, unpaced, as it was: for tests
+    /// comparing the two (see [`CanvasSession::draw_again_beside`]).
+    pub(crate) unpaced: bool,
 }
 
 #[cfg(test)]
