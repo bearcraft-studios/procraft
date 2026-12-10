@@ -77,6 +77,89 @@ fn paint_undo_redo() {
     assert_eq!(pixel(&canvas.read_composite(&gpu).unwrap(), 64, 32, 32), [0, 0, 0, 255]);
 }
 
+/// Queue snapshots of a red stroke on white before reading them, so a CPU wait between frames
+/// cannot hide the flicker. Transparent regions reveal the dark surround grid in the displayed row.
+#[test]
+fn painting_frames_keep_the_rest_of_the_canvas_visible() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    if gpu.device.limits().max_texture_dimension_2d < 2880 {
+        return;
+    }
+    let size = (1440, 960);
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let (target, view) = window_target(&gpu, size, format);
+    let mut doc = Document::new(2880, 1920);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    let to_screen = View::centred(Vec2::new(1440.0, 960.0), 0.5, 0.0, size).unwrap().to_screen();
+    let frames = 48;
+    let row = (2880_u64 * 4).next_multiple_of(512); // D3D12 texture placement alignment
+    let shots = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("painting frames"),
+        size: frames * 2 * row,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let red = StrokeStyle::new(StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0);
+    let layer = doc.current();
+    canvas.begin_stroke(layer, red);
+    for frame in 0..frames {
+        if frame == frames / 2 {
+            canvas.end_stroke();
+            canvas.begin_dual_stroke(
+                layer,
+                StrokeStyle { color: red.color, ..long_wet_style() },
+                procraft_gpu::SecondStroke { style: red, mode: 0, threshold: -1.0, classic: false },
+            );
+        }
+        let stamps: Vec<_> =
+            (0..6).map(|n| dot(Vec2::new(250.0 + (frame * 6 + n) as f32 * 8.0, 960.0), 75.0)).collect();
+        if frame >= frames / 2 {
+            canvas.add_second_stamps(&stamps);
+        }
+        canvas.add_stamps(&stamps);
+        if frame + 1 == frames {
+            canvas.end_stroke();
+        }
+        let mut shown = shown_on(&view, format, size, to_screen, None);
+        shown.grid = Some(SurroundGrid { spacing: 24.0, width: 1.0, color: [0.3; 3], ..Default::default() });
+        shown.backdrop =
+            Some(Backdrop { regions: &[[0., 0., 90., 900., 12., 1.]], windows: &[], sigma: 24., window_sigma: 4. });
+        canvas.render(&gpu, &mut doc, Some(shown));
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        for (index, texture) in [canvas.composite_texture(), &target].into_iter().enumerate() {
+            let mut source = texture.as_image_copy();
+            source.origin.y = texture.height() / 2;
+            encoder.copy_texture_to_buffer(
+                source,
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &shots,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: (2 * frame + index as u64) * row,
+                        ..Default::default()
+                    },
+                },
+                wgpu::Extent3d { width: texture.width(), height: 1, depth_or_array_layers: 1 },
+            );
+        }
+        gpu.queue.submit([encoder.finish()]);
+    }
+    shots.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    gpu.wait().unwrap();
+    let bytes = shots.slice(..).get_mapped_range().unwrap();
+    for (index, shot) in bytes.chunks_exact(row as usize).enumerate() {
+        let composite = index % 2 == 0;
+        let (width, red_channel) = if composite { (2880, 0) } else { (1440, 2) };
+        let pixels = &shot[..4 * width];
+        // Skip the antialiased edges and the frosted panel on the left.
+        for (x, p) in pixels.as_chunks::<4>().0.iter().enumerate().take(width - 2).skip(100) {
+            assert!(p[red_channel] >= 253 && p[3] >= 253, "frame {}, composite {composite}, x {x}: {p:?}", index / 2);
+        }
+        let painted_x = if composite { 250 } else { 125 };
+        assert!(pixels[4 * painted_x + 1] < 10, "first stamp missing in row {index}");
+    }
+}
+
 #[test]
 fn steps_run_together_over_one_another_undo_and_redo_whole() {
     let Some(gpu) = gpu() else { return };

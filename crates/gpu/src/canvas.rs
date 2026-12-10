@@ -2053,7 +2053,7 @@ impl LayerUniform {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct DisplayUniform {
     m0: [f32; 4],
     m1: [f32; 4],
@@ -4183,6 +4183,10 @@ pub struct Canvas {
     height: u32,
     pipelines: std::sync::Arc<Pipelines>,
     screen: ScreenPipelines,
+    /// Adreno on D3D12 can show the surround through an opaque canvas when the display quad
+    /// shares the painting passes' changing uniform buffer.
+    separate_display_uniform: bool,
+    display_params: Option<(DisplayUniform, wgpu::BindGroup)>,
     layers: HashMap<LayerId, LayerGpu>,
     stroke: wgpu::Texture,
     stroke_view: wgpu::TextureView,
@@ -4913,6 +4917,11 @@ impl Canvas {
             height,
             pipelines,
             screen: ScreenPipelines::default(),
+            separate_display_uniform: {
+                let info = gpu.adapter.get_info();
+                info.backend == wgpu::Backend::Dx12 && info.name.to_ascii_lowercase().contains("adreno")
+            },
+            display_params: None,
             layers: HashMap::new(),
             stroke: stroke_texture,
             stroke_view,
@@ -14871,7 +14880,25 @@ impl Canvas {
             (target.format, target.lut.is_some()),
             average,
         );
-        let offset = uniforms.push(&display_uniform);
+        let (display_bind, offset) = if self.separate_display_uniform {
+            // Painting leaves the view unchanged. Reuse its immutable constants until the
+            // view or colour settings change, then let queued frames keep their original buffer.
+            self.display_params.take_if(|(previous, _)| *previous != display_uniform);
+            let (_, bind) = self.display_params.get_or_insert_with(|| {
+                let mut slot = UniformData::default();
+                slot.push(&display_uniform);
+                let buffer = buffer_init(device, "canvas display parameters", &slot.data, wgpu::BufferUsages::UNIFORM);
+                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("canvas display parameters"),
+                    layout: &self.pipelines.uniform_layout,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+                });
+                (display_uniform, bind)
+            });
+            (&*bind, 0)
+        } else {
+            (&self.uniform_bind, uniforms.push(&display_uniform))
+        };
         let surround = target.surround.map(|c| if srgb { srgb_to_linear(c) } else { c });
         let clear =
             wgpu::Color { r: f64::from(surround[0]), g: f64::from(surround[1]), b: f64::from(surround[2]), a: 1.0 };
@@ -14934,7 +14961,7 @@ impl Canvas {
             None => (&self.display_bind, &self.crisp_bind),
         };
         pass.set_bind_group(0, if crisp { crisp_bind } else { smooth_bind }, &[]);
-        pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+        pass.set_bind_group(1, display_bind, &[offset]);
         if let Some(lut) = target.lut {
             pass.set_bind_group(2, &lut.bind, &[]);
         }
