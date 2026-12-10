@@ -1097,7 +1097,7 @@ final class CanvasModel {
                     self.addBrushesRead()
                     self.tellEngine(reading)
                 } else {
-                    self.showNotice("This file has no brushes in it.", warning: true)
+                    self.showNotice(reading.notice() ?? "This file has no brushes in it.", warning: true)
                 }
             }
         }

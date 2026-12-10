@@ -2356,6 +2356,20 @@ pub(crate) fn read_all(dir: &Path) -> Vec<Manifest> {
     kept
 }
 
+/// Whether a version of plugin `id` is kept in `dir`, whether it holds up or not (one written by
+/// another build of the app may not, for this one). A plugin removed has none: its folder goes
+/// whole ([`forget`]).
+pub(crate) fn has_version(dir: &Path, id: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir.join(id)) else { return false };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        // what is kept beside its versions isn't one
+        let beside = |n: &str| n == CHOSEN || n == KEPT || n == LOOKS || crate::plugin_v2::KEPT_BESIDE.contains(&n);
+        name.to_str().is_some_and(|n| valid_version(n) && !beside(n))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use procraft_engine::zip::ZipWriter;

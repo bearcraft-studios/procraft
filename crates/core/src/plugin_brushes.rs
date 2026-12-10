@@ -2272,6 +2272,73 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The brush engine plugin for brushes shared as QR code pictures, as the app comes with it: a
+    /// picture of a Double brush's code comes in drawn by the plugin, its body in the brush's own
+    /// colour (white) over an outline in the current one (black), where the app's own reading of it
+    /// paints one plain colour.
+    #[test]
+    fn a_qr_code_brush_draws_through_the_bundled_plugin() {
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let s = crate::CanvasSession::new(200, 120);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (200, 120);
+            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+        }
+        let dir = std::env::temp_dir().join(format!("procraft-qr-brushes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "ibis-brushes").unwrap().1;
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "ibisPaint brushes").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        s.use_plugins(Arc::clone(&plugins));
+        // a Double brush users shared ("Tears", 11.2.0): its body white
+        let code = procraft_engine::base64::decode("SVBCWgABrnhjZGBiYmBgVGBgYgDRliDs8ICBwfEDA4P9di5bEHZgYGAAYRCwC6l6aN/AwLBCQUAWRIMAjIYBdD42sN/qoYe9OJctLj12M2fOAlICSx8qSe5Vr7c7kP5L09R+30+wmD+D48qH0az8qkeSP94u8WTgurDwwu6LEy9sv9gN0vv///9su1a5HbY+Z846LMBqPaYZaMBuStVDZP7///9uAAA=").unwrap();
+        let q = qrcode::QrCode::with_error_correction_level(&code, qrcode::EcLevel::M).unwrap();
+        let (scale, margin) = (4, 16);
+        let side = q.width() * scale + 2 * margin;
+        let mut grey = vec![255_u8; side * side];
+        for y in 0..q.width() * scale {
+            for x in 0..q.width() * scale {
+                if q[(x / scale, y / scale)] == qrcode::Color::Dark {
+                    grey[(margin + y) * side + margin + x] = 0;
+                }
+            }
+        }
+        let png = crate::brush_files::sized_gray_png(side as u32, side as u32, &grey);
+        let read = crate::read_brushes(png, Some("tears.png".to_owned())).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+        assert!(s.select_brush(set, 0));
+        s.wait_for_look();
+        let layer = s.add_layer();
+        s.set_color(0.0, 0.0, 0.0);
+        let at = |x: f32| crate::PenSample {
+            x,
+            y: 60.0,
+            pressure: 1.0,
+            tilt: 0.0,
+            orientation: 0.0,
+            time_ms: f64::from(x) * 2.0,
+            roll: 0.0,
+        };
+        s.stroke_begin(crate::PointerKind::Stylus, vec![at(20.0)]);
+        s.stroke_add((21..=180).map(|x| at(x as f32)).collect());
+        s.stroke_end(vec![]);
+        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let pixel = |x: usize, y: usize| &px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4];
+        // down the middle of the stroke: black outline, then the white body, then black again
+        let column: Vec<&[u8]> = (0..120).map(|y| pixel(100, y)).filter(|p| p[3] > 200).collect();
+        assert!(column.len() > 4, "the stroke laid ink: {} pixels", column.len());
+        let (first, middle) = (column[0], pixel(100, 60));
+        assert!(first[0] < 60, "its edge the current colour: {first:?}");
+        assert!(middle[0] > 200 && middle[3] > 200, "its body the brush's own white: {middle:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A Krita colour smudge brush moves the paint it goes over: dragged from red into the clear, it
     /// lays the red where there was nothing, whatever the colour; within a selection, only inside it.
     #[test]
@@ -3118,6 +3185,7 @@ pub(crate) mod tests {
             name: "Pens".to_owned(),
             brushes: vec![named("N"), named("Other")],
             file: Some(("Pens.pens".to_owned(), BrushFileBytes::Memory(bytes.into()))),
+            note: None,
         }
     }
 

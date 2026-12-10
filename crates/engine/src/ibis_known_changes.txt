@@ -1,0 +1,163 @@
+# What each export of the known series changed from the one before it (the IbisBrush fields,
+# sorted; - for none), by the export's tag: for ibis.rs's known exports test, with IBIS_KNOWN set.
+k02-startthick198 start_thickness
+k03-endthick end_thickness
+k04-startopa start_opacity
+k05-endopa end_opacity
+k06-startdur durations
+k07-enddur durations
+k08-forcefadeend switches
+k09-blurdegree blur_degree
+k10-startblur blur
+k11-midblur blur
+k12-endblur blur
+k13-jitterblur jitter_blur
+k14-customforcefade switches_b
+k15-forcefade switches_b
+k16-startlength -
+k17-endlength fade_lengths
+k16b-startlength fade_lengths
+k18-fadeshape switches_b
+k19-patternopa pattern_opacity
+k20-opasat switches
+k21-decopa switches_b
+k22-followrot switches
+k23-aspect aspect
+k24-antialias min_thickness switches
+k25-dot dot
+k26-addopa switches
+k27-constopa switches
+k28-spacing3px switches
+k29-bindellipse switches
+k30-billboard switches
+k31-fixedthick switches
+k32-arrayperspective switches
+k33-maxspacing30 switches
+k35-msaa-v11 switches_b
+k34-msaa-off switches switches_b
+k36-jitpos jitter
+k37-jitposvert switches_b
+k38-jitthick jitter
+k39-jitopa jitter
+k40-jitspacing jitter
+k41-jitangle jitter
+k42-jitcolor-endpoint switches
+k43-jitcolor-stroke switches
+k44-jithue colour_jitter
+k45-jitsat colour_jitter
+k46-jitbright colour_jitter
+k47-scatter switches
+k48-colorperparticle -
+k49-absparticle particles switches
+k50-particlesize particles
+k51-particledensity particles
+k52-particledev particles
+k53-anglecenter switches
+k54-jitthickparticle switches_b
+k55-jitcolor-pattern switches
+k56-colorperparticle switches
+k57-separatestroke switches
+k58-separatestroke-again switches
+k59-texopa texture_opacity
+k60-texlower texture_lower_limit
+k61-texabs switches
+k62-texscale texture_scale
+k63-texangle texture_angle
+k64-texmoving texture_moving
+k65-texaa switches
+k66-texinvert switches
+k67-type-water kind
+k68-colormix water
+k69-wetness water
+k70-dragging water
+k71-lighterwater switches_b
+k72-type-double kind
+k73-selectshadowcolor switches
+k74-fillcurrent switches_b
+k75-absshadow colour shadow switches
+k76-shadowsize shadow
+k77-shadowangle shadow
+k78-shadowdist shadow
+k79-texshadow switches
+k80-shadowopa shadow switches
+k75-absshadow shadow switches
+k76-shadowsize shadow
+k77-shadowangle shadow
+k78-shadowdist shadow
+k79-texshadow switches
+k81-speedthick speed_thickness
+k82-speedopa speed_opacity
+k83-speedblur speed_blur
+k85-presopa pressure_thickness
+k86-presblur pressure_blur
+k87-curvethick-on switches_b
+k85b-presopa pressure_opacity
+k88-curvethick-point curves switches_b
+k89-curveopa-on curves
+k88-curvethick-point curves
+k90-curveopa-point curves
+k91-minthick min_thickness thickness
+k92-maxthick max_thickness
+k93-vectorlayer switches_b
+k94-noprediction switches_b
+k95-nosave -
+b03-colorburn blend
+b02-darken blend
+b04-multiply blend
+b05-linearburn blend
+b06-darkercolor blend
+b07-lighten blend
+b08-screen blend
+b09-colordodge blend
+b10-lineardodge blend
+b11-add -
+b12-lightercolor blend
+b00-normal blend
+b10b-lineardodge blend
+b08b-screen blend
+b11b-add blend
+b13-overlay blend
+b14-vividlight blend
+b15-linearlight blend
+b16-pinlight blend
+b17-hardmix blend
+b18-difference blend
+b19-exclusion blend
+b20-subtract blend
+b21-divide blend
+b22-hue blend
+b23-saturation blend
+b24-color blend
+b25-luminosity blend
+b26-opacity blend
+b27-flat blend
+b28-eraser blend
+b29-behindstroke blend
+b30-behindpattern blend
+b31-chain blend
+b00b-normal blend
+k96-customstab switches_b
+k97-stabconstant stabilizer
+k98-stabfast stabilizer
+k99-stablegacy switches_b
+k100-stablegacystrength stabilizer
+k101-stabafter switches_b
+k102-stabafterstrength stabilizer
+k103-stabrealtime switches_b
+k104-stabconstant2 stabilizer
+k105-opacity opacity
+k106-thickness thickness
+s01-reset aspect blur blur_degree colour colour_jitter curves dot durations end_opacity end_thickness fade_lengths jitter jitter_blur kind max_thickness min_thickness opacity particles pattern_opacity pressure_blur pressure_opacity pressure_thickness shadow speed_blur speed_opacity speed_thickness stabilizer start_opacity start_thickness switches switches_b texture_angle texture_lower_limit texture_moving texture_opacity texture_scale thickness water
+st02-brush end_thickness start_thickness thickness
+st03-brush end_opacity end_thickness opacity start_opacity start_thickness
+st04-brush durations end_opacity end_thickness opacity start_opacity start_thickness
+st05-brush durations end_thickness speed_opacity start_thickness
+st06-brush speed_opacity switches
+st07a-brush switches
+st07-brush kind
+st07a-brush kind
+st07-brush kind
+st08-brush kind water
+st09-brush water
+st10-brush water
+st11-brush water

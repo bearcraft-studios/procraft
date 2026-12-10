@@ -1313,7 +1313,8 @@ impl Plugins {
     /// imported, but off, and from then on like any other plugin. One the store holds older takes
     /// the newer file, as an import of it would, keeping what was set, and so does one of the same
     /// version kept from another file (an earlier build's). It is written down that each was added,
-    /// before it is, so one removed since stays removed.
+    /// before it is, so one removed since stays removed; one whose kept folder is there but doesn't
+    /// hold up for this build (another build's) is taken again.
     pub(crate) fn add_bundled(&self, files: &[(&str, &[u8])]) {
         let Some(store) = &self.store else { return };
         // each to take in, and whether it is new
@@ -1335,9 +1336,16 @@ impl Plugins {
                     // one imported before the app came with it goes on as it was
                     added.push(Added { id: manifest.id.clone(), off: kept.is_none() });
                 }
+                // a version kept that doesn't hold up (as one another build of the app wrote may
+                // not, for this one) wasn't removed: taken again, what is kept beside it and what
+                // was noted of it staying as they are
+                let unread = kept.is_none() && noted && plugin_file::has_version(store, &manifest.id);
+                if unread {
+                    log::warn!("{name}, which comes with the app, is taken again: what was kept of it doesn't hold up");
+                }
                 let take = match kept {
-                    // removed since it was added
-                    None => !noted,
+                    // removed since it was added, unless something of it is still kept
+                    None => !noted || unread,
                     // taken again if this one is newer; or, of the same version, if what is kept is
                     // another file than this (an earlier build of the app came with another file
                     // under that version): otherwise it would count as from outside the app, held
@@ -1348,7 +1356,8 @@ impl Plugins {
                     }
                 };
                 if take {
-                    taking.push((*name, *bytes, manifest.id, kept.is_none()));
+                    // (one taken again that can't be stays noted: the next start tries again)
+                    taking.push((*name, *bytes, manifest.id, kept.is_none() && !unread));
                 }
             }
             if added != list.added {
@@ -7074,9 +7083,9 @@ mod tests {
                 assert!(same_value(&got, value), "{id} off: {now}: {got}, not {value}");
             }
         }
-        // fourteen in all, each off as the app comes
+        // fifteen in all, each off as the app comes
         let plugins = app_at(&dir);
-        assert_eq!(plugins.plugins().len(), 14);
+        assert_eq!(plugins.plugins().len(), 15);
         assert!(plugins.plugins().iter().all(|p| !p.on));
         let _ = std::fs::remove_dir_all(&dir);
     }

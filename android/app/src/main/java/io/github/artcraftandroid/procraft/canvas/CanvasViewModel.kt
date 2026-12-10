@@ -7446,10 +7446,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             // ours are told by the names in the zip; another app's file is read to see that it holds any
             val ours = withContext(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.zipFileKind(file.path) } ==
                 io.github.artcraftandroid.procraft.core.ZipKind.Brushes
-            val any = ours || readBrushesFile(file, name)?.also { it.destroy() } != null
+            // what the core says of a file it read none in (a picture without codes it could read)
+            var said: String? = null
+            val any = ours || io.github.artcraftandroid.procraft.core.BrushFileReading().let { reading ->
+                try {
+                    (readBrushesFile(file, name, reading)?.also { it.destroy() } != null).also { said = reading.notice() }
+                } finally {
+                    reading.destroy()
+                }
+            }
             if (importCancelled) return
             if (!any) {
-                message = "This file has no brushes in it."
+                message = said ?: "This file has no brushes in it."
                 return
             }
             val kept = withContext(Dispatchers.IO) {
@@ -7469,7 +7477,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 return
             }
             if (read == null) {
-                message = "This file has no brushes in it."
+                message = reading.notice() ?: "This file has no brushes in it."
                 return
             }
             // plugins' brush engines make theirs of the file here too, off the main thread, with what an

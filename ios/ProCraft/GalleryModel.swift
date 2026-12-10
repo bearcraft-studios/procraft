@@ -834,7 +834,7 @@ final class GalleryModel {
             let reading = BrushFileReading()
             follow(reading, name: name)
             guard readBrushesFile(path: copy.path, fileName: name, reading: reading) != nil else {
-                return .failed("This file has no brushes in it.")
+                return .failed(reading.notice() ?? "This file has no brushes in it.")
             }
         }
         let to = Gallery.pendingBrushes.appendingPathComponent("\(UUID().uuidString)-\(name)")

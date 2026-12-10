@@ -275,3 +275,79 @@ fn a_plugin_the_app_comes_with_is_removed_and_replaced_as_any_import() {
     drop(after);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `id`'s kept manifest at `version` in `dir` as another build of the app may write it: with a
+/// control this build doesn't know, so its folder doesn't hold up here.
+fn written_by_a_later_build(dir: &str, id: &str, version: &str) {
+    let folder = PathBuf::from(dir).join(id).join(version);
+    let name =
+        [plugin_file::MANIFEST, crate::plugin_v2::MANIFEST].into_iter().find(|n| folder.join(n).is_file()).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(folder.join(name)).unwrap()).unwrap();
+    let later = json!({ "key": "later", "type": "a-later-kind", "label": "Later" });
+    match manifest.get_mut("controls").and_then(Value::as_array_mut) {
+        Some(controls) => controls.push(later),
+        None => manifest["controls"] = json!([later]),
+    }
+    std::fs::write(folder.join(name), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+}
+
+#[test]
+fn a_plugin_the_app_comes_with_whose_kept_folder_doesnt_hold_up_is_taken_again_keeping_what_is_kept_beside_it() {
+    let dir = store("unread");
+    let names = ["krita-brushes", "storage-folder", "tweening"];
+    let plugins = Plugins::with_bundled(dir.clone());
+    let kept: Vec<(String, String)> = names
+        .iter()
+        .map(|name| {
+            let id = bundled_id(name);
+            let version = card(&plugins, &id).unwrap().version;
+            (id, version)
+        })
+        .collect();
+    drop(plugins);
+    let added = std::fs::read(PathBuf::from(&dir).join("added")).unwrap();
+    for (id, version) in &kept {
+        written_by_a_later_build(&dir, id, version);
+        // what a plugin keeps beside its versions
+        let data = PathBuf::from(&dir).join(id).join(crate::plugin_v2::DATA);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("mine.txt"), b"kept").unwrap();
+        assert!(plugin_file::read_all(Path::new(&dir)).iter().all(|m| &m.id != id), "{id} still holds up");
+    }
+    // the next start: each taken again from the file the app comes with, not counted as removed
+    let next = Plugins::with_bundled(dir.clone());
+    for (id, version) in &kept {
+        let shown = card(&next, id).unwrap_or_else(|| panic!("{id} is gone: taken for removed"));
+        assert_eq!(&shown.version, version, "{id}");
+        assert_eq!(shown.problem, None, "{id}");
+        assert!(!v2::community(&next.listed(), id), "{id} isn't the app's own again");
+        let data = PathBuf::from(&dir).join(id).join(crate::plugin_v2::DATA).join("mine.txt");
+        assert_eq!(std::fs::read(data).unwrap(), b"kept", "{id}: what it kept went");
+    }
+    assert_eq!(std::fs::read(PathBuf::from(&dir).join("added")).unwrap(), added, "what was noted of them changed");
+    drop(next);
+    // and it holds up from then on
+    let holding: Vec<String> = plugin_file::read_all(Path::new(&dir)).into_iter().map(|m| m.id).collect();
+    for (id, _) in &kept {
+        assert!(holding.contains(id), "{id} doesn't hold up after it was taken again");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_plugin_the_app_comes_with_that_was_removed_stays_removed_with_something_left_beside_its_versions() {
+    let dir = store("removed-beside");
+    let plugins = Plugins::with_bundled(dir.clone());
+    let id = bundled_id("storage-folder");
+    assert!(plugins.remove(id.clone()).is_some());
+    drop(plugins);
+    // something written beside where its versions were (a plugin's own data), but no version
+    let data = PathBuf::from(&dir).join(&id).join(crate::plugin_v2::DATA);
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("mine.txt"), b"kept").unwrap();
+    assert!(!plugin_file::has_version(Path::new(&dir), &id));
+    let next = Plugins::with_bundled(dir.clone());
+    assert!(card(&next, &id).is_none(), "the app put back one someone removed");
+    drop(next);
+    let _ = std::fs::remove_dir_all(&dir);
+}

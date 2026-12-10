@@ -509,8 +509,9 @@ impl Library {
                         }
                         if let Some(brushes) = read_brushes_from(&file.path, Some(file.name.clone()), reading) {
                             read.push(engines.make_following(brushes, reading));
-                            notices.extend(reading.notice().map(|text| (reading.notice_title(), text)));
                         }
+                        // what came of it, or why none came (a picture without codes read)
+                        notices.extend(reading.notice().map(|text| (reading.notice_title(), text)));
                         if file.taken && !reading.cancelled() {
                             let _ = std::fs::remove_file(&file.path);
                         }

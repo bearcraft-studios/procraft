@@ -146,7 +146,7 @@ fn every_plugin_the_app_comes_with_on_answers_the_same_with_a_version_2_plugin_b
     // every card still on, nothing stopped, the version 1 ones as version 1
     for name in &names {
         let shown = card(&plugins, &bundled_id(name));
-        let moved = crate::plugin_migrate_tests::MOVED.iter().any(|(n, _)| n == name);
+        let moved = crate::plugin_migrate_tests::runs_as_v2(name);
         assert!(shown.on && shown.problem.is_none() && shown.api == u32::from(moved), "{name}: {:?}", shown.problem);
     }
     assert_eq!(plugins.hooks().take_stopped(), []);
@@ -160,12 +160,13 @@ fn one_panel_shows_at_a_time_whichever_version_its_plugin_is() {
     let plugins = all_with_example(&dir);
     let session = crate::tests::session(64, 64).unwrap_or_else(|| crate::CanvasSession::new(64, 64));
     session.use_plugins(Arc::clone(&plugins));
-    // a version 1 plugin's panel (the first action of the app's plugins that opens one)
+    // a version 1 plugin's panel (the first action of the app's version 1 plugins that opens one)
+    let v2: Vec<String> = plugins.plugins().iter().filter(|p| p.api > 0).map(|p| format!("{}.", p.id)).collect();
     let v1_panel = PluginPlace::Card;
     let opener = [v1_panel, PluginPlace::Canvas, PluginPlace::Layer, PluginPlace::Layers]
         .into_iter()
         .flat_map(|p| plugins.actions_in(p))
-        .filter(|a| !a.key.starts_with(EXAMPLE))
+        .filter(|a| !a.key.starts_with(EXAMPLE) && !v2.iter().any(|id| a.key.starts_with(id.as_str())))
         .find(|a| {
             plugins.run_action(a.key.clone(), Arc::clone(&session));
             let opened = plugins.panel().is_some();

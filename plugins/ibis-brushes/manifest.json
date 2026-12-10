@@ -1,0 +1,32 @@
+{
+  "id": "io.github.artcraftandroid.ibis-brushes",
+  "name": "ibisPaint brushes",
+  "version": "1.0.0",
+  "minAppVersion": "0.0.8",
+  "api": 1,
+  "apps": {
+    "procraft": "0.0.8",
+    "tooncraft": "0.0.1"
+  },
+  "author": "ProCraft",
+  "repo": "artcraft-android/procraft",
+  "description": "ibisPaint brushes from pictures of their QR codes, drawn as that app draws them: timed ends, pressure and speed, jitter and particles, Double and Watercolor brushes, with a brush studio of their own.",
+  "actions": [
+    {
+      "key": "studio",
+      "label": "ibisPaint brush studio"
+    }
+  ],
+  "brush_engines": [
+    {
+      "key": "ibis",
+      "label": "ibisPaint brushes",
+      "accepts": [
+        "png",
+        "jpg",
+        "jpeg"
+      ],
+      "studio": "studio"
+    }
+  ]
+}

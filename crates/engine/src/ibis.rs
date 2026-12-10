@@ -8,8 +8,8 @@
 //! the MD5 of their pixels, one white pixel's for none. Later versions of the app add to the end,
 //! which is read as far as it goes.
 //!
-//! What each number is was worked out from brushes users shared, the names and defaults from the
-//! app's own manual; where the samples leave room for doubt the field says so.
+//! What each number is was pinned down by exporting brushes with one setting changed at a time and
+//! reading which number moved.
 
 use crate::geom::Vec2;
 
@@ -30,7 +30,7 @@ pub struct IbisBrush {
     pub thickness: f32,
     pub min_thickness: f32,
     pub max_thickness: f32,
-    /// Its opacity, 0 to 1.
+    /// Its opacity (the slider's), 0 to 1.
     pub opacity: f32,
     /// Its thickness at a stroke's start and end, as a share of its thickness (0 to 2: 1 as it
     /// is, 0 down to nothing).
@@ -43,33 +43,45 @@ pub struct IbisBrush {
     pub angle: f32,
     /// The space between stamps, as a share of the thickness.
     pub spacing: f32,
-    /// Each stamp's opacity, as a share of the brush's (its pattern opacity; likely).
+    /// Each stamp's opacity, as a share of the brush's (its pattern opacity, 0 to 1).
     pub pattern_opacity: f32,
-    /// Its on/off settings, a bit each; which bit is which the shared brushes don't tell.
+    /// Its on/off settings, a bit each, in two words.
     pub switches: u32,
-    /// How far pen pressure sets its thickness and its opacity (-2 to 2; likely: brushes named
-    /// for pen pressure have the thickness's, copies of the app's dip pen the opacity's).
+    pub switches_b: u32,
+    /// How far pen pressure sets its thickness and its opacity (-2 to 2).
     pub pressure_thickness: f32,
     pub pressure_opacity: f32,
-    /// How far speed sets its thickness (below 0 thinner when faster; a guess: most brushes
-    /// made for line art have it below 0), its opacity and its blur.
+    /// How far speed sets its thickness (below 0 thinner when faster), its opacity and its blur
+    /// (-2 to 2).
     pub speed_thickness: f32,
     pub speed_opacity: f32,
     pub speed_blur: f32,
-    /// Each stamp's jitter: its position (in thicknesses), thickness, opacity, spacing and angle.
-    /// The position's is likely (brushes named "scattered" and "star" have most); the rest guesses.
+    /// How far pen pressure blurs it (-2 to 2).
+    pub pressure_blur: f32,
+    /// Each stamp's jitter: its position, thickness, opacity, spacing and angle (0 to 1 each).
     pub jitter: [f32; 5],
-    /// Each stamp's colour jitter: hue, saturation, brightness (a guess).
+    /// Each stamp's colour jitter: hue and saturation (0 to 1) and brightness (-1 to 1).
     pub colour_jitter: [f32; 3],
+    /// How blurred it is at a stroke's start, in its middle and at its end (0 to 1), how far its
+    /// blur shape blurs, and how much that jitters (0 to 1 each).
+    pub blur: [f32; 3],
+    pub blur_degree: f32,
+    pub jitter_blur: f32,
     /// Scattered particles: their size (a share of the thickness), how many, and how far they lean
     /// in or out (-1 to 1).
     pub particles: [f32; 3],
-    /// The water type's colour mix, wetness and dragging (a guess).
+    /// The water type's colour mix, wetness and dragging (0 to 1).
     pub water: [f32; 3],
     /// Its blend mode, by the app's number (0 normal).
     pub blend: u16,
     /// A colour it keeps (red, green, blue, alpha): the double type's second colour.
     pub colour: [u8; 4],
+    /// The double type's shadow: its size (a share of the thickness, or pixels when absolute), its
+    /// angle (degrees) and its distance.
+    pub shadow: [f32; 3],
+    /// Its stamp's aspect (-1 to 1) and dot (0 to 1).
+    pub aspect: f32,
+    pub dot: f32,
     /// The MD5 of its pattern's pixels; none for the base brush's own.
     pub pattern: Option<[u8; 16]>,
     /// The MD5 of its texture's pixels (likely); none for no texture.
@@ -79,9 +91,21 @@ pub struct IbisBrush {
     /// The texture's scale (1 the picture's own size) and angle (degrees).
     pub texture_scale: f32,
     pub texture_angle: f32,
+    /// The texture's opacity, how far it moves with the stroke (0 to 1 each) and its lower limit
+    /// (0 to 0.5).
+    pub texture_opacity: f32,
+    pub texture_moving: f32,
+    pub texture_lower_limit: f32,
     /// Curves newer versions keep (from 14.0, two: likely pressure's on the thickness and on the
     /// opacity), each from (0, 0) to (1, 1) as they leave them.
     pub curves: Vec<Vec<Vec2>>,
+    /// From 14.1: how long its start and its end take (1 = 100 %), and its forced fade's start and
+    /// end lengths; 1, 1, 0.4 and 0.4 in older codes.
+    pub durations: [f32; 2],
+    pub fade_lengths: [f32; 2],
+    /// From 14.1: its stabilizer's strengths: after the stroke, real time (constant and fast
+    /// strokes, kept as whole numbers) and the older way's.
+    pub stabilizer: [f32; 4],
 }
 
 /// An ibisPaint brush type.
@@ -296,10 +320,20 @@ fn brush(app_version: u32, body: &[u8]) -> Option<IbisBrush> {
     };
     let id = r.u32()?;
     let base = r.u32()?;
-    let [thickness, max_thickness, start_thickness, end_thickness, start_opacity, end_opacity, angle, spacing, opacity] =
-        r.f32s::<9>()?;
+    let [
+        thickness,
+        max_thickness,
+        start_thickness,
+        end_thickness,
+        start_opacity,
+        end_opacity,
+        angle,
+        spacing,
+        pattern_opacity,
+    ] = r.f32s::<9>()?;
     let switches = r.u32()?;
-    // 24 numbers: pressure, jitter, water, speed, texture, the least thickness
+    // 24 numbers: pressure, jitter, the opacity, colour jitter, water, speed, texture, the least
+    // thickness
     let n = r.f32s::<24>()?;
     let at = |i: usize| n.get(i).copied().unwrap_or(0.0);
     let pattern = r.digest()?;
@@ -307,11 +341,12 @@ fn brush(app_version: u32, body: &[u8]) -> Option<IbisBrush> {
     let name = r.text()?;
     let blend = r.u16()?;
     let colour = r.u32()?.to_be_bytes();
-    let [_, particle_size, particle_count, particle_lean] = r.f32s::<4>()?;
-    let colour_jitter = r.f32s::<3>()?;
+    let [shadow_size, particle_size, particle_count, particle_lean] = r.f32s::<4>()?;
+    let blur = r.f32s::<3>()?;
     let third_picture = r.digest()?;
     // seven numbers and a word of switches more; 16 bytes from 13.0; then the curves, from 14.0
-    r.f32s::<8>()?;
+    let [blur_degree, jitter_blur, shadow_angle, shadow_distance, aspect, dot, texture_lower_limit] = r.f32s::<7>()?;
+    let switches_b = r.u32()?;
     let _ = r.bytes(16);
     let mut curves = Vec::new();
     for _ in 0..2 {
@@ -320,6 +355,12 @@ fn brush(app_version: u32, body: &[u8]) -> Option<IbisBrush> {
             None => break,
         }
     }
+    // then a word, and 14.1's eight numbers: the durations, the stabilizer's strengths (the real
+    // time ones whole numbers) and the forced fade's lengths
+    let late = (curves.len() == 2).then(|| r.u32().and_then(|_| r.array::<32>())).flatten();
+    let word = |i: usize| late.and_then(|l| l.get(4 * i..)?.first_chunk::<4>().copied()).map(u32::from_be_bytes);
+    let number = |i: usize, missing: f32| word(i).map(f32::from_bits).filter(|v| v.is_finite()).unwrap_or(missing);
+    let whole = |i: usize| word(i).map_or(0.0, |n| n as f32);
     Some(IbisBrush {
         app_version,
         kind,
@@ -329,32 +370,46 @@ fn brush(app_version: u32, body: &[u8]) -> Option<IbisBrush> {
         thickness,
         min_thickness: at(23),
         max_thickness,
-        opacity,
+        opacity: at(6),
         start_thickness,
         end_thickness,
         start_opacity,
         end_opacity,
         angle,
         spacing,
-        pattern_opacity: at(6),
+        pattern_opacity,
         switches,
-        pressure_thickness: at(1),
-        pressure_opacity: at(0),
+        switches_b,
+        pressure_thickness: at(0),
+        pressure_opacity: at(1),
         speed_thickness: at(15),
         speed_opacity: at(16),
         speed_blur: at(17),
-        jitter: [at(7), at(8), at(9), at(10), at(11)],
-        colour_jitter,
+        pressure_blur: at(18),
+        jitter: [at(7), at(4), at(3), at(8), at(2)],
+        colour_jitter: [at(9), at(10), at(11)],
+        blur,
+        blur_degree,
+        jitter_blur,
         particles: [particle_size, particle_count, particle_lean],
         water: [at(12), at(13), at(14)],
         blend,
         colour,
+        shadow: [shadow_size, shadow_angle, shadow_distance],
+        aspect,
+        dot,
         pattern,
         texture,
         third_picture,
         texture_scale: at(19),
         texture_angle: at(20),
+        texture_opacity: at(21),
+        texture_moving: at(22),
+        texture_lower_limit,
         curves,
+        durations: [number(0, 1.0), number(1, 1.0)],
+        fade_lengths: [number(5, 0.4), number(6, 0.4)],
+        stabilizer: [number(2, 0.0), whole(3), whole(4), number(7, 0.0)],
     })
 }
 
@@ -540,7 +595,9 @@ mod tests {
         assert!(near(b.start_thickness, 0.21) && near(b.end_thickness, 0.18));
         assert!(near(b.start_opacity, 1.0) && near(b.end_opacity, 1.0));
         assert!(near(b.angle, 229.0) && near(b.spacing, 0.105) && near(b.opacity, 1.0));
-        assert!(near(b.jitter[0], 0.36) && near(b.jitter[1], 0.4));
+        for (j, want) in b.jitter.iter().zip([0.36, 0.36, 0.0, 0.4, 0.6]) {
+            assert!(near(*j, want), "{:?}", b.jitter);
+        }
         assert_eq!(b.switches, 0xa820_1095);
         assert_eq!(b.blend, 0);
         assert_eq!(b.colour, [255; 4]);
@@ -550,9 +607,10 @@ mod tests {
         let b = read(SKETCH_PENCIL);
         assert_eq!(b.app_version, 140002);
         assert_eq!(b.name, "Sketch Pencil");
-        assert!(near(b.thickness, 10.4) && near(b.min_thickness, 0.3) && near(b.opacity, 0.5));
+        assert!(near(b.thickness, 10.4) && near(b.min_thickness, 0.3) && near(b.opacity, 1.0));
+        assert!(near(b.pattern_opacity, 0.5));
         assert!(near(b.start_thickness, 0.36) && near(b.end_thickness, 0.0) && near(b.end_opacity, 0.01));
-        assert!(near(b.pressure_opacity, 0.5));
+        assert!(near(b.pressure_thickness, 0.5) && near(b.pressure_opacity, 0.0));
     }
 
     #[test]
@@ -568,7 +626,8 @@ mod tests {
         let b = read(UNNAMED);
         assert_eq!(b.name, "");
         assert_eq!((b.id, b.base), (10001, 44));
-        assert!(near(b.thickness, 20.0) && near(b.start_opacity, 0.01) && near(b.opacity, 0.6));
+        assert!(near(b.thickness, 20.0) && near(b.start_opacity, 0.01) && near(b.opacity, 1.0));
+        assert!(near(b.pattern_opacity, 0.6) && near(b.pressure_opacity, 1.0));
     }
 
     #[test]
@@ -583,9 +642,9 @@ mod tests {
     }
 
     #[test]
-    fn pressure_speed_and_scatter_come_where_the_brushes_named_for_them_have_them() {
+    fn pressure_speed_and_scatter_come_where_the_app_keeps_them() {
         let manga = read(MANGA_LINEART);
-        assert!(near(manga.pressure_thickness, 1.0) && near(manga.pressure_opacity, 0.0));
+        assert!(near(manga.pressure_thickness, 0.0) && near(manga.pressure_opacity, 1.0));
         assert!(near(manga.speed_thickness, -0.55));
         let flowers = read(FLOWERS);
         assert!(near(flowers.jitter[0], 4.64));
@@ -604,6 +663,304 @@ mod tests {
         assert!(near(b.texture_scale, 0.74) && near(b.texture_angle, 360.0));
         let b = read(SLICED_LINEART);
         assert!(b.pattern.is_some() && b.texture.is_some() && b.third_picture.is_some());
+        // blurred at its ends and in its middle (a blur shape the third picture)
+        assert!(near(b.blur[0], 0.16) && near(b.blur[1], 0.47) && near(b.blur[2], 0.3));
+        assert_eq!(b.colour_jitter, [0.0; 3]);
+    }
+
+    /// The unpacked data of a code as version 14.1.0 writes one, built from what exports with one
+    /// control changed at a time showed: `fixed` sets numbers of the fixed part by their offset in
+    /// the unpacked data (the rest as a fresh copy of a brush has them), `tail` the seven numbers
+    /// after the name and colour (the shadow's size; the particles' size, density and deviation;
+    /// the blur at the start, in the middle and at the end).
+    fn known(kind: u16, fixed: &[(usize, f32)], tail: [f32; 7]) -> Vec<u8> {
+        let mut d = vec![0_u8; 0xc4];
+        let put = |d: &mut Vec<u8>, at: usize, b: &[u8]| d[at..at + b.len()].copy_from_slice(b);
+        put(&mut d, 0x08, &2_u16.to_be_bytes());
+        put(&mut d, 0x0a, &kind.to_be_bytes());
+        put(&mut d, 0x0c, &10000_u32.to_be_bytes());
+        put(&mut d, 0x10, &1_u32.to_be_bytes());
+        let fresh =
+            [(0x14, 3.0), (0x18, 30.0), (0x24, 1.0), (0x28, 1.0), (0x30, 0.1), (0x34, 1.0), (0x3c, 1.0), (0x54, 1.0)];
+        for &(at, v) in fresh.iter().chain(&[(0x88, 1.0), (0x98, 0.3)]).chain(fixed) {
+            put(&mut d, at, &f32::to_be_bytes(v));
+        }
+        put(&mut d, 0x38, &0xa820_021d_u32.to_be_bytes());
+        let none = [&16_u32.to_be_bytes()[..], &NO_PICTURE].concat();
+        put(&mut d, 0x9c, &none);
+        put(&mut d, 0xb0, &none);
+        let f32s = |v: &[f32]| v.iter().flat_map(|f| f.to_be_bytes()).collect::<Vec<u8>>();
+        // no name of its own, blend 0, white
+        d.extend_from_slice(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+        d.extend(f32s(&tail));
+        d.extend_from_slice(&none);
+        d.extend(f32s(&[0.0; 7]));
+        d.extend_from_slice(&0x200_u32.to_be_bytes());
+        d.extend(f32s(&[0.0, 0.0, 0.0, 0.689]));
+        for _ in 0..2 {
+            d.extend_from_slice(&2_u32.to_be_bytes());
+            d.extend(f32s(&[0.0, 1.0, 1.0, 0.0]));
+        }
+        d.extend_from_slice(&[0; 4]);
+        d.extend(f32s(&[1.0, 1.0, 0.0, 0.0, 0.0, 0.4, 0.4, 0.0]));
+        let length = d.len() as i32 - 8;
+        put(&mut d, 0, &BRUSH_CHUNK.to_be_bytes());
+        put(&mut d, 4, &length.to_be_bytes());
+        d.extend_from_slice(&(-(length + 8)).to_be_bytes());
+        d
+    }
+
+    /// `known`'s data as a code.
+    fn packed(data: &[u8]) -> Vec<u8> {
+        [&MAGIC[..], &140100_u32.to_be_bytes(), &miniz_oxide::deflate::compress_to_vec(data, 6)].concat()
+    }
+
+    /// A fresh copy's numbers after its name.
+    const FRESH_TAIL: [f32; 7] = [0.5, 0.05, 5.0, 0.0, 0.0, 0.0, 0.0];
+
+    #[test]
+    fn a_code_of_known_settings_reads_each_as_the_app_set_it() {
+        // every control moved, as in the last export of the series: a double brush 5 px thick
+        let data = known(
+            2,
+            &[
+                (0x14, 5.0),
+                (0x18, 1035.0),
+                (0x1c, 1.98),
+                (0x20, 1.98),
+                (0x24, 1.98),
+                (0x28, 1.98),
+                (0x34, 0.41),
+                (0x3c, -1.53),
+                (0x40, 0.8),
+                (0x44, 0.6),
+                (0x48, 0.41),
+                (0x4c, 0.31),
+                (0x54, 0.5),
+                (0x58, 0.27),
+                (0x5c, 0.76),
+                (0x60, 0.7),
+                (0x64, 0.41),
+                (0x68, 0.59),
+                (0x6c, 0.31),
+                (0x70, 0.5),
+                (0x74, 0.7),
+                (0x78, -1.15),
+                (0x7c, 1.18),
+                (0x80, 1.57),
+                (0x84, 1.42),
+                (0x88, 0.22),
+                (0x8c, 216.7),
+                (0x90, 0.82),
+                (0x94, 0.7),
+                (0x98, 5.0),
+            ],
+            [58.0, 15.4, 51.0, 0.59, 0.31, 0.5, 0.7],
+        );
+        // read off a picture of its QR code, as the app shares it
+        let (w, h, pixels) = picture_of(&[&[&packed(&data)]], 4.0, 4.0, 255, 0);
+        let read = read_picture(w, h, &pixels);
+        assert_eq!(read.len(), 1);
+        let b = &read[0];
+        let all =
+            |got: &[f32], want: &[f32]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| near(*g, *w));
+        assert_eq!((b.app_version, b.kind, b.id, b.base), (140100, IbisKind::Double, 10000, 1));
+        assert!(all(&[b.thickness, b.max_thickness, b.min_thickness], &[5.0, 1035.0, 5.0]));
+        assert!(all(&[b.start_thickness, b.end_thickness, b.start_opacity, b.end_opacity], &[1.98; 4]));
+        // the slider's opacity and the pattern's
+        assert!(near(b.opacity, 0.5) && near(b.pattern_opacity, 0.41), "{} {}", b.opacity, b.pattern_opacity);
+        assert!(near(b.pressure_thickness, -1.53) && near(b.pressure_opacity, 0.8));
+        // position, thickness, opacity, spacing, angle
+        assert!(all(&b.jitter, &[0.27, 0.31, 0.41, 0.76, 0.6]), "{:?}", b.jitter);
+        assert!(all(&b.colour_jitter, &[0.7, 0.41, 0.59]), "{:?}", b.colour_jitter);
+        assert!(all(&b.blur, &[0.31, 0.5, 0.7]), "{:?}", b.blur);
+        assert!(all(&b.water, &[0.31, 0.5, 0.7]));
+        assert!(all(&[b.speed_thickness, b.speed_opacity, b.speed_blur], &[-1.15, 1.18, 1.57]));
+        assert!(near(b.texture_scale, 0.22) && near(b.texture_angle, 216.7));
+        assert!(all(&b.particles, &[15.4, 51.0, 0.59]));
+        assert_eq!(b.switches, 0xa820_021d);
+        assert_eq!(b.curves, vec![vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)]; 2]);
+    }
+
+    #[test]
+    fn each_control_moves_only_its_own_setting() {
+        let fresh = read_code(&packed(&known(0, &[], FRESH_TAIL))).unwrap();
+        assert!(near(fresh.opacity, 1.0) && near(fresh.pressure_thickness, 1.0) && near(fresh.pressure_opacity, 0.0));
+        type Field = fn(&mut IbisBrush) -> &mut f32;
+        let fixed: [(usize, Field); 24] = [
+            (0x34, |b| &mut b.pattern_opacity),
+            (0x3c, |b| &mut b.pressure_thickness),
+            (0x40, |b| &mut b.pressure_opacity),
+            (0x44, |b| &mut b.jitter[4]),
+            (0x48, |b| &mut b.jitter[2]),
+            (0x4c, |b| &mut b.jitter[1]),
+            (0x54, |b| &mut b.opacity),
+            (0x58, |b| &mut b.jitter[0]),
+            (0x5c, |b| &mut b.jitter[3]),
+            (0x60, |b| &mut b.colour_jitter[0]),
+            (0x64, |b| &mut b.colour_jitter[1]),
+            (0x68, |b| &mut b.colour_jitter[2]),
+            (0x6c, |b| &mut b.water[0]),
+            (0x70, |b| &mut b.water[1]),
+            (0x74, |b| &mut b.water[2]),
+            (0x78, |b| &mut b.speed_thickness),
+            (0x7c, |b| &mut b.speed_opacity),
+            (0x80, |b| &mut b.speed_blur),
+            (0x84, |b| &mut b.pressure_blur),
+            (0x88, |b| &mut b.texture_scale),
+            (0x8c, |b| &mut b.texture_angle),
+            (0x90, |b| &mut b.texture_opacity),
+            (0x94, |b| &mut b.texture_moving),
+            (0x98, |b| &mut b.min_thickness),
+        ];
+        let check = |mut moved: IbisBrush, field: Field, what: &str| {
+            assert!(near(*field(&mut moved), 0.123), "{what}: {moved:?}");
+            *field(&mut moved) = *field(&mut fresh.clone());
+            assert_eq!(moved, fresh, "{what} moved another setting");
+        };
+        for (at, field) in fixed {
+            check(read_code(&packed(&known(0, &[(at, 0.123)], FRESH_TAIL))).unwrap(), field, &format!("{at:#x}"));
+        }
+        let blur: [Field; 3] = [|b| &mut b.blur[0], |b| &mut b.blur[1], |b| &mut b.blur[2]];
+        for (k, field) in blur.into_iter().enumerate() {
+            let mut tail = FRESH_TAIL;
+            tail[4 + k] = 0.123;
+            check(read_code(&packed(&known(0, &[], tail))).unwrap(), field, &format!("blur {k}"));
+        }
+    }
+
+    #[test]
+    fn the_numbers_after_the_third_picture_and_version_14_1_s_are_read_where_the_app_keeps_them() {
+        let fresh = read_code(&packed(&known(0, &[], FRESH_TAIL))).unwrap();
+        assert_eq!((fresh.durations, fresh.fade_lengths, fresh.stabilizer), ([1.0; 2], [0.4; 2], [0.0; 4]));
+        assert_eq!((fresh.switches_b, fresh.shadow), (0x200, [0.5, 0.0, 0.0]));
+        // after the name (none): blend, colour, the shadow's size, particles and blur, the third
+        // picture, then seven numbers and the second word of switches; the curves; a word; 14.1's
+        let mut d = known(0, &[], FRESH_TAIL);
+        let seven = 0xc6 + 54;
+        for (k, v) in [0.7_f32, 0.89, 216.7, 31.0, 0.39, 0.82, 0.25].into_iter().enumerate() {
+            d[seven + 4 * k..seven + 4 * k + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        d[seven + 28..seven + 32].copy_from_slice(&0x0004_8201_u32.to_be_bytes());
+        let late = d.len() - 4 - 32;
+        let words: [u32; 8] = [
+            3.01_f32.to_bits(),
+            3.98_f32.to_bits(),
+            5.0_f32.to_bits(),
+            41,
+            60,
+            0.6_f32.to_bits(),
+            0.8_f32.to_bits(),
+            6.0_f32.to_bits(),
+        ];
+        for (k, w) in words.into_iter().enumerate() {
+            d[late + 4 * k..late + 4 * k + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let b = read_code(&packed(&d)).unwrap();
+        assert!(near(b.blur_degree, 0.7) && near(b.jitter_blur, 0.89), "{b:?}");
+        assert!(near(b.shadow[1], 216.7) && near(b.shadow[2], 31.0));
+        assert!(near(b.aspect, 0.39) && near(b.dot, 0.82) && near(b.texture_lower_limit, 0.25));
+        assert_eq!(b.switches_b, 0x0004_8201);
+        assert_eq!(b.durations, [3.01, 3.98]);
+        assert_eq!(b.fade_lengths, [0.6, 0.8]);
+        // the real-time strengths are whole numbers (41, not a number 41 bits make)
+        assert_eq!(b.stabilizer, [5.0, 41.0, 60.0, 6.0]);
+    }
+
+    /// An export's settings, a field at a time, for telling exports apart.
+    fn fields(b: &IbisBrush) -> Vec<(&'static str, String)> {
+        let f = |v: &dyn std::fmt::Debug| format!("{v:?}");
+        vec![
+            ("kind", f(&b.kind)),
+            ("thickness", f(&b.thickness)),
+            ("min_thickness", f(&b.min_thickness)),
+            ("max_thickness", f(&b.max_thickness)),
+            ("opacity", f(&b.opacity)),
+            ("start_thickness", f(&b.start_thickness)),
+            ("end_thickness", f(&b.end_thickness)),
+            ("start_opacity", f(&b.start_opacity)),
+            ("end_opacity", f(&b.end_opacity)),
+            ("angle", f(&b.angle)),
+            ("spacing", f(&b.spacing)),
+            ("pattern_opacity", f(&b.pattern_opacity)),
+            ("switches", f(&b.switches)),
+            ("switches_b", f(&b.switches_b)),
+            ("pressure_thickness", f(&b.pressure_thickness)),
+            ("pressure_opacity", f(&b.pressure_opacity)),
+            ("speed_thickness", f(&b.speed_thickness)),
+            ("speed_opacity", f(&b.speed_opacity)),
+            ("speed_blur", f(&b.speed_blur)),
+            ("pressure_blur", f(&b.pressure_blur)),
+            ("jitter", f(&b.jitter)),
+            ("colour_jitter", f(&b.colour_jitter)),
+            ("blur", f(&b.blur)),
+            ("blur_degree", f(&b.blur_degree)),
+            ("jitter_blur", f(&b.jitter_blur)),
+            ("particles", f(&b.particles)),
+            ("water", f(&b.water)),
+            ("blend", f(&b.blend)),
+            ("colour", f(&b.colour)),
+            ("shadow", f(&b.shadow)),
+            ("aspect", f(&b.aspect)),
+            ("dot", f(&b.dot)),
+            ("pictures", f(&(b.pattern, b.texture, b.third_picture))),
+            ("texture_scale", f(&b.texture_scale)),
+            ("texture_angle", f(&b.texture_angle)),
+            ("texture_opacity", f(&b.texture_opacity)),
+            ("texture_moving", f(&b.texture_moving)),
+            ("texture_lower_limit", f(&b.texture_lower_limit)),
+            ("curves", f(&b.curves)),
+            ("durations", f(&b.durations)),
+            ("fade_lengths", f(&b.fade_lengths)),
+            ("stabilizer", f(&b.stabilizer)),
+        ]
+    }
+
+    /// With `IBIS_KNOWN=<folder>`, exports kept outside the repository (`log.txt` naming each in the
+    /// order they were made, `bin/<name>.bin` its code's bytes), made with one control changed at a
+    /// time: what changed from each to the next is printed, and must be the fields
+    /// `ibis_known_changes.txt` says (the control its name says, and what the app changed with it).
+    #[test]
+    fn known_exports_move_the_fields_their_controls_are_read_into() {
+        let Some(dir) = std::env::var_os("IBIS_KNOWN").map(std::path::PathBuf::from) else { return };
+        // in the series' order (a control set again keeps its tag)
+        let mut want = include_str!("ibis_known_changes.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|l| {
+                let mut words = l.split_whitespace();
+                let tag = words.next().unwrap();
+                (tag, words.filter(|w| *w != "-").collect::<Vec<&str>>())
+            });
+        let log = std::fs::read_to_string(dir.join("log.txt")).unwrap();
+        let (mut last, mut read, mut wrong) = (None::<IbisBrush>, 0, Vec::new());
+        for line in log.lines() {
+            let tag = line.split_whitespace().next().unwrap_or_default();
+            let Ok(bytes) = std::fs::read(dir.join("bin").join(format!("{tag}.bin"))) else { continue };
+            let b = read_code(&bytes).unwrap_or_else(|| panic!("{tag} doesn't read"));
+            read += 1;
+            if let Some(prev) = &last {
+                let (was, now) = (fields(prev), fields(&b));
+                let moved: Vec<(&str, String)> = was
+                    .iter()
+                    .zip(&now)
+                    .filter(|(x, y)| x.1 != y.1)
+                    .map(|(x, y)| (x.0, format!("{} {}->{}", x.0, x.1, y.1)))
+                    .collect();
+                let said: Vec<&str> = moved.iter().map(|m| m.1.as_str()).collect();
+                println!("known {tag}: {}", if said.is_empty() { "-".to_owned() } else { said.join(", ") });
+                let mut names: Vec<&str> = moved.iter().map(|m| m.0).collect();
+                names.sort_unstable();
+                let wanted = want.next();
+                if wanted.as_ref().is_none_or(|(t, w)| *t != tag || *w != names) {
+                    wrong.push(format!("{tag}: {names:?}, not {wanted:?}"));
+                }
+            }
+            last = Some(b);
+        }
+        println!("known: {read} exports read");
+        assert!(read >= 100, "{read}");
+        assert!(wrong.is_empty(), "exports moving other fields than their controls': {wrong:#?}");
     }
 
     #[test]

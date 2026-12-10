@@ -98,6 +98,16 @@ pub(crate) fn every_switch_on(plugins: &Plugins, id: &str) {
 pub(crate) const MOVED: &[(&str, &str)] =
     &[("krita-brushes", "1.2.0"), ("radial-segments", "1.2.0"), ("storage-folder", "1.0.0"), ("view-tools", "1.2.0")];
 
+/// The plugins the app comes with that were version 2 plugins from the first (no version 1 file
+/// before them), by folder.
+pub(crate) const BORN_V2: &[&str] = &["ibis-brushes"];
+
+/// Whether the plugin the app comes with in folder `name` runs as a version 2 plugin: one that moved,
+/// or one that was one from the first.
+pub(crate) fn runs_as_v2(name: &str) -> bool {
+    MOVED.iter().any(|(n, _)| *n == name) || BORN_V2.contains(&name)
+}
+
 /// The version 1 file of the plugin of the app's in folder `name` that moved, as it was.
 pub(crate) fn moved_file(name: &str, version: &str) -> Vec<u8> {
     let path = format!("moved-plugins/{name}-{version}.procraft-plugin");

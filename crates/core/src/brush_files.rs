@@ -167,8 +167,9 @@ pub(crate) fn brush_names<'n>(names: impl Iterator<Item = &'n str>) -> bool {
 pub enum ReadBrushes {
     /// A set of their own at the top of the library (a set file's, or another app's brushes),
     /// called `name` ("Imported" if that is blank); another app's with its file (its name, if
-    /// known, and where its bytes are), for a plugin's brush engine to make brushes of too.
-    Set { name: String, brushes: Vec<Brush>, file: Option<(String, BrushFileBytes)> },
+    /// known, and where its bytes are), for a plugin's brush engine to make brushes of too; and
+    /// what to say of them once they come in with no engine's making them (see [`ibis_note`]).
+    Set { name: String, brushes: Vec<Brush>, file: Option<(String, BrushFileBytes)>, note: Option<String> },
     /// One brush, at the top of the "Imported" set.
     One(Box<Brush>),
     /// A file of ours from before (a set, or a brush for the set shown), as its text.
@@ -203,7 +204,12 @@ fn library_brushes(file: brushlibrary::LibraryFile<Brush>, name: String) -> Read
 /// Our brush file's or set file's brushes in `bytes`.
 fn read_ours(bytes: &[u8]) -> Option<ReadBrushes> {
     if let Some((name, files)) = brushfile::read_set(bytes) {
-        return Some(ReadBrushes::Set { name, brushes: files.iter().map(brush_from).collect(), file: None });
+        return Some(ReadBrushes::Set {
+            name,
+            brushes: files.iter().map(brush_from).collect(),
+            file: None,
+            note: None,
+        });
     }
     Some(ReadBrushes::One(Box::new(brush_from(&brushfile::read(bytes)?))))
 }
@@ -212,9 +218,9 @@ fn read_ours(bytes: &[u8]) -> Option<ReadBrushes> {
 /// called `name` unless the file names its own, the file called `file_name` if that is known;
 /// none if it holds none.
 fn read_other(bytes: &[u8], name: String, file_name: &str) -> Option<ReadBrushes> {
-    let (name, brushes) = other_brushes(bytes, name)?;
+    let (name, brushes, note) = other_brushes(bytes, name)?;
     let file = Some((file_name.to_owned(), BrushFileBytes::Memory(bytes.into())));
-    (!brushes.is_empty()).then_some(ReadBrushes::Set { name, brushes, file })
+    (!brushes.is_empty()).then_some(ReadBrushes::Set { name, brushes, file, note })
 }
 
 /// The brushes in a file the user chose, called `file_name` (if known), as
@@ -241,6 +247,7 @@ pub fn read_any_brushes(bytes: &[u8], file_name: Option<String>) -> Option<ReadB
             name: stem,
             brushes: Vec::new(),
             file,
+            note: None,
         }));
     }
     read_ours(bytes)
@@ -258,7 +265,7 @@ impl CanvasSession {
     /// Returns the set they went into, or none if they couldn't be added.
     pub fn add_read_brushes(&self, read: ReadBrushes, shown: u32) -> Option<u32> {
         match read {
-            ReadBrushes::Set { name, mut brushes, file } => {
+            ReadBrushes::Set { name, mut brushes, file, .. } => {
                 // the brush engines of plugins on make brushes of another app's file too
                 let hooks = self.shared.lock().hooks.clone();
                 if let (Some(hooks), Some((file_name, bytes))) = (hooks, file) {
@@ -347,7 +354,7 @@ impl BrushEngines {
         limits: crate::plugin_run::ImportLimits,
     ) -> ReadBrushes {
         match (read, &self.0) {
-            (ReadBrushes::Set { name, mut brushes, file: Some((file_name, bytes)) }, Some(hooks)) => {
+            (ReadBrushes::Set { name, mut brushes, file: Some((file_name, bytes)), note }, Some(hooks)) => {
                 reading.told(None);
                 reading.engine_starts(&bytes);
                 let made = crate::plugin_brushes::make_brushes_following(
@@ -373,8 +380,15 @@ impl BrushEngines {
                             None => (None, brushes_notice(brushes.len(), built_in)),
                         }
                     }));
+                } else if let Some(note) = note {
+                    // no engine on reads it: what the app's own reading left out, said once
+                    reading.told(Some((None, note)));
                 }
-                ReadBrushes::Set { name, brushes, file: None }
+                ReadBrushes::Set { name, brushes, file: None, note: None }
+            }
+            (ReadBrushes::Set { name, brushes, file, note: Some(note) }, _) => {
+                reading.told(Some((None, note)));
+                ReadBrushes::Set { name, brushes, file, note: None }
             }
             (read, _) => read,
         }
@@ -608,6 +622,8 @@ pub fn read_brushes_from(
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name.as_str(), ""));
     let stem = stem.trim().to_owned();
     let other = OTHER_BRUSH_EXTENSIONS.iter().any(|o| o.eq_ignore_ascii_case(ext));
+    // (nothing said of a file read before)
+    reading.told(None);
     // each brush's pictures put in their files as it is read, so however many there are only a
     // few are held (thousands of them closed the app on a phone, #415)
     *reading.spill_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = crate::brush_pictures::spill_folder();
@@ -642,7 +658,7 @@ pub fn read_brushes_from(
             }
             let brushes: Vec<Brush> = made.into_iter().flatten().flatten().collect();
             if !brushes.is_empty() {
-                return Some(ReadBrushes::Set { name: set_name, brushes, file: None });
+                return Some(ReadBrushes::Set { name: set_name, brushes, file: None, note: None });
             }
         }
         if let Some(file) = brushfile::read_zip(&zip) {
@@ -655,11 +671,17 @@ pub fn read_brushes_from(
     // another app's, or one of ours from before (its text): read whole; what a plugin's brush
     // engine makes of it is read from the file again as it is handed over, so it isn't held twice
     let bytes = std::fs::read(path).ok()?;
-    let read = read_any_brushes(&bytes, file_name)?;
+    let Some(read) = read_any_brushes(&bytes, file_name) else {
+        // a picture none of whose codes could be read (or that shows none) says so
+        if is_picture(&bytes) {
+            reading.told(Some((None, NO_QR_CODES.to_owned())));
+        }
+        return None;
+    };
     drop(bytes);
     Some(match read {
-        ReadBrushes::Set { name, brushes, file: Some((file_name, _)) } => {
-            ReadBrushes::Set { name, brushes, file: Some((file_name, BrushFileBytes::Disk(path.to_owned()))) }
+        ReadBrushes::Set { name, brushes, file: Some((file_name, _)), note } => {
+            ReadBrushes::Set { name, brushes, file: Some((file_name, BrushFileBytes::Disk(path.to_owned()))), note }
         }
         read => read,
     })
@@ -1061,37 +1083,46 @@ pub(crate) fn fitted_at(t: &procraft_engine::abr::AbrTip, n: usize) -> Vec<u8> {
 }
 
 /// The brushes in another app's file, with the set's name (a bundle's own, else `name`).
-fn other_brushes(bytes: &[u8], name: String) -> Option<(String, Vec<Brush>)> {
+fn other_brushes(bytes: &[u8], name: String) -> Option<(String, Vec<Brush>, Option<String>)> {
     use procraft_engine::krita;
     // each made a brush side by side (a big tip takes a while), in their order
     fn each<T: Sync>(items: &[T], f: impl Fn(&T) -> Brush + Sync) -> Vec<Brush> {
         procraft_engine::par::side_by_side(items, f).into_iter().flatten().collect()
     }
     if let Some(brushes) = procraft_engine::abr::read_brushes(bytes) {
-        return Some((name, each(&brushes, abr_brush)));
+        return Some((name, each(&brushes, abr_brush), None));
     }
     if let Some(tips) = procraft_engine::gbr::read(bytes) {
-        return Some((name, each(&tips, tip_brush)));
+        return Some((name, each(&tips, tip_brush), None));
     }
     if let Some(g) = procraft_engine::gbr::read_generated(bytes) {
-        return Some((name, vec![generated_brush(&g)]));
+        return Some((name, vec![generated_brush(&g)], None));
     }
     if let Some((title, presets)) = krita::read_bundle(bytes) {
         let name = if title.trim().is_empty() { name } else { title };
         // each preset's pictures decoded only once they fit in memory beside the others' (#548)
         let made = |k: &krita::KritaBrush| procraft_engine::par::holding(krita_decoding_bytes(k), || krita_brush(k));
-        return Some((name, each(&presets, made)));
+        return Some((name, each(&presets, made), None));
     }
     if let Some(brushes) = procraft_engine::csp::read(bytes) {
-        return Some((name, each(&brushes, csp_brush)));
+        return Some((name, each(&brushes, csp_brush), None));
     }
     // a preset alone has only the pictures it holds itself (newer ones do): one it only names (one
     // that came with Krita) comes round
     if let Some(preset) = krita::read_preset(bytes, &|_| None) {
-        return Some((name, vec![krita_brush(&preset)]));
+        return Some((name, vec![krita_brush(&preset)], None));
     }
     // a picture of ibisPaint brushes' QR codes
-    Some((name, ibis_brushes(bytes)?))
+    let (brushes, note) = ibis_brushes(bytes)?;
+    Some((name, brushes, note))
+}
+
+/// What a picture none of whose QR codes could be read as a brush says.
+pub const NO_QR_CODES: &str = "No brush QR codes could be read in this picture.";
+
+/// Whether `bytes` are a picture the app reads codes in (a PNG or a JPEG), by how they start.
+fn is_picture(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xff, 0xd8, 0xff])
 }
 
 /// What an ibisPaint brush without a name of its own is called (in the app, its base brush's name,
@@ -1099,12 +1130,64 @@ fn other_brushes(bytes: &[u8], name: String) -> Option<(String, Vec<Brush>)> {
 const IBIS_UNNAMED: &str = "Untitled Brush";
 
 /// The brushes in a picture of ibisPaint brushes' QR codes (see [`procraft_engine::ibis`]), in the
-/// order the codes are read; none if it is no picture, or shows none.
-fn ibis_brushes(bytes: &[u8]) -> Option<Vec<Brush>> {
+/// order the codes are read, and what to say of what they use that our engine leaves out (see
+/// [`ibis_note`]); none if it is no picture, or shows none.
+fn ibis_brushes(bytes: &[u8]) -> Option<(Vec<Brush>, Option<String>)> {
     let (w, h, channels, pixels) = decode_picture(bytes)?;
     let grey: Vec<u8> = pixels.chunks_exact(channels.max(1)).map(lightness_on_white).collect();
     let brushes = procraft_engine::ibis::read_picture(w, h, &grey);
-    (!brushes.is_empty()).then(|| brushes.iter().map(ibis_brush).collect())
+    (!brushes.is_empty()).then(|| (brushes.iter().map(ibis_brush).collect(), ibis_note(&brushes)))
+}
+
+/// What of an ibisPaint brush our engine doesn't draw, as its plugin does, in plain words: its type
+/// (Watercolor, Double, a pattern in its own colours), ends timed or swelling, opacity by speed,
+/// blur, particles, a blend mode and the pictures it names.
+fn ibis_left_out(i: &procraft_engine::ibis::IbisBrush) -> Vec<&'static str> {
+    use procraft_engine::ibis::IbisKind;
+    let ends = [i.start_thickness, i.end_thickness, i.start_opacity, i.end_opacity];
+    let blurs = [i.blur[0], i.blur[1], i.blur[2], i.blur_degree, i.jitter_blur, i.speed_blur, i.pressure_blur];
+    [
+        (i.kind == IbisKind::Water, "Watercolor"),
+        (i.kind == IbisKind::Double, "Double"),
+        (matches!(i.kind, IbisKind::Colour | IbisKind::Other(_)), "colour patterns"),
+        (ends.iter().any(|e| (e - 1.0).abs() > IBIS_LEAST_END), "timed ends"),
+        (i.speed_opacity != 0.0, "opacity by speed"),
+        (blurs.iter().any(|b| *b != 0.0), "blur"),
+        (i.switches & IBIS_SCATTER != 0, "particles"),
+        (i.blend != 0, "blend modes"),
+        (i.pattern.is_some() || i.texture.is_some() || i.third_picture.is_some(), "pictures"),
+    ]
+    .into_iter()
+    .filter_map(|(uses, what)| uses.then_some(what))
+    .collect()
+}
+
+/// An ibisPaint brush's switch: its particles scattered.
+const IBIS_SCATTER: u32 = 1 << 16;
+
+/// What a picture's ibisPaint brushes use that our engine leaves out (see [`ibis_left_out`]), said
+/// once for them all, with how to draw them as made; none if they use none of it.
+fn ibis_note(brushes: &[procraft_engine::ibis::IbisBrush]) -> Option<String> {
+    let each: Vec<Vec<&str>> = brushes.iter().map(ibis_left_out).collect();
+    let using = each.iter().filter(|l| !l.is_empty()).count();
+    let mut all: Vec<&str> = Vec::new();
+    for what in each.iter().flatten() {
+        if !all.contains(what) {
+            all.push(what);
+        }
+    }
+    let who = match (using, brushes.len()) {
+        (0, _) => return None,
+        (1, 1) => "This brush uses".to_owned(),
+        (n, all) if n == all => "These brushes use".to_owned(),
+        (1, all) => format!("1 of these {all} brushes uses"),
+        (n, all) => format!("{n} of these {all} brushes use"),
+    };
+    let them = if brushes.len() == 1 { "it" } else { "them" };
+    Some(format!(
+        "{who} what the built-in reader draws only roughly: {}. Turn on ibisPaint brushes in Prefs › Plugins to draw {them} as made.",
+        all.join(", ")
+    ))
 }
 
 /// A pixel's lightness (0 black, 255 white) from its samples (grey or red, green and blue, with or
@@ -1120,19 +1203,19 @@ fn lightness_on_white(px: &[u8]) -> u8 {
     ((v * a + 255 * (255 - a) + 127) / 255) as u8
 }
 
-/// A brush of an ibisPaint QR code, on our round tip: its pattern and its texture are only named in
-/// the code (by a digest of their pixels), so neither comes. Its thickness and opacity are where its
-/// size and opacity sliders start, its least and most thickness the size's ends; its spacing, the
-/// pressure on its thickness and opacity (with its curves, from 14.0), its ends thinning and fading
-/// (over our pen's own lengths), its jitter and its colour's jitter come as ours, and speed thins
-/// it (the code's below 0, thinner when faster; a guess). A stroke thicker or more opaque at an
-/// end than in its middle is as its middle there. Left out: its angle (our tip is round), a water
-/// or double brush's mixing and second colour (it paints as a plain one), a blend mode other than
-/// normal (which number is which isn't known), its particles and its on/off switches.
+/// A brush of a shared brush's QR code (see [`procraft_engine::ibis`]), on our round tip: its pattern and its texture are only named
+/// in the code (by a digest of their pixels), so neither comes. Its thickness and opacity are where
+/// its size and opacity sliders start, its least and most thickness the size's ends, its pattern's
+/// opacity our flow; its spacing, the pressure on its thickness and opacity (with their curves,
+/// from 14.0), its ends thinning and fading (over our pen's own lengths), its jitter and its
+/// colour's jitter (brightness above 0 lighter, below darker) come as ours, and speed thins it
+/// (the code's below 0, thinner when faster). A stroke thicker or more opaque at an end than in its
+/// middle is as its middle there. Left out: its angle (our tip is round), its blur, a water or
+/// double brush's mixing and second colour (it paints as a plain one), a blend mode other than
+/// normal, its particles and its on/off switches.
 fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
     use procraft_engine::brush::{SIZE_CURVE, Taper};
     use procraft_engine::geom::Vec2;
-    use procraft_engine::ibis::IbisKind;
     let name = if i.name.trim().is_empty() { IBIS_UNNAMED.to_owned() } else { i.name.trim().to_owned() };
     let mut b = Brush { name, ..Brush::round_pen() };
     // (the spacing first: it sets how big it may be)
@@ -1147,8 +1230,9 @@ fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
     };
     (b.min_opacity, b.max_opacity) = (0.0, 1.0);
     b.sliders[0] = Some([size, i.opacity.clamp(0.0, 1.0)]);
-    // pressure, through its curves (a guess: the thickness's first, then the opacity's); what scales
-    // our opacity before it is eased is unwound
+    b.flow = i.pattern_opacity.clamp(0.0, 1.0);
+    // pressure, through its curves (the thickness's first, then the opacity's); what scales our
+    // opacity before it is eased is unwound
     b.pressure_size = i.pressure_thickness.clamp(-1.0, 1.0);
     b.pressure_opacity = i.pressure_opacity.clamp(-1.0, 1.0);
     if let Some(points) = i.curves.first() {
@@ -1190,17 +1274,11 @@ fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
         ("stamp_hue", hue),
         ("stamp_saturation", saturation),
         ("stamp_lightness", brightness),
-        ("stamp_darkness", brightness),
+        ("stamp_darkness", -brightness),
     ] {
         if amount > 0.0 {
             b.set_setting(key, amount);
         }
-    }
-    if i.kind != IbisKind::Mono {
-        log::info!("ibisPaint brush \"{}\": its type ({:?}) paints as a plain brush", b.name, i.kind);
-    }
-    if i.blend != 0 {
-        log::info!("ibisPaint brush \"{}\": its blend mode ({}) comes as normal", b.name, i.blend);
     }
     b
 }
@@ -5340,7 +5418,9 @@ mod tests {
         assert!(b.round_tip());
         let [size, opacity] = b.sliders[0].unwrap();
         assert!((b.diameter(size) - 10.4).abs() < 0.01, "{}", b.diameter(size));
-        assert!((b.opacity(opacity) - 0.5).abs() < 1e-4);
+        // fully opaque, each stamp at half (its pattern's opacity)
+        assert!((b.opacity(opacity) - 1.0).abs() < 1e-4);
+        assert!((b.flow - 0.5).abs() < 1e-4);
         assert!((b.min_size - 0.3).abs() < 1e-4 && b.max_size <= 120.0);
         assert!((b.spacing - Brush::spacing_within_reach(0.05)).abs() < 1e-6);
         // thinning to 36% at its start and to nothing at its end, fading to 1% there: both ends
@@ -5350,9 +5430,9 @@ mod tests {
             assert_eq!((t.start, t.end), (own.start, own.end));
             assert!((t.size - 1.0).abs() < 1e-6 && (t.opacity - 0.99).abs() < 1e-4);
         }
-        // its opacity half by pressure, its thickness not
-        assert!((b.pressure_opacity - 0.5).abs() < 1e-6);
-        assert_eq!(b.pressure_size, 0.0);
+        // its thickness half by pressure, its opacity not
+        assert!((b.pressure_size - 0.5).abs() < 1e-6);
+        assert_eq!(b.pressure_opacity, 0.0);
 
         // a brush as thick and opaque at its ends as in its middle has no taper
         let b = ibis(IBIS_XD_LINE);
@@ -5371,7 +5451,7 @@ mod tests {
     #[test]
     fn an_ibis_brush_follows_pressure_and_speed_and_scatters_as_its_code_says() {
         let b = ibis(IBIS_MANGA_LINEART);
-        assert_eq!((b.pressure_size, b.pressure_opacity), (1.0, 0.0));
+        assert_eq!((b.pressure_size, b.pressure_opacity), (0.0, 1.0));
         // thinner when faster
         assert!((b.setting("speed_size") - 0.55).abs() < 1e-4);
         assert_eq!(b.setting("jitter_lateral"), 0.0);
@@ -5380,5 +5460,179 @@ mod tests {
         assert!(b.setting("jitter_lateral") > 0.5, "{}", b.setting("jitter_lateral"));
         assert_eq!(b.setting("jitter_lateral"), b.setting("jitter_linear"));
         assert_eq!(b.setting("speed_size"), 0.0);
+    }
+
+    #[test]
+    fn a_picture_without_codes_read_says_so_and_another_file_says_nothing() {
+        let dir = std::env::temp_dir().join(format!("procraft-no-codes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (white, text) = (dir.join("white.png"), dir.join("words.txt"));
+        std::fs::write(&white, sized_gray_png(64, 64, &[255; 64 * 64])).unwrap();
+        std::fs::write(&text, b"no brushes here").unwrap();
+        let reading = BrushFileReading::default();
+        assert!(read_brushes_from(&white, Some("white.png".into()), &reading).is_none());
+        assert_eq!(reading.notice().as_deref(), Some(NO_QR_CODES));
+        // the next file read starts with nothing said
+        assert!(read_brushes_from(&text, Some("words.txt".into()), &reading).is_none());
+        assert_eq!(reading.notice(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_an_ibis_brush_uses_that_our_engine_leaves_out_is_said_once_for_a_picture() {
+        use procraft_engine::ibis::IbisKind;
+        let plain = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+        assert_eq!(ibis_left_out(&plain), Vec::<&str>::new());
+        let moved = |f: &dyn Fn(&mut procraft_engine::ibis::IbisBrush)| {
+            let mut i = plain.clone();
+            f(&mut i);
+            ibis_left_out(&i)
+        };
+        assert_eq!(moved(&|i| i.kind = IbisKind::Water), ["Watercolor"]);
+        assert_eq!(moved(&|i| i.kind = IbisKind::Double), ["Double"]);
+        assert_eq!(moved(&|i| i.start_thickness = 0.0), ["timed ends"]);
+        assert_eq!(moved(&|i| i.end_opacity = 2.0), ["timed ends"]);
+        assert_eq!(moved(&|i| i.speed_opacity = -1.04), ["opacity by speed"]);
+        assert_eq!(moved(&|i| i.blur[1] = 0.5), ["blur"]);
+        assert_eq!(moved(&|i| i.switches |= IBIS_SCATTER), ["particles"]);
+        assert_eq!(moved(&|i| i.blend = 14), ["blend modes"]);
+        assert_eq!(moved(&|i| i.texture = Some([7; 16])), ["pictures"]);
+        // what the built-in reader does draw says nothing
+        assert!(moved(&|i| (i.pressure_thickness, i.jitter[1], i.speed_thickness) = (0.5, 0.3, -1.0)).is_empty());
+        // a picture of a plain brush and a tapered one: said once, for the one
+        let (sketch, xd) = (ibis_code(IBIS_SKETCH_PENCIL), ibis_code(IBIS_XD_LINE));
+        let (w, h, grey) = ibis_picture(&[&sketch, &xd]);
+        let read = read_any_brushes(&sized_gray_png(w, h, &grey), Some("two.png".into())).unwrap();
+        let Some(note) = (match &read {
+            ReadBrushes::Set { note, .. } => note.clone(),
+            _ => None,
+        }) else {
+            panic!("no note")
+        };
+        assert!(
+            note.starts_with("1 of these 2 brushes uses what the built-in reader draws only roughly: timed ends"),
+            "{note}"
+        );
+        assert!(note.ends_with("Turn on ibisPaint brushes in Prefs › Plugins to draw them as made."), "{note}");
+        // no engine reading it: said when the brushes come in
+        let reading = BrushFileReading::default();
+        let made = BrushEngines::of(None).make_following(read, &reading);
+        assert_eq!(reading.notice(), Some(note));
+        assert!(matches!(made, ReadBrushes::Set { note: None, .. }));
+        // a picture of the plain one alone says nothing
+        let (w, h, grey) = ibis_picture(&[&xd]);
+        let read = read_any_brushes(&sized_gray_png(w, h, &grey), Some("one.png".into()));
+        assert!(matches!(read, Some(ReadBrushes::Set { note: None, .. })));
+    }
+
+    /// With `IBIS_KNOWN=<folder>` (see `procraft_engine::ibis`'s known exports test), each export of
+    /// the series made a brush of ours: what changed from the one before, where it lands in our
+    /// brush, and the note for what it uses that we leave out, printed; each control the built-in
+    /// reader draws must move its place in our brush, and each it leaves out must be in the note.
+    #[test]
+    fn known_exports_land_where_our_brush_keeps_each_or_in_the_note() {
+        use procraft_engine::ibis::IbisBrush;
+        let Some(dir) = std::env::var_os("IBIS_KNOWN").map(std::path::PathBuf::from) else { return };
+        let ours = |b: &Brush| -> Vec<(&'static str, String)> {
+            let settings =
+                |keys: &[&str]| keys.iter().map(|k| format!("{:.4}", b.setting(k))).collect::<Vec<_>>().join(" ");
+            vec![
+                ("size", format!("{:?} {:.3} {:.3}", b.sliders[0].map(|s| s[0]), b.min_size, b.max_size)),
+                ("opacity", format!("{:?}", b.sliders[0].map(|s| s[1]))),
+                ("flow", format!("{:.4}", b.flow)),
+                ("spacing", format!("{:.5}", b.spacing)),
+                ("pressure_size", format!("{:.4}", b.pressure_size)),
+                ("pressure_opacity", format!("{:.4}", b.pressure_opacity)),
+                ("size_curve", format!("{:?}", b.size_curve)),
+                ("opacity_curve", format!("{:?}", b.opacity_curve)),
+                ("taper", format!("{:?} {:?}", b.pen_taper, b.touch_taper)),
+                (
+                    "jitter",
+                    settings(&["jitter_lateral", "jitter_linear", "jitter_size", "jitter_opacity", "spacing_jitter"]),
+                ),
+                ("stamp", settings(&["stamp_hue", "stamp_saturation", "stamp_lightness", "stamp_darkness"])),
+                ("speed_size", format!("{:.4}", b.setting("speed_size"))),
+            ]
+        };
+        // where a change of the code lands: a place of ours, or a word of the note
+        let lands = |was: &IbisBrush, now: &IbisBrush| -> Vec<&'static str> {
+            let mut out = Vec::new();
+            let mut need = |moved: bool, place: &'static str| {
+                if moved && !out.contains(&place) {
+                    out.push(place);
+                }
+            };
+            need(was.thickness != now.thickness || was.min_thickness != now.min_thickness, "size");
+            need(was.max_thickness != now.max_thickness, "size");
+            need(was.opacity != now.opacity, "opacity");
+            need(was.pattern_opacity != now.pattern_opacity, "flow");
+            need(was.spacing != now.spacing, "spacing");
+            need(was.pressure_thickness.clamp(-1.0, 1.0) != now.pressure_thickness.clamp(-1.0, 1.0), "pressure_size");
+            need(was.pressure_opacity != now.pressure_opacity, "pressure_opacity");
+            let ends = |i: &IbisBrush| {
+                [i.start_thickness, i.end_thickness, i.start_opacity, i.end_opacity].map(|e| e.min(1.0))
+            };
+            need(ends(was) != ends(now), "taper");
+            need(was.jitter[..4] != now.jitter[..4], "jitter");
+            need(was.colour_jitter != now.colour_jitter, "stamp");
+            need(was.speed_thickness != now.speed_thickness, "speed_size");
+            need(was.curves.first() != now.curves.first(), "size_curve");
+            need(was.curves.get(1) != now.curves.get(1) && now.pressure_opacity != 0.0, "opacity_curve");
+            for word in ibis_left_out(now) {
+                if !ibis_left_out(was).contains(&word) {
+                    need(true, word);
+                }
+            }
+            out
+        };
+        let log = std::fs::read_to_string(dir.join("log.txt")).unwrap();
+        let (mut last, mut wrong) = (None::<(IbisBrush, Brush)>, Vec::new());
+        for line in log.lines() {
+            let tag = line.split_whitespace().next().unwrap_or_default();
+            let Ok(bytes) = std::fs::read(dir.join("bin").join(format!("{tag}.bin"))) else { continue };
+            let i = procraft_engine::ibis::read_code(&bytes).unwrap_or_else(|| panic!("{tag} doesn't read"));
+            let b = ibis_brush(&i);
+            if let Some((was_i, was_b)) = &last {
+                let (before, after) = (ours(was_b), ours(&b));
+                let moved: Vec<&str> =
+                    before.iter().zip(&after).filter(|(x, y)| x.1 != y.1).map(|(x, _)| x.0).collect();
+                let noted = ibis_left_out(&i);
+                println!("core {tag}: ours {moved:?}, noted {noted:?}");
+                for place in lands(was_i, &i) {
+                    if !moved.contains(&place) && !noted.contains(&place) {
+                        wrong.push(format!("{tag}: {place} didn't move"));
+                    }
+                }
+            }
+            last = Some((i, b));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn an_ibis_brush_of_known_settings_comes_in_with_each_where_it_belongs() {
+        // the numbers of an export with every control moved, each in the field it was read into
+        let mut i = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+        i.opacity = 0.5;
+        i.pattern_opacity = 0.41;
+        (i.pressure_thickness, i.pressure_opacity) = (-1.53, 0.8);
+        i.jitter = [0.0, 0.31, 0.41, 0.76, 0.6];
+        i.colour_jitter = [0.7, 0.41, -0.59];
+        i.blur = [0.31, 0.5, 0.7];
+        let b = ibis_brush(&i);
+        let [_, opacity] = b.sliders[0].unwrap();
+        assert!((b.opacity(opacity) - 0.5).abs() < 1e-4 && (b.flow - 0.41).abs() < 1e-6);
+        assert_eq!((b.pressure_size, b.pressure_opacity), (-1.0, 0.8));
+        for (key, want) in [
+            ("jitter_size", 0.31),
+            ("jitter_opacity", 0.41),
+            ("spacing_jitter", 0.76),
+            ("stamp_hue", 0.7),
+            ("stamp_saturation", 0.41),
+            ("stamp_lightness", 0.0),
+            ("stamp_darkness", 0.59),
+        ] {
+            assert!((b.setting(key) - want).abs() < 1e-6, "{key}: {}", b.setting(key));
+        }
     }
 }
