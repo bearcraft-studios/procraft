@@ -42,7 +42,7 @@ class RecentArtworkWidget : AppWidgetProvider() {
 
         private fun views(context: Context): RemoteViews {
             val views = RemoteViews(context.packageName, R.layout.widget_recent)
-            val picture = ArtworkStore(File(context.filesDir, "artworks")).mostRecent()?.thumbnail?.let(::picture)
+            val picture = ArtworkStore.reading(File(context.filesDir, "artworks")).mostRecent()?.thumbnail?.let(::picture)
             if (picture != null) {
                 views.setImageViewBitmap(R.id.widget_picture, picture)
                 views.setViewVisibility(R.id.widget_picture, View.VISIBLE)

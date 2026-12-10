@@ -400,6 +400,8 @@ pub fn unpack_model_artwork(path: String, dir: String) -> bool {
     });
     if wrote.is_err() {
         let _ = fs::remove_dir_all(root);
+    } else {
+        crate::gallery::artwork_made(root);
     }
     wrote.is_ok()
 }

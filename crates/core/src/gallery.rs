@@ -6,16 +6,35 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ARTWORK_FILE: &str = "artwork.json";
+/// An artwork's time-lapse's folder, in its own (see `timelapse.rs`).
+const TIME_LAPSE: &str = "timelapse";
+/// The note a new artwork's folder holds from when the gallery makes it ([`ArtworkStore::new_folder`])
+/// until its first save is in place, saying which run of the app (its process) made it: the folder
+/// is a new canvas's, not saved yet. Only a folder holding it is ever taken away unsaved (see
+/// [`sweep_unsaved`]): one an earlier version made, a copy, a stack, and anyone's own hold none.
+pub(crate) const UNSAVED: &str = "unsaved.new";
+/// How long after anything in it last changed a new canvas's folder left before its first save
+/// stays before the gallery takes it away (see [`sweep_unsaved`]): a week. A new canvas another run
+/// of the app has open (a second window on a computer) is left alone while it is worked on, and
+/// times put out by hours (a clock set again, summer time on a memory card, a copy or a sync that
+/// keeps the times it found) can't make one worked on lately look left.
+const UNSAVED_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The end of the name a folder the sweep takes away goes by while it is looked at once more and
+/// taken (see [`sweep_unsaved`]): `.<its name>.gone`, a name the gallery never gives a folder.
+const GONE: &str = ".gone";
+/// How long nothing in a folder an import noted (see [`MAKING`]) must have changed before the gallery
+/// takes it away half made, its note held by no run of the app (see [`sweep_imports`]): a day.
+const IMPORT_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 const STACK_FILE: &str = "stack.json";
 /// The folders' order, one name a line, first first.
 const ORDER_FILE: &str = "order.txt";
 /// A file an import keeps in the folder it is making an artwork in until it is done, saying which
 /// run of the app (its process) makes it: the folder isn't an artwork until it goes, and one left by
-/// a run that has ended (the app stopped mid-import) is taken away when the gallery next opens,
-/// unless it got to its end (see [`sweep_imports`]).
+/// a run that has ended (the app stopped mid-import) is taken away by the gallery a day on, unless
+/// it got to its end (see [`sweep_imports`]).
 const MAKING: &str = "making.run";
 /// The note earlier versions keep instead of [`MAKING`], read as it is. They take away every folder
 /// another run left it in, whole or not: one this version left under that name (the app stopped just
@@ -38,6 +57,22 @@ fn making_run(dir: &Path) -> Option<String> {
 /// Whether the folder `dir` is noted as being made (see [`MAKING`]).
 fn being_made(dir: &Path) -> bool {
     dir.join(MAKING).exists() || dir.join(IMPORTING).exists()
+}
+
+/// Whether a run of the app holds the import's note in `dir` now (see [`Importing::begin`]): the
+/// import is under way, in this run or another. A note no run holds, or one that can't be held
+/// where it is kept, says nothing.
+fn note_held(dir: &Path) -> bool {
+    fs::File::open(dir.join(MAKING)).is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
+}
+
+/// The folder `dir` holds an artwork now (its first save in place, or an import's or a copy's
+/// document written): no longer noted as a new canvas's (see [`UNSAVED`]).
+pub(crate) fn artwork_made(dir: &Path) {
+    match fs::remove_file(dir.join(UNSAVED)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => log::warn!("a new artwork's note: {e}"),
+        _ => {}
+    }
 }
 
 /// Held while the gallery's order or its folders are changed, or its order read to be kept, by any
@@ -380,27 +415,39 @@ fn name_of(path: &Path) -> String {
 }
 
 /// An import under way in a folder (see [`MAKING`]).
-pub(crate) struct Importing(PathBuf);
+pub(crate) struct Importing {
+    mark: PathBuf,
+    /// The note, held open (see [`note_held`]) until the import ends, however it ends (the run of
+    /// the app with it): no other run sweeping the gallery takes its folder away meanwhile.
+    held: Option<fs::File>,
+}
 
 impl Importing {
-    /// An import into the folder `dir` begins (made if it isn't there).
+    /// An import into the folder `dir` begins (made if it isn't there). Its note is held once it is
+    /// written (shared: it still reads); one that can't be held is left to its folder's times.
     pub(crate) fn begin(dir: &Path) -> Importing {
         let mark = dir.join(MAKING);
         let _ = fs::create_dir_all(dir);
         if let Err(e) = crate::storage::write(&mark, std::process::id().to_string()) {
             log::warn!("noting an import: {e}");
         }
-        Importing(mark)
+        let held = fs::File::open(&mark).ok().filter(|f| f.try_lock_shared().is_ok());
+        Importing { mark, held }
     }
 
-    /// The import is whole: its folder is an artwork. (One that fails leaves its note: its folder
-    /// is taken away by the app, or else when the gallery next opens.) A note that can't be taken
-    /// away at once (something else reading it a moment) is tried again: left, the folder would
-    /// be hidden, then taken away.
-    pub(crate) fn done(self) {
+    /// The import is whole: its folder is an artwork, no longer a new canvas's either (see
+    /// [`artwork_made`]). (One that fails leaves its note: its folder is taken away by the app, or
+    /// else by the gallery a day on.) A note that can't be taken away at once (something else
+    /// reading it a moment) is tried again: left, the folder would be hidden, then taken away.
+    pub(crate) fn done(mut self) {
+        // let go first: a note held open isn't taken away at once everywhere
+        drop(self.held.take());
+        if let Some(dir) = self.mark.parent() {
+            artwork_made(dir);
+        }
         let mut waits = [10, 50, 200].into_iter();
         loop {
-            match fs::remove_file(&self.0) {
+            match fs::remove_file(&self.mark) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     log::warn!("an import's note: {e}");
                     let Some(ms) = waits.next() else { return };
@@ -417,13 +464,19 @@ impl Importing {
 /// note taken away: the import or copy got to its end and its note stayed (something else held the
 /// file a moment, or the app ended just then), or an earlier version, which knows no notes, showed
 /// the artwork and it was worked on there. Taken away, a whole artwork was lost.
-fn sweep_imports(root: &Path) {
+///
+/// An import whose note a run of the app holds ([`note_held`]: another window of it on a computer,
+/// importing now) is left alone, and one half made goes only once nothing in it has changed for
+/// [`IMPORT_KEPT`] before `now`: where a note can't be held (an earlier version's, a storage that
+/// keeps no holds, a copy synced from another computer) that is what tells its run has ended. A
+/// link is never followed.
+fn sweep_imports(root: &Path, now: SystemTime) {
     let own = std::process::id().to_string();
-    let inside = |d: &PathBuf| if d.join(STACK_FILE).is_file() { folders(d) } else { Vec::new() };
-    let dirs: Vec<PathBuf> = folders(root).iter().flat_map(|d| std::iter::once(d.clone()).chain(inside(d))).collect();
-    for dir in dirs {
+    for dir in gallery_folders(root) {
         if let Some(run) = making_run(&dir)
             && run.trim() != own
+            && !is_link(&dir)
+            && !note_held(&dir)
         {
             if made_whole(&dir) {
                 log::warn!("an artwork noted as being made by a run that has ended is whole, kept: {}", dir.display());
@@ -432,12 +485,270 @@ fn sweep_imports(root: &Path) {
                         log::warn!("an import's note: {e}");
                     }
                 }
-            } else {
+            } else if last_change(&dir).is_some_and(|at| now.duration_since(at).is_ok_and(|since| since >= IMPORT_KEPT))
+            {
                 log::warn!("an import cut short by the app stopping, taken away: {}", dir.display());
                 let _ = fs::remove_dir_all(&dir);
             }
         }
     }
+}
+
+/// When anything in the folder `dir` (it too) last changed, through no link; none if anything in it
+/// can't be read.
+fn last_change(dir: &Path) -> Option<SystemTime> {
+    let changed = |p: &Path| fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
+    let mut last = changed(dir)?;
+    let mut look = vec![dir.to_path_buf()];
+    while let Some(at) = look.pop() {
+        for entry in fs::read_dir(&at).ok()? {
+            let entry = entry.ok()?;
+            last = last.max(changed(&entry.path())?);
+            if entry.file_type().ok()?.is_dir() {
+                look.push(entry.path());
+            }
+        }
+    }
+    Some(last)
+}
+
+/// Takes away the folders of new canvases a run of the app that ended left before their first save
+/// (the app stopped with one open), in the gallery and in its stacks: no artwork, never shown, and
+/// nothing else would take them away. Only a folder the gallery made for a new canvas and noted so
+/// ([`UNSAVED`], named as [`fresh_name`] names one) holding no file but that note and its
+/// time-lapse's frames and settings, and at least one of those, no link, and nothing in it changed
+/// for [`UNSAVED_KEPT`] before `now`. One holding any other file (a document, whole or not, a layer,
+/// a thumbnail, a save's files beside their places, a stack's name, an import's note, a file a
+/// computer's file browser leaves, anyone else's file) is kept as it is, and so is one open in this
+/// run or saved into now. The artworks' folder can be one people see and copy (on a computer), so a
+/// folder without the note (an earlier version's, a copy's, someone's own), an empty one, and one of
+/// empty folders always stay; a link is never followed.
+///
+/// A folder found so is renamed out of the way first ([`GONE`]) and looked at once more there: anything
+/// that came into it meanwhile (another run of the app saving into it) puts it back under its name,
+/// whole. One a sweep cut short left so is settled at the next ([`settle_gone`]); a document beside
+/// a note (the app ended as a first save was put in place) takes the note away.
+pub(crate) fn sweep_unsaved(root: &Path, now: SystemTime) {
+    let _keeping = keeping();
+    for dir in gallery_folders(root) {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { continue };
+        if let Some(was) = name.strip_prefix('.').and_then(|n| n.strip_suffix(GONE)).filter(|n| is_fresh_name(n)) {
+            settle_gone(&dir, &dir.with_file_name(was), now);
+        } else if is_fresh_name(name) {
+            take_if_left(&dir, now);
+        }
+    }
+}
+
+/// The folders in the gallery and in its stacks (named ones), none looked into through a link.
+fn gallery_folders(root: &Path) -> Vec<PathBuf> {
+    let inside = |d: &PathBuf| if !is_link(d) && d.join(STACK_FILE).is_file() { folders(d) } else { Vec::new() };
+    folders(root).iter().flat_map(|d| std::iter::once(d.clone()).chain(inside(d))).collect()
+}
+
+/// Whether `path` is a link (a symbolic link, or on Windows a junction too).
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// The fresh-named folder `dir` taken away if a new canvas left it before its first save (see
+/// [`sweep_unsaved`]).
+fn take_if_left(dir: &Path, now: SystemTime) {
+    if is_link(dir) || !dir.join(UNSAVED).exists() {
+        return;
+    }
+    // a document there: never taken; one that reads is an artwork, its note left by a run that
+    // ended as its first save was put in place (or by an import that writes no note's end)
+    if dir.join(ARTWORK_FILE).exists() {
+        if crate::project::whole_document(&dir.join(ARTWORK_FILE)) {
+            artwork_made(dir);
+        }
+        return;
+    }
+    let in_use = || crate::folders::is_open(dir) || crate::project::being_saved(dir);
+    if in_use() || !left_unsaved(dir, now, true) {
+        return;
+    }
+    let Some(gone) = dir.file_name().map(|n| dir.with_file_name(format!(".{}{GONE}", n.to_string_lossy()))) else {
+        return;
+    };
+    // something under that name already: nothing done
+    if fs::symlink_metadata(&gone).is_ok() {
+        return;
+    }
+    sweep_hook::taking(dir);
+    // (in use by another program, or gone: kept, or nothing to do)
+    if let Err(e) = fs::rename(dir, &gone) {
+        log::warn!("a new canvas's folder left before its first save, not moved out of the way: {e}");
+        return;
+    }
+    if !in_use() && left_unsaved(&gone, now, true) {
+        log::warn!("a new canvas left before its first save, its folder taken away: {}", dir.display());
+        take_away(&gone);
+    } else {
+        put_back(&gone, dir);
+    }
+}
+
+/// A folder a sweep cut short left under its passing name (see [`sweep_unsaved`]), `dir` its own:
+/// taken away if it still is one a new canvas left (with or without a frame: it was being taken
+/// away), left as it is a while yet if it is but changed lately, else put back under its name (if
+/// that is free).
+fn settle_gone(gone: &Path, dir: &Path, now: SystemTime) {
+    if is_link(gone) {
+        return;
+    }
+    match unsaved_changed(gone, false) {
+        Some(changed) if now.duration_since(changed).is_ok_and(|since| since >= UNSAVED_KEPT) => {
+            log::warn!("a new canvas's folder a sweep cut short left, taken away: {}", gone.display());
+            take_away(gone);
+        }
+        Some(_) => {}
+        None if fs::symlink_metadata(dir).is_err() => put_back(gone, dir),
+        None => log::warn!("a folder a sweep cut short left, its name taken since, kept: {}", gone.display()),
+    }
+}
+
+/// The folder `gone` put back as `dir`.
+fn put_back(gone: &Path, dir: &Path) {
+    log::warn!("a folder changed as the gallery was taking it away, kept: {}", dir.display());
+    if let Err(e) = fs::rename(gone, dir) {
+        log::warn!("putting it back under its name: {e}");
+    }
+}
+
+/// Takes away the folder `dir` a new canvas left, its note last: one that can't be taken away whole
+/// still holds it, and goes at a later sweep.
+fn take_away(dir: &Path) {
+    let note = dir.join(UNSAVED);
+    let Ok(Ok(rest)) =
+        fs::read_dir(dir).map(|entries| entries.map(|e| e.map(|e| e.path())).collect::<Result<Vec<_>, _>>())
+    else {
+        return;
+    };
+    for path in rest.into_iter().filter(|p| *p != note) {
+        let taken = if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(e) = taken {
+            log::warn!("taking it away: {e}");
+            return;
+        }
+    }
+    if let Err(e) = fs::remove_file(&note).and_then(|()| fs::remove_dir(dir)) {
+        log::warn!("taking it away: {e}");
+    }
+}
+
+/// Whether the folder `dir` is one a new canvas left before its first save (see [`unsaved_changed`],
+/// a frame in it if `frame`) and nothing in it has changed for [`UNSAVED_KEPT`] before `now`.
+fn left_unsaved(dir: &Path, now: SystemTime, frame: bool) -> bool {
+    !is_link(dir) && unsaved_changed(dir, frame).is_some_and(|c| now.duration_since(c).is_ok_and(|s| s >= UNSAVED_KEPT))
+}
+
+/// When anything in the folder `dir` last changed, if it is a new canvas's left before its first
+/// save: noted so ([`UNSAVED`]), holding no file but that note and its time-lapse's, at least one of
+/// those if `frame` (see [`sweep_unsaved`]). None if it holds any other file, a link, a file a
+/// computer's file browser leaves (see [`browser_file`]), or anything in it can't be read.
+fn unsaved_changed(dir: &Path, frame: bool) -> Option<SystemTime> {
+    let changed = |p: &Path| fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
+    let mut last = changed(dir)?;
+    let mut noted = false;
+    // outside its time-lapse first: any file there ends the look, before the frames are gone through
+    let mut look = vec![dir.to_path_buf()];
+    let mut lapse = Vec::new();
+    while let Some(at) = look.pop() {
+        for entry in fs::read_dir(&at).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            let path = entry.path();
+            last = last.max(changed(&path)?);
+            let top = at == dir;
+            if kind.is_symlink() {
+                return None;
+            } else if top && kind.is_file() && entry.file_name() == UNSAVED {
+                noted = true;
+            } else if !kind.is_dir() {
+                return None;
+            } else if top && entry.file_name() == TIME_LAPSE {
+                lapse.push(path);
+            } else {
+                look.push(path);
+            }
+        }
+    }
+    if !noted {
+        return None;
+    }
+    let mut frames = 0;
+    while let Some(at) = lapse.pop() {
+        for entry in fs::read_dir(&at).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            last = last.max(changed(&entry.path())?);
+            if kind.is_dir() {
+                lapse.push(entry.path());
+            } else if kind.is_file() && !browser_file(&entry.file_name()) {
+                frames += 1;
+            } else {
+                return None;
+            }
+        }
+    }
+    (frames > 0 || !frame).then_some(last)
+}
+
+/// Whether `name` is a file a computer's file browser leaves in a folder someone looked at in it
+/// (or a hidden one, as theirs are): never one of a time-lapse's.
+fn browser_file(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_lowercase();
+    name.starts_with('.') || ["desktop.ini", "thumbs.db", "ehthumbs.db", "icon\r"].contains(&name.as_str())
+}
+
+/// What runs as the gallery's sweep is about to take a folder away (see [`sweep_unsaved`]), once it
+/// has found it left: in tests, something writing into it at that moment.
+#[cfg(test)]
+pub(crate) mod sweep_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static TAKING: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// What runs, on this thread, as the sweep is about to take a folder away (none: nothing).
+    pub(crate) fn on_taking(hook: Option<Hook>) {
+        TAKING.with(|h| *h.borrow_mut() = hook);
+    }
+
+    pub(crate) fn taking(dir: &Path) {
+        TAKING.with(|h| {
+            if let Some(hook) = h.borrow_mut().as_mut() {
+                hook(dir);
+            }
+        });
+    }
+}
+
+#[cfg(not(test))]
+mod sweep_hook {
+    pub(crate) fn taking(_: &std::path::Path) {}
+}
+
+/// Whether `name` is one [`fresh_name`] makes: a random UUID, lower case.
+pub(crate) fn is_fresh_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, &c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
+        })
+        && b.get(14) == Some(&b'4')
+        && matches!(b.get(19).copied(), Some(b'8' | b'9' | b'a' | b'b'))
 }
 
 /// Whether the folder `dir`, noted as being made, got to its end: its last file is there, the
@@ -485,6 +796,10 @@ fn copy_dir(from: &Path, to: &Path, last: Option<&str>) -> std::io::Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
+        // a copy is an artwork already, never a new canvas's folder (see `UNSAVED`)
+        if entry.file_name() == UNSAVED {
+            continue;
+        }
         if entry.file_type()?.is_dir() {
             // a copy starts with no kept version of its own (see `previous.rs`)
             if crate::previous::is_version_folder(&entry.file_name().to_string_lossy()) {
@@ -508,15 +823,18 @@ fn copy_dir(from: &Path, to: &Path, last: Option<&str>) -> std::io::Result<()> {
 
 /// The artwork in `from` copied to `to`, its own file last (a copy half made isn't an artwork in
 /// the gallery yet) and as recent as the original's (not worked on yet). Noted as being made until
-/// it is whole, as an import is: one the app stopped during is taken away when the gallery next
-/// opens, not left taking room.
+/// it is whole, as an import is: one the app stopped during is taken away by the gallery a day on,
+/// not left taking room.
 fn copy_artwork(from: &Path, to: &Path) -> std::io::Result<()> {
     let making = Importing::begin(to);
-    // a copy that couldn't be finished (the storage full) goes whole: it would only take room
-    copy_dir(from, to, Some(ARTWORK_FILE)).inspect_err(|e| {
+    // a copy that couldn't be finished (the storage full) goes whole: it would only take room (its
+    // note let go first: one held open isn't taken away at once everywhere)
+    if let Err(e) = copy_dir(from, to, Some(ARTWORK_FILE)) {
         log::warn!("copying an artwork: {e}");
+        drop(making);
         let _ = fs::remove_dir_all(to);
-    })?;
+        return Err(e);
+    }
     crate::project::cut_short::step();
     let when = fs::metadata(from.join(ARTWORK_FILE)).and_then(|m| m.modified());
     if let (Ok(when), Ok(file)) = (when, fs::File::options().write(true).open(to.join(ARTWORK_FILE))) {
@@ -557,7 +875,11 @@ fn read_artwork(dir: &Path) -> Option<GalleryArtwork> {
 /// `project::finish_first_save`): not one being imported. True if it was.
 fn finish_first_save(dir: &Path) -> bool {
     let _keeping = keeping();
-    !being_made(dir) && crate::project::finish_first_save(dir)
+    let finished = !being_made(dir) && crate::project::finish_first_save(dir);
+    if finished {
+        artwork_made(dir);
+    }
+    finished
 }
 
 /// Mends an artwork folder whose artwork file is gone or unreadable from a whole copy a save cut
@@ -682,6 +1004,14 @@ impl ArtworkStore {
     /// The artworks kept in `root`, read as they are (nothing swept up: for reading and adding to
     /// a gallery the app has open already).
     pub(crate) fn reading(root: PathBuf) -> ArtworkStore {
+        ArtworkStore { root }
+    }
+
+    /// The artworks kept in `root` (see [`ArtworkStore::open`]), opened at `now`: a test's own time.
+    pub(crate) fn opened_at(root: PathBuf, now: SystemTime) -> ArtworkStore {
+        let _ = fs::create_dir_all(&root);
+        sweep_imports(&root, now);
+        sweep_unsaved(&root, now);
         ArtworkStore { root }
     }
 
@@ -833,13 +1163,19 @@ impl ArtworkStore {
 
 #[uniffi::export]
 impl ArtworkStore {
-    /// The artworks kept in `root` (made if it isn't there).
+    /// The artworks kept in `root` (made if it isn't there). What runs of the app that ended left
+    /// that is no artwork is taken away: imports cut short, and new canvases never saved.
     #[uniffi::constructor]
     pub fn open(root: String) -> Arc<ArtworkStore> {
-        let root = PathBuf::from(root);
-        let _ = fs::create_dir_all(&root);
-        sweep_imports(&root);
-        Arc::new(ArtworkStore { root })
+        Arc::new(Self::opened_at(PathBuf::from(root), SystemTime::now()))
+    }
+
+    /// The artworks kept in `root`, read as they are: nothing swept up, as [`ArtworkStore::open`]
+    /// does. For what reads the gallery while the app may have it open (the home screen's widget,
+    /// shown again after every save): a sweep each time would hold up the gallery while it ran.
+    #[uniffi::constructor]
+    pub fn for_reading(root: String) -> Arc<ArtworkStore> {
+        Arc::new(Self::reading(PathBuf::from(root)))
     }
 
     pub fn root(&self) -> String {
@@ -871,6 +1207,11 @@ impl ArtworkStore {
         let at = self.at(folder.filter(|f| Path::new(f).join(STACK_FILE).is_file()));
         let dir = at.join(fresh_name());
         let _ = fs::create_dir_all(&dir);
+        // a new canvas's until its first save is in place (see `UNSAVED`); without the note the
+        // folder is never taken away unsaved
+        if let Err(e) = crate::storage::write(dir.join(UNSAVED), std::process::id().to_string()) {
+            log::warn!("noting a new artwork's folder: {e}");
+        }
         dir.to_string_lossy().into_owned()
     }
 
@@ -909,7 +1250,7 @@ impl ArtworkStore {
         if dir.join(STACK_FILE).is_file() {
             // each artwork in a folder of its own name, so no two in the gallery share one; the
             // stack's own file last, and noted as being made until then: a copy half made isn't a
-            // stack in the gallery yet (one the app stopped during is taken away when it next opens)
+            // stack in the gallery yet (one the app stopped during is taken away by the gallery a day on)
             let making = Importing::begin(&copy);
             let inside: Vec<String> = self
                 .order(&dir)
@@ -934,6 +1275,7 @@ impl ArtworkStore {
             };
             // none of them copied, or its name not kept (the storage full): no copy left
             if inside.is_empty() || !named() {
+                drop(making);
                 let _ = fs::remove_dir_all(&copy);
                 return copy.to_string_lossy().into_owned();
             }
@@ -1243,6 +1585,7 @@ pub fn unpack_artwork_file(path: String, dir: String) -> bool {
         Ok(())
     });
     if wrote.is_err() {
+        drop(importing);
         if let Ok(entries) = fs::read_dir(root) {
             for entry in entries.flatten() {
                 let path = entry.path();

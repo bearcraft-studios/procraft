@@ -1485,6 +1485,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         }
         return Err(e);
     }
+    // an artwork's folder now, no longer a new canvas's (see `gallery::UNSAVED`)
+    crate::gallery::artwork_made(dir);
     for (id, hash, _) in &layers {
         saved.layers.insert(*id, *hash);
     }
@@ -2884,6 +2886,13 @@ impl Drop for SavingInto {
 /// from a save cut short).
 pub(crate) fn being_saved(dir: &Path) -> bool {
     SAVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|d| d == dir)
+}
+
+/// A save being written into `dir` (see [`being_saved`]) while what this returns is held: a save
+/// caught part way, for tests.
+#[cfg(test)]
+pub(crate) fn saving_into(dir: &Path) -> impl Sized {
+    SavingInto::begin(dir)
 }
 
 /// Whether the file at `path` holds an artwork's document whole.

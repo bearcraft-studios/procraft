@@ -26,8 +26,8 @@ fn open(root: &Path) -> Arc<ArtworkStore> {
     ArtworkStore::open(root.to_string_lossy().into_owned())
 }
 
-/// The app started again: the notes of what the run before was making (an import, a copy) are a
-/// run's that has ended.
+/// The app started again a day and more later: the notes of what the run before was making (an
+/// import, a copy) are a run's that has ended, held by none (see `gallery::sweep_imports`).
 fn start_again(root: &Path) -> Arc<ArtworkStore> {
     fn note_ended(at: &Path, depth: u32) {
         for entry in fs::read_dir(at).into_iter().flatten().flatten() {
@@ -40,7 +40,13 @@ fn start_again(root: &Path) -> Arc<ArtworkStore> {
         }
     }
     note_ended(root, 0);
-    open(root)
+    open_later(root)
+}
+
+/// The gallery opened a day and more from now, with no run of the app on but this one.
+fn open_later(root: &Path) -> Arc<ArtworkStore> {
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(25 * 60 * 60);
+    Arc::new(ArtworkStore::opened_at(root.to_path_buf(), later))
 }
 
 /// An artwork named `name` in `folder` (a stack's, or the gallery), as a save writes its document.
@@ -497,8 +503,8 @@ fn a_gallery_an_earlier_version_worked_in_keeps_every_artwork_and_tells_what_it_
     fs::write(damaged.join("artwork.json"), &whole_document[..whole_document.len() / 2]).unwrap();
     let kept_as_it_was = [(later.clone(), files_in(&later)), (damaged.clone(), files_in(&damaged))];
 
-    // this version again
-    let store = open(&root);
+    // this version again, a day and more later
+    let store = open_later(&root);
     let shown_after = all_shown(&store);
     let noted_left =
         noted.iter().filter(|d| ["making.run", "import.run"].iter().any(|n| Path::new(d).join(n).exists())).count();
@@ -605,4 +611,197 @@ fn an_artwork_file_the_app_stopped_unpacking_is_in_the_gallery_whole_or_not_at_a
     assert_eq!(runs.len(), 6);
     assert!(runs[..4].iter().all(|r| (r.1, r.2) == (0, false)), "{runs:?}");
     assert!(runs[4..].iter().all(|r| (r.1, r.2) == (1, true)), "{runs:?}");
+}
+
+/// A new canvas the app was ended with open, before its first save, leaves a folder holding only its
+/// time-lapse (and the note the gallery made it with): never in sight, it stayed for good. The
+/// gallery takes such a folder away when it opens, in the gallery and in a stack, once nothing in it
+/// has changed for a week; never a folder holding any other file at all (each one here holds a
+/// time-lapse frame too, so only that file tells it apart), one open in this run, or one changed
+/// lately: those stay byte for byte, but for the note beside a document that reads.
+#[test]
+fn a_new_canvas_left_before_its_first_save_goes_and_nothing_holding_a_canvas_file_does() {
+    use std::time::{Duration, SystemTime};
+    let root = root("unsaved");
+    let store = open(&root);
+    let put = |dir: &str, file: &str, bytes: &[u8]| {
+        let path = Path::new(dir).join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    };
+    let frame = |dir: &str| put(dir, "timelapse/frame-000000.jpg", b"frame");
+    let doc = |name: &str| serde_json::json!({ "name": name, "document": { "width": 8, "height": 8 } }).to_string();
+
+    // left before a first save: a frame taken (with the time-lapse's settings), one with the first
+    // save's folder made and nothing in it yet, and in a stack
+    let stack = store.stack(vec![artwork(&store, "A", None), artwork(&store, "B", None)]);
+    let unsaved = [store.new_folder(None), store.new_folder(None), store.new_folder(Some(stack))];
+    frame(&unsaved[0]);
+    put(&unsaved[0], "timelapse/settings.json", b"{}");
+    fs::create_dir_all(Path::new(&unsaved[1]).join("layers")).unwrap();
+    frame(&unsaved[1]);
+    frame(&unsaved[2]);
+    // a stack whose only folder is one left so (its artwork taken out): hidden too
+    let lone = store.stack(vec![artwork(&store, "C", None), artwork(&store, "D", None)]);
+    let lone_unsaved = store.new_folder(Some(lone.clone()));
+    frame(&lone_unsaved);
+    for e in store.list(Some(lone.clone())) {
+        let GalleryEntry::Artwork { artwork } = e else { continue };
+        store.move_entry(artwork.dir, 0, Some(store.root()));
+    }
+
+    // a canvas file (or anyone's file) beside the frame: each kept as it is
+    let kept: Vec<(&str, String)> = [
+        ("a whole document", "artwork.json", doc("Whole")),
+        ("a layer, its document gone", "layers/1.png", "layer".to_owned()),
+        ("a layer written beside its place", "layers/1.png.2.tmp", "layer".to_owned()),
+        ("a thumbnail", "thumbnail.png", "thumb".to_owned()),
+        ("a first save's document beside its place", "artwork.json.3.tmp", doc("Cut short")),
+        ("a damaged document put aside", "artwork.json.damaged", "{\"name\": \"Dam".to_owned()),
+        ("an import under way in this run", "making.run", std::process::id().to_string()),
+        ("someone else's file", "notes.txt", "mine".to_owned()),
+    ]
+    .into_iter()
+    .map(|(what, file, bytes)| {
+        let dir = store.new_folder(None);
+        put(&dir, file, bytes.as_bytes());
+        frame(&dir);
+        (what, dir)
+    })
+    .collect();
+    // and one holding only a frame, open in this run
+    let open_now = store.new_folder(None);
+    frame(&open_now);
+    let session = painted("Open", 9);
+    crate::folders::opened(Path::new(&open_now), Arc::downgrade(&session));
+    // what is in each but the gallery's own note
+    let own = |dir: &str| -> Vec<(String, Vec<u8>)> {
+        files_in(Path::new(dir)).into_iter().filter(|(n, _)| n != crate::gallery::UNSAVED).collect()
+    };
+    let before: Vec<_> = kept.iter().map(|(_, d)| own(d)).collect();
+    let gone = |dirs: &[&String]| dirs.iter().filter(|d| !Path::new(d.as_str()).exists()).count();
+    let all_unsaved: Vec<&String> = unsaved.iter().chain([&lone_unsaved]).collect();
+    let now = SystemTime::now();
+    let day = Duration::from_secs(24 * 60 * 60);
+
+    // changed within the week (another run's canvas being worked on): the gallery opening leaves them
+    let store = open(&root);
+    crate::gallery::sweep_unsaved(&root, now + 6 * day);
+    assert_eq!(gone(&all_unsaved), 0, "taken away within the week");
+
+    // a week on: only those holding no canvas file go
+    crate::gallery::sweep_unsaved(&root, now + 8 * day);
+    assert_eq!(gone(&all_unsaved), all_unsaved.len(), "left, hidden");
+    assert!(Path::new(&open_now).join("timelapse").is_dir(), "an open canvas's folder taken away");
+    for ((what, dir), before) in kept.iter().zip(&before) {
+        assert_eq!(&own(dir), before, "{what}: changed or taken away");
+        let noted = Path::new(dir).join(crate::gallery::UNSAVED).exists();
+        assert_eq!(noted, *what != "a whole document", "{what}: its note");
+    }
+    println!(
+        "folders left before a first save: {} taken away; holding a canvas file: {} kept",
+        all_unsaved.len(),
+        kept.len()
+    );
+
+    // the gallery as it shows: the stack emptied by the sweep gone, nothing hidden left in the order
+    assert_eq!(all_shown(&store), ["A", "B", "C", "Cut short", "D", "Whole"]);
+    let stacks = shown(&store, None).into_iter().filter(|n| n.starts_with("Stack[")).count();
+    assert_eq!(stacks, 1, "a stack holding nothing kept");
+    assert!(!Path::new(&lone).exists(), "a stack holding nothing kept");
+    let order = fs::read_to_string(root.join("order.txt")).unwrap();
+    for dir in &all_unsaved {
+        let name = Path::new(dir.as_str()).file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!order.contains(&name), "{name} left in the order");
+    }
+    drop(session);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The artworks' folder can be one people see and put their own folders in (on a computer): the
+/// sweep of folders new canvases left takes only one named as the gallery names a new one, holding
+/// time-lapse files and nothing else (and the note the gallery made it with). A folder of someone's
+/// own name, an empty one (of either name), and one of empty folders only (an empty time-lapse folder
+/// too) stay as they are however old, the note in them or not.
+#[test]
+fn only_a_folder_named_as_a_new_canvas_holding_its_time_lapse_is_taken_away() {
+    use std::time::{Duration, SystemTime};
+    let root = root("unsaved-own");
+    let store = open(&root);
+    // every folder and file under `dir`, by its path there
+    fn tree(dir: &Path) -> Vec<String> {
+        fn walk(at: &Path, from: &Path, out: &mut Vec<String>) {
+            for entry in fs::read_dir(at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                out.push(path.strip_prefix(from).unwrap().to_string_lossy().into_owned());
+                if path.is_dir() {
+                    walk(&path, from, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+    let mkdir = |dir: &Path| fs::create_dir_all(dir).unwrap();
+    let frame = |dir: &Path| {
+        mkdir(&dir.join("timelapse"));
+        fs::write(dir.join("timelapse/frame-000000.jpg"), b"frame").unwrap();
+        // as the gallery notes a new canvas's: only the name tells these apart
+        fs::write(dir.join(crate::gallery::UNSAVED), b"1").unwrap();
+    };
+
+    let fresh = |store: &ArtworkStore| PathBuf::from(store.new_folder(None));
+    let own_empty = root.join("My sketches");
+    mkdir(&own_empty);
+    let fresh_empty = fresh(&store);
+    let fresh_hollow = fresh(&store);
+    for sub in ["timelapse", "layers/old"] {
+        mkdir(&fresh_hollow.join(sub));
+    }
+    let own_hollow = root.join("Ideas");
+    for sub in ["timelapse", "2026/december"] {
+        mkdir(&own_hollow.join(sub));
+    }
+    let own_lapse = root.join("Holiday");
+    frame(&own_lapse);
+    // a UUID's form, but not as the gallery writes one (upper case; not a random one's version)
+    let upper = root.join(crate::gallery::fresh_name().to_uppercase());
+    frame(&upper);
+    let mut other_version = crate::gallery::fresh_name().into_bytes();
+    other_version[14] = b'1';
+    let other_version = root.join(String::from_utf8(other_version).unwrap());
+    frame(&other_version);
+    // and one left by a new canvas, to see the sweep ran
+    let left = fresh(&store);
+    frame(&left);
+
+    let stay = [
+        ("someone's empty folder", &own_empty),
+        ("a new canvas's empty folder", &fresh_empty),
+        ("a new canvas's folder of empty folders", &fresh_hollow),
+        ("someone's folder of empty folders", &own_hollow),
+        ("someone's folder holding a time-lapse", &own_lapse),
+        ("a folder named in capitals", &upper),
+        ("a folder named as another UUID", &other_version),
+    ];
+    let before: Vec<_> = stay.iter().map(|(_, d)| tree(d)).collect();
+    crate::gallery::sweep_unsaved(&root, SystemTime::now() + Duration::from_secs(8 * 24 * 60 * 60));
+    assert!(!left.exists(), "a new canvas's folder holding only its time-lapse kept");
+    for ((what, dir), before) in stay.iter().zip(&before) {
+        assert!(dir.is_dir(), "{what}: taken away");
+        assert_eq!(&tree(dir), before, "{what}: changed");
+    }
+    println!("folders of other names or holding no file: {} kept", stay.len());
+
+    // every name the gallery gives a new folder is one the sweep knows
+    for _ in 0..2000 {
+        let name = PathBuf::from(store.new_folder(None));
+        let n = name.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(crate::gallery::is_fresh_name(&n), "{n}");
+        assert!(name.join(crate::gallery::UNSAVED).is_file(), "{n} not noted as a new canvas's");
+        fs::remove_dir_all(&name).unwrap();
+    }
+    let _ = fs::remove_dir_all(&root);
 }

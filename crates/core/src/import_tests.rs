@@ -109,8 +109,9 @@ fn a_psd_of_more_layers_than_any_canvas_holds_is_turned_away_whole_leaving_nothi
     let dir = store.new_folder(None);
     let outcome = import_psd(path.to_string_lossy().into_owned(), dir.clone(), "Many".to_owned());
     assert_eq!(outcome, PsdOutcome::TooManyLayers { most: 1000 });
-    // nothing written: no artwork, no layer, nothing in the gallery
-    let written: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    // nothing written: no artwork, no layer, nothing in the gallery (only the new folder's own note)
+    let written: Vec<_> =
+        fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != "unsaved.new").collect();
     assert!(written.is_empty(), "{written:?}");
     assert!(listed(&store).is_empty());
     assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -119,11 +120,11 @@ fn a_psd_of_more_layers_than_any_canvas_holds_is_turned_away_whole_leaving_nothi
 
 /// An import the app stopped during is never an artwork while its note says it is being made, and
 /// one a run that has ended left half made (its document not written: written last) goes when the
-/// gallery next opens. One that got to its end and kept its note (the app stopped just as it was to
-/// take it away, or something held the note a moment) is whole: it stays, its note taken away. It was
-/// taken away with the rest, a whole artwork lost.
+/// gallery opens a day on. One that got to its end and kept its note (the app stopped just as it was
+/// to take it away, or something held the note a moment) is whole: it stays, its note taken away at
+/// once. It was taken away with the rest, a whole artwork lost.
 #[test]
-fn an_import_the_app_stopped_during_is_never_an_artwork_and_goes_when_the_gallery_next_opens() {
+fn an_import_the_app_stopped_during_is_never_an_artwork_and_goes_when_the_gallery_opens_a_day_on() {
     let root = folder("psd-cut-short");
     let gallery = root.join("gallery");
     let store = ArtworkStore::open(gallery.to_string_lossy().into_owned());
@@ -155,7 +156,12 @@ fn an_import_the_app_stopped_during_is_never_an_artwork_and_goes_when_the_galler
     for dir in [&ended, &cut] {
         fs::write(Path::new(dir).join("making.run"), "1").unwrap();
     }
-    let again = ArtworkStore::open(gallery.to_string_lossy().into_owned());
+    let soon = ArtworkStore::open(gallery.to_string_lossy().into_owned());
+    assert!(Path::new(&cut).exists(), "taken away within the day");
+    assert!(!Path::new(&ended).join("making.run").exists());
+    assert_eq!(listed(&soon).len(), 2);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(25 * 60 * 60);
+    let again = std::sync::Arc::new(ArtworkStore::opened_at(gallery.clone(), later));
     assert!(!Path::new(&cut).exists());
     assert!(!Path::new(&ended).join("making.run").exists());
     let mut names = listed(&again);

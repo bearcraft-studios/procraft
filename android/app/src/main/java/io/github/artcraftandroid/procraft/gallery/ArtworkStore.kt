@@ -46,8 +46,14 @@ class Pick(val entries: List<GalleryEntry>, val artworks: List<Artwork>, val can
  * kept by the shared core (crates/core gallery.rs): their order (new folders first, newest first,
  * keeping their place from then on; only a drag moves them), stacks and names.
  */
-class ArtworkStore(val root: File) {
-    private val core = CoreArtworkStore.open(root.path)
+class ArtworkStore private constructor(val root: File, private val core: CoreArtworkStore) {
+    /** The app's gallery: what runs of the app that ended left that is no artwork is taken away as it opens. */
+    constructor(root: File) : this(root, CoreArtworkStore.open(root.path))
+
+    companion object {
+        /** The gallery in [root], only read: nothing taken away (the home screen's widget, which reads it after every save). */
+        fun reading(root: File): ArtworkStore = ArtworkStore(root, CoreArtworkStore.forReading(root.path))
+    }
 
     /** [at] as the core names a folder: none for the gallery. */
     private fun folder(at: File): String? = at.takeIf { it != root }?.path

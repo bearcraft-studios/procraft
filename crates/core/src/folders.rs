@@ -1149,6 +1149,8 @@ pub(crate) fn bring_package_named(
             Ok(dir)
         }
         Err(e) => {
+            // (its note let go first: one held open isn't taken away at once everywhere)
+            drop(importing);
             let _ = std::fs::remove_dir_all(&dir);
             Err(e)
         }

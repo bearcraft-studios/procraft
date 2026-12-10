@@ -76,6 +76,8 @@ mod frame_loop;
 mod gallery;
 #[cfg(test)]
 mod gallery_kept_tests;
+#[cfg(test)]
+mod gallery_sweep_tests;
 mod gestures;
 mod gradients;
 mod grain_store;
