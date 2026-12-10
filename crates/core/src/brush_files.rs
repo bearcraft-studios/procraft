@@ -87,7 +87,7 @@ impl CanvasSession {
 
     /// `brush` as a file with the grain image [`Self::brush_pictures`] writes keeps it.
     fn as_written(&self, brush: Brush) -> Brush {
-        let side = self.full_grain(&brush).map_or(TEXTURE_SIZE as u32, |(side, _)| side);
+        let side = self.full_grain(&brush).map_or_else(|| written_grain_side(&brush), |(side, _)| side);
         brush.with_grain_image_width(side)
     }
 
@@ -114,7 +114,10 @@ impl CanvasSession {
             shape: self.shape_png(brush),
             grain: match self.full_grain(brush) {
                 Some((side, pixels)) => Some(sized_gray_png(side, side, &pixels)),
-                None => grain_pixels(brush).map(|p| gray_png(&p)),
+                None => grain_pixels(brush).map(|p| {
+                    let (side, pixels) = written_grain(brush, p);
+                    sized_gray_png(side, side, &pixels)
+                }),
             },
             metallic: material_pixels(&brush.metallic).map(|p| gray_png(&p)),
             roughness: material_pixels(&brush.roughness).map(|p| gray_png(&p)),
@@ -3143,6 +3146,53 @@ pub(crate) fn grain_pixels(b: &Brush) -> Option<Vec<u8>> {
         return Some(s.pixels.to_vec());
     }
     b.grain.image.and_then(textures::grain_image).map(|g| g.pixels)
+}
+
+/// The most scale a brush file's grain has: its slider's end, the tile 16 times the picture's width
+/// (over root two, fixed to the canvas).
+const MOST_FILE_GRAIN_SCALE: f32 = 16.0;
+
+/// The side a grain picture of ours ([`TEXTURE_SIZE`] a side) is written at for `brush`: doubled
+/// (up to [`FULL_GRAIN_MOST`]) while a grain fixed to the canvas tiles so widely that the most
+/// scale a file has couldn't keep its tile at the picture's width (a stock grain's stand-in tiles
+/// as widely as the stock picture it stands in for: Quicksilver's 4039 px tile came back 2896 px).
+fn written_grain_side(brush: &Brush) -> u32 {
+    let mut side = TEXTURE_SIZE;
+    if brush.grain.mode == procraft_engine::brush::GrainMode::Texturized && brush.grain_file_now().is_some() {
+        let tile = brush.grain_tile();
+        while side < FULL_GRAIN_MOST && tile * std::f32::consts::SQRT_2 / side as f32 > MOST_FILE_GRAIN_SCALE {
+            side *= 2;
+        }
+    }
+    side as u32
+}
+
+/// A grain picture of ours, `pixels` ([`TEXTURE_SIZE`] a side, tiling), as a file is to have it
+/// for `brush` (see [`written_grain_side`]): drawn bigger, read between its pixels as a tiled grain
+/// is. Its side and pixels.
+fn written_grain(brush: &Brush, pixels: Vec<u8>) -> (u32, Vec<u8>) {
+    let n = TEXTURE_SIZE;
+    let side = written_grain_side(brush) as usize;
+    if side <= n || pixels.len() != n * n {
+        return (n as u32, pixels);
+    }
+    let k = (side / n) as f32;
+    let at = |x: isize, y: isize| {
+        let (x, y) = (x.rem_euclid(n as isize) as usize, y.rem_euclid(n as isize) as usize);
+        f32::from(pixels.get(y * n + x).copied().unwrap_or(0))
+    };
+    let bigger = (0..side * side)
+        .map(|i| {
+            let (x, y) = (((i % side) as f32 + 0.5) / k - 0.5, ((i / side) as f32 + 0.5) / k - 0.5);
+            let (x0, y0) = (x.floor(), y.floor());
+            let (tx, ty) = (x - x0, y - y0);
+            let (x0, y0) = (x0 as isize, y0 as isize);
+            let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+            let bottom = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+            (top * (1.0 - ty) + bottom * ty).round().clamp(0.0, 255.0) as u8
+        })
+        .collect();
+    (side as u32, bigger)
 }
 
 /// A metalness or roughness source as an image, if it has one.

@@ -12223,6 +12223,42 @@ fn layers_export_as_animations() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// An onion skin's colour takes the place of its frame's own, as covering as they were (as the
+/// reference shows it: a red one turns a blue stroke red, not the magenta a screen gives); black,
+/// the colours' start, leaves the frame in its own colours.
+#[test]
+fn an_onion_skin_s_colour_takes_the_place_of_its_frame_s_colours() {
+    let Some(s) = session(40, 40) else { return };
+    s.set_brush_size(0.6);
+    s.set_color(0.0, 0.0, 1.0);
+    s.stroke_begin(PointerKind::Finger, vec![sample(20.0, 20.0, 0.0)]);
+    s.stroke_end(vec![]);
+    s.add_layer();
+    assert!(s.set_animation_assist(true));
+    assert_eq!(s.current_frame(), Some(1));
+    let shown = |before: [f32; 3], opacity: f32| {
+        let mut settings = s.animation_settings().unwrap();
+        (settings.before, settings.onion_opacity) = (before.to_vec(), opacity);
+        s.set_animation_settings(settings);
+        let mut st = s.shared.lock();
+        let st = &mut *st;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render(gpu, &mut st.doc, None);
+        let rgba = canvas.read_composite(gpu).unwrap();
+        let i = (20 * 40 + 20) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2]]
+    };
+    let own = shown([0.0; 3], 1.0);
+    let red = shown([1.0, 0.0, 0.0], 1.0);
+    // at 60% (shown at 36%), over the white below
+    let faint = shown([1.0, 0.0, 0.0], 0.6);
+    eprintln!("the blue dot's onion: black {own:?}, red {red:?}, red at 60% {faint:?}");
+    assert!(own[0] < 40 && own[1] < 40 && own[2] > 215, "black: its own blue {own:?}");
+    assert!(red[0] > 215 && red[1] < 40 && red[2] < 40, "red: red, not magenta {red:?}");
+    assert!(faint[0] > 245 && faint[1].abs_diff(faint[2]) <= 2, "red at 36% over white: pink {faint:?}");
+    assert!((150..=180).contains(&faint[1]), "as faint as the frame's own would be {faint:?}");
+}
+
 #[test]
 fn animation_assist_shows_onion_skins_and_plays() {
     let Some(s) = session(40, 40) else { return };

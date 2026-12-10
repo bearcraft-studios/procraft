@@ -1908,7 +1908,7 @@ struct LayerUniform {
     stroke_on_mask: f32,
     /// How the stroke blends into the layer (a blend mode's number).
     stroke_blend: u32,
-    /// An onion skin's colour, screened over the layer, and how much (none at 0).
+    /// An onion skin's colour, in place of the layer's own, and how much (none at 0).
     tint: [f32; 4],
     /// The stroke's texturized grain turned, radians, and how it and the burnt edges combine
     /// with the stroke (blend modes' numbers).
@@ -1972,6 +1972,13 @@ impl Default for LayerUniform {
             grain_start: [0.0; 4],
         }
     }
+}
+
+/// An onion skin's colour as a layer's tint: its pixels take the colour, as covering as they
+/// were; black (the colours' start) leaves the frame in its own colours.
+fn onion_tint(color: [f32; 3]) -> [f32; 4] {
+    let black = color.iter().all(|c| *c <= 0.5 / 255.0);
+    [color[0], color[1], color[2], if black { 0.0 } else { 1.0 }]
 }
 
 /// How a layer shows besides its own settings: Animation Assist's onion skins.
@@ -14498,9 +14505,7 @@ impl Canvas {
         let look_of = |id: LayerId| match (animation, focus, frames.iter().position(|f| *f == id)) {
             (Some(a), Some(c), Some(i)) => match animation::look(a, i, frames.len(), c, self.play_frame.is_some()) {
                 FrameLook::Shown => Some(Look::PLAIN),
-                FrameLook::Onion { color, opacity } => {
-                    Some(Look { tint: [color[0], color[1], color[2], 1.0], opacity })
-                }
+                FrameLook::Onion { color, opacity } => Some(Look { tint: onion_tint(color), opacity }),
                 FrameLook::Hidden => None,
             },
             _ => Some(Look::PLAIN),
@@ -14542,8 +14547,8 @@ impl Canvas {
                         continue;
                     }
                     // its members straight onto what is below (an onion skin's frame on its own,
-                    // to be tinted whole)
-                    if layer.passes_through() && look.tint[3] == 0.0 {
+                    // to be faded and tinted whole)
+                    if layer.passes_through() && look.tint[3] == 0.0 && look.opacity >= 1.0 {
                         let members = doc.members(Some(id));
                         self.composite_items(gpu, doc, encoder, uniforms, rect, &members, false, stack, current);
                         continue;

@@ -93,7 +93,7 @@ impl Animation {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FrameLook {
     Shown,
-    /// An onion skin: screened with `color` (black: unchanged) and at `opacity`.
+    /// An onion skin: in `color` (black: its own colours) and at `opacity`.
     Onion {
         color: [f32; 3],
         opacity: f32,

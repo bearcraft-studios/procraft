@@ -33,7 +33,7 @@ struct LayerUniform {
     // how the stroke blends into the layer: a blend mode's number (0: normal) in the low byte,
     // with STROKE_LUMINANCE for luminance blending
     stroke_blend: u32,
-    // an onion skin's colour (rgb), screened over the layer, and how much (a)
+    // an onion skin's colour (rgb), taking the place of the layer's own, and how much (a)
     tint: vec4<f32>,
     // the stroke's texturized grain turned, radians, and how it and the burnt edges combine with
     // the stroke (blend modes' numbers)
@@ -350,8 +350,8 @@ fn layer_color(p: vec2<i32>) -> vec4<f32> {
         c = c * base;
     }
     if (lu.tint.a > 0.0) {
-        // screen, premultiplied: black leaves the layer as it is
-        c = vec4<f32>(mix(c.rgb, c.rgb + lu.tint.rgb * (vec3<f32>(c.a) - c.rgb), lu.tint.a), c.a);
+        // the colour in place of the layer's own, premultiplied: as covering as the layer was
+        c = vec4<f32>(mix(c.rgb, lu.tint.rgb * c.a, lu.tint.a), c.a);
     }
     return c * lu.opacity;
 }
