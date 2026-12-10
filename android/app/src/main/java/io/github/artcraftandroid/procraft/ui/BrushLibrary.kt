@@ -12,7 +12,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -1141,7 +1140,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
 }
 
 /** A button a swiped brush shows: its icon and label, its colours, and what it does. */
-private class SwipeAction(val icon: ImageVector, val label: String, val fill: Color = SwipeFill, val ink: Color = SwipeInk, val onClick: () -> Unit)
+internal class SwipeAction(val icon: ImageVector, val label: String, val fill: Color = SwipeFill, val ink: Color = SwipeInk, val onClick: () -> Unit)
 
 /**
  * Where the library's lists stand (for when it closes), and where they start as it opens (see
@@ -1193,7 +1192,7 @@ private suspend fun revealRow(state: LazyListState, index: Int) {
  * springs back and is picked or let go ([onPick]).
  */
 @Composable
-private fun SwipeBrush(
+internal fun SwipeBrush(
     open: Boolean,
     onOpen: (Boolean) -> Unit,
     actions: List<SwipeAction>,
@@ -1243,10 +1242,12 @@ private fun SwipeBrush(
                 // a press held to the brush's menu isn't followed from then on (nor taken from the
                 // list, which scrolls with it)
                 if (!slides) return@pointerInput
-                detectHorizontalDragGestures(
+                // told from the list's scroll as the original's rows are (a hand scrolling quickly at a slant
+                // slid brushes open)
+                detectRowSwipe(
                     onDragStart = { fromPick = false },
                     onHorizontalDrag = { change, amount ->
-                        if (!slidesNow) return@detectHorizontalDragGestures
+                        if (!slidesNow) return@detectRowSwipe
                         change.consume()
                         scope.launch { offset.snapTo(brushSlide(offset.value, amount, width.toFloat(), reach, open)) }
                     },

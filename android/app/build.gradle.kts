@@ -191,6 +191,10 @@ android {
     buildFeatures {
         compose = true
     }
+    // Robolectric's Android for the Compose touch tests
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 androidComponents {
@@ -237,4 +241,7 @@ dependencies {
     implementation(libs.androidx.webkit)
     implementation(libs.jna) { artifact { type = "aar" } }
     testImplementation(libs.junit)
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.compose.ui.test.junit4)
+    testImplementation(libs.robolectric)
 }
