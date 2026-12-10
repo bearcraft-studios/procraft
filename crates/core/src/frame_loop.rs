@@ -131,6 +131,22 @@ pub(crate) enum Ended {
     /// The GPU device was lost while the canvas showed: nothing it holds draws again, so the
     /// render thread makes a new one (see `render.rs`).
     Lost,
+    /// The canvas's display was found to draw nothing on its Vulkan device (see
+    /// [`procraft_gpu::Canvas::check_display`]): the render thread shows it on OpenGL ES instead,
+    /// as where Vulkan couldn't make the canvas (see `device::lost::canvas_failed`).
+    Unshown,
+}
+
+/// What the run is told where the canvas's display drew nothing (see [`Ended::Unshown`]).
+pub(crate) const UNSHOWN: &str = "the canvas's display drew nothing on this GPU";
+
+/// Whether the frame loop ends for the canvas in `st` drawing nothing on its device (see
+/// [`Ended::Unshown`]): its display's check found it so, and the run can still go to OpenGL ES
+/// (see `device::lost::canvas_retried`; on OpenGL ES there is nowhere else to go, and the check's
+/// line in the log is all that comes of it).
+fn unshown(st: &crate::State) -> bool {
+    let (Some(canvas), Some(gpu)) = (st.canvas.as_ref(), st.gpu.as_ref()) else { return false };
+    canvas.display_blank() && crate::device::canvas_retried(gpu, &procraft_gpu::GpuError::Failed(UNSHOWN.to_owned()))
 }
 
 /// Draws frames into `screen` as they are asked for until the session says stop, or its device is
@@ -315,6 +331,8 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         let inked;
         // how long the frame waited for the GPU, for the stroke's lag (see `stroke_lag.rs`)
         let gpu_waited;
+        // whether the canvas was found to draw nothing here (see `unshown`)
+        let left;
         {
             let mut guard = shared.lock();
             // frames held since the image was asked for (the brush studio's pad being drawn again
@@ -364,6 +382,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             #[cfg(test)]
             let draw_began = Instant::now();
             st.draw_frame(&view, format, size, profile, started);
+            left = unshown(st);
             #[cfg(test)]
             let draw_took = draw_began.elapsed();
             #[cfg(test)]
@@ -414,6 +433,9 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         // what the frame laid (a stroke committed) may be new to save
         shared.nudge.nudge();
         presented();
+        if left {
+            return Ended::Unshown;
+        }
     }
 }
 

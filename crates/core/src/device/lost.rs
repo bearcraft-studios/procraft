@@ -1290,4 +1290,91 @@ driver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 5, by fram
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A canvas whose display draws nothing on its device (discord: a moto g56's PowerVR B-Series
+    /// on Vulkan showed only the surround and its grid): its check finds it before it is first
+    /// shown, and a run that can still go to OpenGL ES ends its frame loop after that frame
+    /// ([`crate::frame_loop::Ended::Unshown`]), the render thread then leaving Vulkan as where
+    /// Vulkan couldn't make the canvas, for this run and later starts in the build. On OpenGL ES (or
+    /// where it isn't to be had) the loop draws on.
+    #[test]
+    fn a_canvas_whose_display_draws_nothing_leaves_vulkan_for_opengl_es() {
+        use crate::frame_loop::{Ended, UNSHOWN};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let unshown = GpuError::Failed(UNSHOWN.to_owned());
+        // the run leaves Vulkan for it, once, where OpenGL ES is to be had and no backend was named
+        assert!(retried(wgpu::Backend::Vulkan, &unshown, &TWO, false, false));
+        assert!(!retried(wgpu::Backend::Gl, &unshown, &TWO, false, false), "nowhere else to go");
+        assert!(!retried(wgpu::Backend::Vulkan, &unshown, &TWO, false, true), "left already");
+        assert!(!retried(wgpu::Backend::Vulkan, &unshown, &TWO, true, false), "a backend named");
+        assert!(!retried(wgpu::Backend::Vulkan, &unshown, &[Backends::VULKAN], false, false));
+        // and leaves it as a canvas Vulkan couldn't make does, the record told for later starts in
+        // the build (see `a_build_whose_vulkan_refused_a_canvas_starts_on_opengl_until_updated`)
+        if Gpu::backends().contains(&Backends::GL) {
+            let dir = folder("unshown");
+            let losses = Mutex::new(Losses::default());
+            assert!(failed_in(&losses, Some((dir.clone(), BUILD.to_owned())), &unshown).is_some());
+            assert_eq!(
+                std::fs::read_to_string(dir.join(LOST_RECORD)).unwrap(),
+                format!(
+                    "{FAILED_SAYS}
+{BUILD}"
+                )
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // the loop itself, on this machine's device, the canvas's display made to draw nothing
+        let Some(s) = crate::tests::session(64, 64) else { return };
+        let shared = Arc::clone(&s.shared);
+        let gpu = shared.lock().gpu.clone().unwrap();
+        let leaves = canvas_retried(&gpu, &unshown);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("window"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        {
+            let mut st = shared.lock();
+            st.canvas.as_mut().unwrap().emulate_blank_display(true);
+            st.reconfigure = true;
+            st.needs_frame = true;
+            st.hidden = false;
+        }
+        let frames = Arc::new(AtomicUsize::new(0));
+        let (running, counted) = (Arc::clone(&shared), Arc::clone(&frames));
+        let thread = std::thread::spawn(move || {
+            let mut screen = Offscreen(texture);
+            crate::frame_loop::draw_loop(&running, &mut screen, || {
+                counted.fetch_add(1, Ordering::Relaxed);
+            })
+        });
+        let began = Instant::now();
+        while frames.load(Ordering::Relaxed) == 0 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(frames.load(Ordering::Relaxed) >= 1, "no frame drawn");
+        assert!(shared.lock().canvas.as_ref().unwrap().display_blank(), "the check found nothing wrong");
+        if leaves {
+            assert!(thread.is_finished(), "the loop drew on where the run could leave Vulkan");
+        } else {
+            assert!(!thread.is_finished(), "the loop ended where there is nowhere else to go");
+            let mut st = shared.lock();
+            st.stop = true;
+            shared.wake.notify_all();
+        }
+        let ended = thread.join().expect("the render loop panicked");
+        assert_eq!(ended, if leaves { Ended::Unshown } else { Ended::Stopped });
+        if leaves {
+            assert_eq!(frames.load(Ordering::Relaxed), 1, "the frame shown first, and no other");
+        }
+        eprintln!("on {:?}: the loop {}", gpu.backend(), if leaves { "left for OpenGL ES" } else { "drew on" });
+    }
 }

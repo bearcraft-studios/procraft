@@ -1594,6 +1594,94 @@ fn a_colour_table_moves_the_canvas_colours() {
     assert!(r >= 254 && g <= 1 && b.abs_diff(191) <= 2, "{r} {g} {b}");
 }
 
+/// The canvas's display is checked once before it is first shown, with the pipeline the screen
+/// draws it with (discord: a moto g56's PowerVR B-Series showed nothing of the canvas, the
+/// surround and its grid alone, build after build): here it draws, on each target format, zoomed
+/// in or out to each of the display's averages, and through a colour table; and a display made to
+/// draw nothing is found blank, which sends a Vulkan run to OpenGL ES (the core's frame loop).
+#[test]
+fn the_canvas_s_display_is_checked_before_it_is_first_shown() {
+    use procraft_gpu::DisplayCheck;
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let side = 64u32;
+    let formats = [
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ];
+    // the canvas 6400 pixels on a side down to 16, each zoom a pipeline of its own; a table
+    let canvases = [16u32, 64, 100, 160, 224, 259, 400];
+    let mut checked = 0;
+    for format in formats {
+        for (k, canvas_side) in canvases.into_iter().enumerate() {
+            let table = k == 2;
+            let mut doc = Document::new(canvas_side, canvas_side);
+            doc.background = [0.9, 0.3, 0.1];
+            let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+            let lut = table.then(|| {
+                let values = (0..8).flat_map(|i| [(i >> 2) & 1, (i >> 1) & 1, i & 1].map(|c| c as f32)).collect();
+                canvas.display_lut(&gpu, &procraft_engine::cms::Lut { grid: 2, outputs: 3, values })
+            });
+            let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            assert_eq!(canvas.display_check(), None, "checked before it was shown");
+            let shown = |canvas: &mut Canvas, doc: &mut Document| {
+                canvas.render(
+                    &gpu,
+                    doc,
+                    Some(Target {
+                        view: &view,
+                        format,
+                        size: (side, side),
+                        to_screen: View::fit((canvas_side, canvas_side), (side, side)).to_screen(),
+                        surround: [0.0; 3],
+                        grid: None,
+                        selection: None,
+                        backdrop: None,
+                        convert: None,
+                        lut: lut.as_ref(),
+                        crisp_from: f32::INFINITY,
+                        look: None,
+                        traced: false,
+                    }),
+                );
+            };
+            shown(&mut canvas, &mut doc);
+            assert_eq!(
+                canvas.display_check(),
+                Some(DisplayCheck::Shows),
+                "{format:?}, a canvas {canvas_side} pixels on a side, table {table}"
+            );
+            assert!(!canvas.display_blank());
+            checked += 1;
+            // made to draw nothing, as the phone's did: found blank at the next check
+            canvas.emulate_blank_display(true);
+            assert_eq!(canvas.display_check(), None);
+            shown(&mut canvas, &mut doc);
+            assert_eq!(canvas.display_check(), Some(DisplayCheck::Blank), "{format:?}, {canvas_side}");
+            assert!(canvas.display_blank());
+            // and checked once: the frames after it make no other
+            canvas.emulate_blank_display(false);
+            shown(&mut canvas, &mut doc);
+            assert_eq!(canvas.display_check(), Some(DisplayCheck::Shows));
+            shown(&mut canvas, &mut doc);
+            assert_eq!(canvas.display_check(), Some(DisplayCheck::Shows));
+        }
+    }
+    eprintln!("the display checked on {checked} formats and zooms, on {:?}", gpu.backend());
+}
+
 fn read(gpu: &Gpu, texture: &wgpu::Texture, width: u32, height: u32) -> Vec<u8> {
     let padded = (width * 4).div_ceil(256) * 256;
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {

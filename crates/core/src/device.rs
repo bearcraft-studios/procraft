@@ -26,9 +26,9 @@ mod lost;
 mod start_crash;
 
 pub(crate) use driver_crashes::EndedRun;
-pub(crate) use lost::canvas_made;
 #[cfg(any(target_os = "android", target_os = "ios"))]
-pub(crate) use lost::{canvas_failed, canvas_retried, lost, recover};
+pub(crate) use lost::{canvas_failed, lost, recover};
+pub(crate) use lost::{canvas_made, canvas_retried};
 
 static DEVICE: Mutex<Option<Gpu>> = Mutex::new(None);
 

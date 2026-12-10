@@ -19,6 +19,7 @@ use procraft_engine::textures::{self, GrayImage, TEXTURE_SIZE};
 use crate::{Gpu, GpuError};
 
 mod carry_check;
+mod display_check;
 pub(crate) mod filter_layers;
 mod fragments;
 pub(crate) mod history_file;
@@ -34,6 +35,7 @@ mod store;
 
 pub(crate) use carry_check::CarryCheck;
 pub use carry_check::CarryFault;
+pub use display_check::DisplayCheck;
 pub use outside::OutsideTransform;
 #[cfg(all(test, not(target_vendor = "apple")))]
 pub(crate) use outside::outside_transform_source;
@@ -4341,6 +4343,11 @@ pub struct Canvas {
     /// [`Canvas::set_dim_others`]), and what the screen shows while they are.
     dim_others: f32,
     trace: Option<Trace>,
+    /// What the check of its display found, once it was first shown (see
+    /// [`Canvas::check_display`]).
+    display_check: Option<DisplayCheck>,
+    /// Whether that check is made to draw nothing (see [`Canvas::emulate_blank_display`]).
+    blank_display: bool,
     /// The table that leaves colours as they are, bound when a target has none.
     identity_lut: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
@@ -4976,6 +4983,8 @@ impl Canvas {
             crisp_bind,
             dim_others: 0.0,
             trace: None,
+            display_check: None,
+            blank_display: false,
             identity_lut,
             uniform_buffer,
             uniform_bind,
@@ -10966,6 +10975,8 @@ impl Canvas {
             let shows = |b: &Backdrop<'_>| !(b.regions.is_empty() && b.windows.is_empty()) && b.sigma > 0.0;
             let backdrop = target.backdrop.filter(shows);
             let glass = backdrop.map(|b| (b, self.frost_ready(gpu, &mut encoder, &mut uniforms, &target, b, None)));
+            // (once, before the canvas is first shown: that its display draws here at all)
+            self.check_display(gpu, &target);
             self.display(device, &mut encoder, &mut uniforms, &target, predicted, glass);
         }
         self.write_uniforms(gpu, &uniforms);
@@ -14848,18 +14859,18 @@ impl Canvas {
         let (w, h) = (target.size.0.max(1) as f32, target.size.1.max(1) as f32);
         let to_clip = Affine { a: 2.0 / w, b: 0.0, c: 0.0, d: -2.0 / h, e: -1.0, f: 1.0 };
         let unit_to_canvas = Affine { a: self.width as f32, b: 0.0, c: 0.0, d: self.height as f32, e: 0.0, f: 0.0 };
-        let m = unit_to_canvas.then(target.to_screen).then(to_clip);
-        let display_uniform = DisplayUniform::new(
-            [m.a, m.b, m.c, m.d],
-            [m.e, m.f, if srgb { 1.0 } else { 0.0 }, 0.0],
-            target.convert,
-            target.lut.is_some(),
-        )
-        .looking(target.look)
-        .smoothed(&m, (w, h));
+        let (m, display_uniform) = shown_uniform((self.width, self.height), target);
         let layouts = (display_pipeline_layout, display_lut_layout);
         let average = display_uniform.average((self.width, self.height));
-        let pipeline = display_pipeline(display, device, kept, display_module, layouts, target, average);
+        let pipeline = display_pipeline(
+            display,
+            device,
+            kept,
+            display_module,
+            layouts,
+            (target.format, target.lut.is_some()),
+            average,
+        );
         let offset = uniforms.push(&display_uniform);
         let surround = target.surround.map(|c| if srgb { srgb_to_linear(c) } else { c });
         let clear =
@@ -15378,7 +15389,15 @@ impl Canvas {
         .smoothed(&m, (w, h));
         let layouts = (display_pipeline_layout, display_lut_layout);
         let average = display_uniform.average((self.width, self.height));
-        let display = display_pipeline(display, device, kept, display_module, layouts, target, average);
+        let display = display_pipeline(
+            display,
+            device,
+            kept,
+            display_module,
+            layouts,
+            (target.format, target.lut.is_some()),
+            average,
+        );
         let offset = uniforms.push(&display_uniform);
         let surround = target.surround.map(|c| if srgb { srgb_to_linear(c) } else { c });
         let clear =
@@ -15492,7 +15511,7 @@ impl Canvas {
             self.pipelines.cache.as_ref(),
             display_module,
             (display_pipeline_layout, display_lut_layout),
-            target,
+            (target.format, target.lut.is_some()),
             display_uniform.average((self.width, self.height)),
         );
         let offset = uniforms.push(&display_uniform);
@@ -17469,10 +17488,25 @@ const FILTER_PASSES: [&str; 18] = [
     "fs_balance",
 ];
 
-/// A full-screen pipeline (no vertex buffers) with its blending.
-/// The pipeline the canvas is drawn onto `target` with taking `average`, made once for its format:
-/// through a colour table where the target has one (`with_table`, the table bound third), or else
-/// with no table bound at all (`plain`). Neither reads the composite by the shader's derivatives,
+/// The map of a canvas `size` pixels onto `target` (its 0..1 to the target's clip space), and the
+/// display's uniform for it: the canvas's colours as the target takes them, through its look, its
+/// edge smoothed and, zoomed out, the target pixel's step on it (see [`DisplayUniform::smoothed`]).
+fn shown_uniform(size: (u32, u32), target: &Target<'_>) -> (Affine, DisplayUniform) {
+    let (w, h) = (target.size.0.max(1) as f32, target.size.1.max(1) as f32);
+    let to_clip = Affine { a: 2.0 / w, b: 0.0, c: 0.0, d: -2.0 / h, e: -1.0, f: 1.0 };
+    let unit_to_canvas = Affine { a: size.0 as f32, b: 0.0, c: 0.0, d: size.1 as f32, e: 0.0, f: 0.0 };
+    let m = unit_to_canvas.then(target.to_screen).then(to_clip);
+    let srgb = if target.format.is_srgb() { 1.0 } else { 0.0 };
+    let uniform =
+        DisplayUniform::new([m.a, m.b, m.c, m.d], [m.e, m.f, srgb, 0.0], target.convert, target.lut.is_some())
+            .looking(target.look)
+            .smoothed(&m, (w, h));
+    (m, uniform)
+}
+
+/// The pipeline the canvas is drawn onto a target of `format` with taking `average`, made once for
+/// them: through a colour table where the target has one (`table`; `with_table`, the table bound
+/// third), or else with no table bound at all (`plain`). Neither reads the composite by the shader's derivatives,
 /// nor works out the canvas's edge by them (see `edge_cover` in display.wgsl): a PowerVR B-Series
 /// BXM-8-256 on Vulkan drew nothing of the canvas, the surround and its grid alone showing, while
 /// everything it laid and read back (the layers, the composite, the thumbnails) was right.
@@ -17482,15 +17516,14 @@ fn display_pipeline<'a>(
     kept: Option<&wgpu::PipelineCache>,
     module: &wgpu::ShaderModule,
     (plain, with_table): (&wgpu::PipelineLayout, &wgpu::PipelineLayout),
-    target: &Target<'_>,
+    (format, table): (wgpu::TextureFormat, bool),
     average: Average,
 ) -> &'a wgpu::RenderPipeline {
-    let table = target.lut.is_some();
-    made.entry((target.format, table, average)).or_insert_with(|| {
+    made.entry((format, table, average)).or_insert_with(|| {
         let (layout, fs) = if table { (with_table, "fs_display_table") } else { (plain, "fs_display") };
         // (once an artwork, format and average: which build a report's log comes from shows by it)
         let through = if table { "through a colour table" } else { "no colour table bound" };
-        log::info!("the canvas's display made for {:?}, {through}, its edge from the view, {average:?}", target.format);
+        log::info!("the canvas's display made for {format:?}, {through}, its edge from the view, {average:?}");
         // over the surround, which shows through see-through parts (a hidden background)
         crate::render_pipeline(
             device,
@@ -17514,7 +17547,7 @@ fn display_pipeline<'a>(
                         ..Default::default()
                     },
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: target.format,
+                        format,
                         blend: Some(PREMULTIPLIED_OVER),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],

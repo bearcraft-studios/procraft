@@ -377,3 +377,39 @@ fn every_plugin_shader_translates_for_opengl_es_3_1_and_3_2() {
     assert!(files >= 40, "only {files} bundled plugin shaders found");
     assert!(failed.is_empty(), "failed for OpenGL ES:\n{}", failed.join("\n"));
 }
+
+/// No shader the app makes takes the GPU's derivatives, nor samples at a level the GPU works out
+/// from them, but the two that need them: the 3D model's lighting (`mesh`, its bumps by the
+/// surface's slope) and the brush studio pad's grid lines (`studio`). The canvas's display was
+/// the one other that did, and a moto g56's PowerVR B-Series drew nothing of the canvas while all
+/// else drew (discord): a driver that gets them wrong draws only what takes none. Each of the
+/// rest, the surround, its picture, the selection, the glass, the predicted tail and every pass
+/// the layers are laid and composited by, takes none.
+#[test]
+fn no_shader_takes_derivatives_but_the_model_s_and_the_pad_s_grid() {
+    use naga::{Expression, Function, SampleLevel};
+    let by_derivatives = |f: &Function| {
+        f.expressions.iter().any(|(_, e)| match e {
+            Expression::Derivative { .. } => true,
+            Expression::ImageSample { level, .. } => {
+                matches!(level, SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Gradient { .. })
+            }
+            _ => false,
+        })
+    };
+    let outside = crate::canvas::outside_transform_source();
+    let mut taking = Vec::new();
+    let mut checked = 0;
+    for (label, source) in SHADERS.iter().copied().chain([("transform outside", outside.as_str())]) {
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let takes = module.functions.iter().any(|(_, f)| by_derivatives(f))
+            || module.entry_points.iter().any(|e| by_derivatives(&e.function));
+        if takes {
+            taking.push(label);
+        }
+        checked += 1;
+    }
+    assert!(checked >= 30, "only {checked} shaders checked");
+    taking.sort_unstable();
+    assert_eq!(taking, ["mesh", "studio"], "shaders taking derivatives");
+}

@@ -61,6 +61,9 @@ impl From<crate::frame_loop::Ended> for Ended {
         match ended {
             crate::frame_loop::Ended::Stopped => Ended::Stopped,
             crate::frame_loop::Ended::Lost => Ended::Lost,
+            crate::frame_loop::Ended::Unshown => {
+                Ended::Failed(procraft_gpu::GpuError::Failed(crate::frame_loop::UNSHOWN.to_owned()))
+            }
         }
     }
 }
