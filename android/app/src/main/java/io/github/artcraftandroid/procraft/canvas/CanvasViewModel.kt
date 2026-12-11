@@ -6835,12 +6835,28 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Edits a text layer's text again. */
-    fun editText(l: LayerInfo) {
+    fun editText(l: LayerInfo) = editTextOf(l.id)
+
+    private fun editTextOf(id: ULong) {
         val s = session ?: return
-        val info = s.layerText(l.id) ?: return
+        val info = s.layerText(id) ?: return
         closePanels()
-        s.textBegin(l.id, info) ?: return
+        s.textBegin(id, info) ?: return
         startText(info)
+    }
+
+    /**
+     * A stroke or tap on a text layer lifted (the shared core decides what it touched): on text, [edit] is that
+     * text's layer, made current if it isn't, and its text is edited; elsewhere it asks to rasterize the current
+     * layer, or a locked or hidden one says why it takes nothing.
+     */
+    fun textTouched(edit: ULong?) {
+        if (edit == null) {
+            if (currentTakesChanges(paint = true)) askRasterize = true
+            return
+        }
+        if (layers.firstOrNull { it.current }?.id != edit) selectLayer(edit)
+        editTextOf(edit)
     }
 
     /** Text layer [id] back in its box, selected but with the keyboard away (undo and redo of it). */

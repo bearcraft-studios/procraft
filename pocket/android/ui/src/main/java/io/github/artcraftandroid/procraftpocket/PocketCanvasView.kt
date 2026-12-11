@@ -231,6 +231,8 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
                 TouchCommand.Redo -> onStep(session.redo(), "Redo")
                 TouchCommand.CopyPaste -> onCopyPaste()
                 TouchCommand.TextLayer -> onTextLayer()
+                // a stroke or tap on a text layer lifted (asked as it lifts, the touch's text not yet edited here)
+                is TouchCommand.TextTouched -> onTextLayer()
                 is TouchCommand.Pick -> onPick(c.x, c.y)
                 TouchCommand.PickDone -> onPickEnd(true)
                 TouchCommand.PickCancel -> onPickEnd(false)

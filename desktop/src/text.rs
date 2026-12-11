@@ -266,6 +266,12 @@ impl TextEditor {
         self.info.is_some()
     }
 
+    /// Whether it asks now to rasterize the current text layer.
+    #[cfg(test)]
+    pub fn asks_rasterize(&self) -> bool {
+        self.rasterize.asking().is_some()
+    }
+
     /// Another artwork is shown.
     pub fn forget(&mut self) {
         self.info = None;

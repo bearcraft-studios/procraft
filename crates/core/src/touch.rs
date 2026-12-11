@@ -421,8 +421,16 @@ pub enum TouchCommand {
         x: f32,
         y: f32,
     },
-    /// A stroke began on a text layer, which takes no paint until it is rasterized.
+    /// Continue filling's touch landed on a text layer, which takes no fill until it is
+    /// rasterized.
     TextLayer,
+    /// A stroke or tap begun on a text layer (which takes no paint until it is rasterized) lifted:
+    /// `edit` is the text layer whose text holds where it lifted, the current layer's first, else
+    /// the top one shown; the app makes it current if it isn't and edits its text. None: the app
+    /// asks to rasterize the current layer (or says why it takes nothing, locked or hidden).
+    TextTouched {
+        edit: Option<u64>,
+    },
     /// The brush's size or opacity changed (Hover's touch): its sliders show it again.
     BrushChanged,
     /// A pen gesture chose another tool (the eraser and back, the previous tool): the top bar
@@ -685,6 +693,10 @@ pub(crate) struct Touches {
     modify_used: bool,
     /// The touch made while the modify button is held, and what it does.
     modify_pointer: Option<(u64, GestureAction)>,
+    /// The stroke (or tap) begun on a text layer: its pointer, and where it was last seen (where
+    /// it lifted, once it has). As it ends, the text there is edited or it asks to rasterize (see
+    /// [`TouchCommand::TextTouched`]).
+    text_touch: Option<(u64, (f32, f32))>,
     /// A snapped shape's handles show.
     shape_editing: bool,
     shape_dragged: bool,
@@ -861,6 +873,7 @@ impl Default for Touches {
             modify_held: false,
             modify_used: false,
             modify_pointer: None,
+            text_touch: None,
             shape_editing: false,
             shape_dragged: false,
             shape_last: (0.0, 0.0),
@@ -2726,6 +2739,7 @@ impl CanvasSession {
         t.tap_pointers = 1;
         t.tap_moved = 0.0;
         t.tap_done = false;
+        t.text_touch = None;
         let id = t.down.first().map_or(0, |d| d.id);
         // the guide editor: the touch takes the handle it lands on, and nothing else (a tap adds a
         // perspective guide's point when it lifts)
@@ -2992,8 +3006,10 @@ impl CanvasSession {
         if t.assisted {
             self.set_stroke_assist(true);
         }
+        // on a text layer, which takes no paint, what it does is told as it lifts (see
+        // `TouchCommand::TextTouched`)
         if self.current_is_text() {
-            out.push(TouchCommand::TextLayer);
+            t.text_touch = Some((id, at));
         }
         self.stroke_begin(kind, samples.to_vec());
         // a finger's outline waits: it may yet be a pinch's first
@@ -3171,6 +3187,11 @@ impl CanvasSession {
         }
         let Some(i) = t.down.iter().position(|d| d.id == id) else { return out };
         let gone = t.down.remove(i);
+        if let Some((pointer, at)) = t.text_touch.as_mut()
+            && *pointer == id
+        {
+            *at = last_of(&samples).map_or(gone.at, |s| (s.x, s.y));
+        }
         let now = last_of(&samples).map_or(t.tap_start, |s| s.time_ms);
         // the QuickMenu's touch lifted: the app taps the button it aims at there
         let quick_menu_let_go = TouchCommand::QuickMenuLetGo {
@@ -3186,6 +3207,7 @@ impl CanvasSession {
             if t.down.is_empty() {
                 t.mode = Mode::None;
             }
+            let text = t.text_touch.take();
             drop(t);
             match purpose {
                 GestureAction::Eyedropper => {
@@ -3197,6 +3219,7 @@ impl CanvasSession {
                         out.push(TouchCommand::StrokeEnded);
                     } else {
                         self.lift_stroke(samples, now, &mut out);
+                        self.text_touched(text, &mut out);
                     }
                     self.set_stroke_assist(false);
                     if let Some(before) = self.touches().tool_before.take() {
@@ -3330,6 +3353,7 @@ impl CanvasSession {
                 // into the history
                 let before = t.tool_before.take();
                 self.end_stroke_tools(&mut t);
+                let text = t.text_touch.take();
                 drop(t);
                 if cancelled {
                     self.stroke_cancel();
@@ -3337,6 +3361,7 @@ impl CanvasSession {
                     // (told as it ends: a snapped shape the pen moved has its handles where it
                     // now is)
                     self.lift_stroke(samples, now, &mut out);
+                    self.text_touched(text, &mut out);
                 }
                 if let Some(before) = before {
                     self.put_tool(before);
@@ -3545,9 +3570,10 @@ impl CanvasSession {
                     GestureAction::Smudge => self.touches().tool_before = Some(self.swap_tool(ToolKind::Smudge)),
                     _ => self.set_stroke_assist(true),
                 }
-                if self.current_is_text() {
-                    out.push(TouchCommand::TextLayer);
-                }
+                // (on a text layer, told as it lifts)
+                let pointer = self.touches().modify_pointer.map(|(pointer, _)| pointer);
+                let text = pointer.filter(|_| self.current_is_text()).map(|pointer| (pointer, at));
+                self.touches().text_touch = text;
                 self.stroke_begin(kind, samples.to_vec());
             }
             a => Self::act(a, at, out),
@@ -3752,6 +3778,15 @@ impl CanvasSession {
     fn current_is_text(&self) -> bool {
         let st = self.shared.lock();
         st.doc.layer(st.doc.current()).is_some_and(|l| l.text.is_some())
+    }
+
+    /// A stroke or tap begun on a text layer (`text`: its pointer and where it lifted) ended, not
+    /// taken back: the text there is edited, or the app asks to rasterize (see
+    /// [`TouchCommand::TextTouched`]).
+    fn text_touched(&self, text: Option<(u64, (f32, f32))>, out: &mut Vec<TouchCommand>) {
+        let Some((_, (x, y))) = text else { return };
+        let edit = crate::text::text_under(&self.shared.lock(), x, y).map(|id| id.0);
+        out.push(TouchCommand::TextTouched { edit });
     }
 
     /// Touch `id` opens the QuickMenu at `at` (or closes it, if open), and goes on aiming at its

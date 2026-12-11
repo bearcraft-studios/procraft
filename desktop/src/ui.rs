@@ -1697,8 +1697,22 @@ impl Interface {
                 // a press on the canvas with a panel open: dragged or held, it goes on; a tap only
                 // closes the panel
                 TouchCommand::PanelFades | TouchCommand::PanelTapped => self.open = None,
-                // a stroke or a fill on a text layer: it takes them once rasterized
+                // a fill on a text layer: it takes one once rasterized
                 TouchCommand::TextLayer => self.text.ask_rasterize(),
+                // a stroke or tap on a text layer lifted on text: that text is edited, its layer
+                // made current
+                TouchCommand::TextTouched { edit: Some(id) } => {
+                    session.select_layer(id);
+                    self.open = None;
+                    self.text.edit(session, id);
+                }
+                // elsewhere: it takes paint once rasterized (or a locked or hidden layer says why
+                // it takes nothing)
+                TouchCommand::TextTouched { edit: None } => {
+                    if self.takes_changes(session) {
+                        self.text.ask_rasterize();
+                    }
+                }
                 // (the pen's hover, which sets the brush with a finger, isn't the desktop's)
                 // (the view moving on its own is drawn as it goes)
                 TouchCommand::ViewMoved | TouchCommand::ViewSettles | TouchCommand::BrushChanged => {}
@@ -5551,5 +5565,73 @@ mod tests {
         let copy = w.session.layers().into_iter().find(|l| l.current).unwrap();
         assert_eq!(copy.name, "From selection");
         assert!(!w.ui.transform.on);
+    }
+
+    /// A pen tap on a text layer's text edits it, its layer made current, nothing asked; one off
+    /// all text asks to rasterize, only once the pen lifts (it asked as the pen landed, wherever).
+    #[test]
+    fn a_tap_on_text_edits_it_and_one_off_it_asks_to_rasterize_as_it_lifts() {
+        let text = |words: &str, y: f32| procraft_core::TextInfo {
+            text: words.to_owned(),
+            font: "inter".to_owned(),
+            style: "Regular".to_owned(),
+            size: 40.0,
+            kerning: 0.0,
+            tracking: 0.0,
+            leading: 0.0,
+            baseline: 0.0,
+            opacity: 1.0,
+            align: procraft_core::TextAlignment::Left,
+            underline: false,
+            outline: false,
+            vertical: false,
+            all_caps: false,
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            x: 40.0,
+            y,
+            width: 0.0,
+            runs: Vec::new(),
+        };
+        // two text layers, the upper one current
+        let open = || -> Option<(Window, u64, u64)> {
+            let mut w = Window::open(vec2(1180.0, 820.0), true)?;
+            let lower = w.session.text_begin(None, text("Lower", 200.0)).unwrap();
+            w.session.text_end(true);
+            let upper = w.session.text_begin(None, text("Upper", 40.0)).unwrap();
+            w.session.text_end(true);
+            w.frame();
+            Some((w, lower, upper))
+        };
+        let screen = |w: &Window, x: f32, y: f32| {
+            let m = w.session.view_matrix();
+            pos2(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+        };
+        let middle = |w: &Window, id: u64| {
+            let b = procraft_core::text_box(w.session.layer_text(id).unwrap());
+            screen(w, b[0] + b[2] / 2.0, b[1] + b[3] / 2.0)
+        };
+        let current = |w: &Window| w.session.layers().into_iter().find(|l| l.current).map(|l| l.id);
+        // on the lower text: it is edited, made current, and nothing is asked
+        let Some((mut w, lower, upper)) = open() else { return };
+        assert_eq!(current(&w), Some(upper));
+        w.pen_tap(middle(&w, lower));
+        assert!(w.ui.text.editing(), "the text touched is edited");
+        assert_eq!(current(&w), Some(lower));
+        assert_eq!(w.session.editing_text(), Some(lower));
+        assert!(!w.ui.text.asks_rasterize());
+        // off all text: nothing as the pen lands, the question as it lifts
+        let Some((mut w, _, upper)) = open() else { return };
+        let off = screen(&w, 200.0, 150.0);
+        w.hover(off);
+        w.pen(TouchPhase::Started, off);
+        w.frame();
+        assert!(!w.ui.text.asks_rasterize(), "nothing is asked as the pen lands");
+        w.pen(TouchPhase::Ended, off);
+        w.frame();
+        assert!(w.ui.text.asks_rasterize());
+        assert!(!w.ui.text.editing());
+        assert_eq!(current(&w), Some(upper));
     }
 }

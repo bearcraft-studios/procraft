@@ -372,7 +372,11 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             // a pen touching at no pressure before it presses (some begin their touches above the glass; one
             // not known to give a pressure waits a moment for one, then paints at full pressure): as it hovering there
             is TouchCommand.PenHovers -> hovered(Offset(c.x, c.y), height = 0f)
+            // a fill on a text layer: it takes one once rasterized
             TouchCommand.TextLayer -> vm.askRasterize = true
+            // a stroke or tap on a text layer lifted: on text, that text is edited (its layer made current); elsewhere it
+            // asks to rasterize (or a locked or hidden layer says why it takes nothing)
+            is TouchCommand.TextTouched -> vm.textTouched(c.edit)
             TouchCommand.BrushChanged -> vm.brushTouched()
             // a pen gesture chose another tool: the top bar lights it
             TouchCommand.ToolChanged -> vm.penButtonDone()

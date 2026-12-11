@@ -383,6 +383,8 @@ pub(crate) fn gesture_of(command: &crate::TouchCommand) -> Option<&'static str> 
         C::ShapeSnapped => "a shape snapped",
         C::ShapeEnded => "shape editing ended",
         C::TextLayer => "a text layer touched",
+        C::TextTouched { edit: Some(_) } => "a text layer touched: its text edited",
+        C::TextTouched { edit: None } => "a text layer touched: asked to rasterize",
         C::RecolorTapped { .. } => "recolor tapped",
         C::PourEnd { .. } => "a fill ended",
         C::Filled => "filled",

@@ -239,6 +239,26 @@ fn on_canvas(st: &State, x: f32, y: f32) -> Option<Vec2> {
     m.inverse().map(|m| m.apply(Vec2::new(x, y))).filter(|p| p.is_finite())
 }
 
+/// The text layer a touch on a text layer that lifted at window pixel (`x`, `y`) edits: the
+/// current layer, when its text's box holds the point; else the top layer shown whose text's box
+/// holds it; none when no text is there.
+pub(crate) fn text_under(st: &State, x: f32, y: f32) -> Option<LayerId> {
+    let p = on_canvas(st, x, y)?;
+    let holds = |id: LayerId| {
+        let Some(text) = st.doc.layer(id).and_then(|l| l.text.as_ref()) else { return false };
+        let Ok([left, top, width, height]) = <[f32; 4]>::try_from(crate::text_draw::text_box(TextInfo::from(text)))
+        else {
+            return false;
+        };
+        p.x >= left && p.x <= left + width && p.y >= top && p.y <= top + height
+    };
+    let current = st.doc.current();
+    if holds(current) {
+        return Some(current);
+    }
+    st.doc.layers().iter().rev().map(|l| l.id).find(|id| *id != current && st.doc.in_picture(*id) && holds(*id))
+}
+
 /// The text being edited, and its layer.
 fn edited(st: &State) -> Option<(LayerId, TextInfo)> {
     let layer = st.text_edit.as_ref()?.layer;

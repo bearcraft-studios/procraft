@@ -214,6 +214,8 @@ mod text_draw;
 #[cfg(test)]
 mod text_fuzz_tests;
 mod text_runs;
+#[cfg(test)]
+mod text_touch_tests;
 mod timelapse;
 mod touch;
 #[cfg(test)]

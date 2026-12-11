@@ -1055,8 +1055,13 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
                 model.fadePanels()
             case .panelTapped:
                 model.tapOutsidePanel()
+            // a fill on a text layer: it takes one once rasterized
             case .textLayer:
                 model.askRasterize = true
+            // a stroke or tap on a text layer lifted: on text, that text is edited (its layer made
+            // current); elsewhere it asks to rasterize (or a locked or hidden layer says why)
+            case let .textTouched(edit):
+                model.textTouched(edit)
             case let .recolorMoved(x, y):
                 model.recolor.move(to: CGPoint(x: CGFloat(x), y: CGFloat(y)))
             case let .recolorTapped(x, y):

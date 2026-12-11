@@ -2717,6 +2717,20 @@ final class CanvasModel {
         }
     }
 
+    /// A stroke or tap on a text layer lifted (the shared core decides what it touched): on text,
+    /// `edit` is that text's layer, made current if it isn't, and its text is edited; elsewhere it
+    /// asks to rasterize the current layer, or a locked or hidden one says why it takes nothing.
+    func textTouched(_ edit: UInt64?) {
+        guard let edit else {
+            if currentTakesChanges(paint: true) { askRasterize = true }
+            return
+        }
+        if layers.first(where: { $0.current })?.id != edit { selectLayer(edit) }
+        if let l = layers.first(where: { $0.id == edit }) {
+            text.edit(l)
+        }
+    }
+
     // MARK: the eyedropper
 
     /// How wide a window of the screen the eyedropper reads, in pixels (odd, so a pixel is in the
