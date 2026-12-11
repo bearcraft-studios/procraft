@@ -569,7 +569,7 @@ fun BoxWithConstraintsScope.ReferenceWindow(vm: PocketViewModel) {
                     }
                 },
         ) {
-            Text("Reference", Modifier.padding(start = s.TitleX).paddingFromBaseline(top = s.TitleBaseline), color = k.title, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text("Reference", Modifier.padding(start = s.TitleX).paddingFromBaseline(top = s.TitleBaseline), color = k.title, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
             if (w.mode == ReferenceMode.Image) {
                 // (offset, not padded, and tapped only on the word: Import's box doesn't cover Clear)
                 Text("Clear", Modifier.offset(x = s.TitleX).paddingFromBaseline(top = s.ButtonsBaseline).clickable { w.clear() }, color = k.title, fontSize = 16.sp, maxLines = 1)

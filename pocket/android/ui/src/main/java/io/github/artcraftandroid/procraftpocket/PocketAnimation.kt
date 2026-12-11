@@ -3,6 +3,7 @@ package io.github.artcraftandroid.procraftpocket
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -152,7 +153,7 @@ fun BoxWithConstraintsScope.AssistBar(vm: PocketViewModel) {
     val shape = SmoothCornerShape(AssistSize.BarCorner)
     Box(Modifier.offset(f.x, f.y).size(f.width, f.height).shadow(10.dp, shape).clip(shape).background(k.bar).pointerInput(Unit) { detectTapGestures { } }) {
         if (a.pages) {
-            Text("Page Assist", Modifier.offset(AssistSize.TitleX, AssistSize.PlayTop).height(AssistSize.Play).padding(top = 9.dp), color = k.barTitle, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text("Page Assist", Modifier.offset(AssistSize.TitleX, AssistSize.PlayTop).height(AssistSize.Play).padding(top = 9.dp), color = k.barTitle, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
         } else {
             Box(
                 Modifier.offset(AssistSize.PlayX, AssistSize.PlayTop).size(AssistSize.Play).clip(CircleShape).background(k.barButton).clickable { vm.togglePlaying() },
@@ -177,6 +178,8 @@ fun BoxWithConstraintsScope.AssistBar(vm: PocketViewModel) {
         val f = if (full) CardFrame(0.dp, safeTop, maxWidth, room - safeTop) else cardFrame(maxWidth, room, AssistSize.SheetHeight)
         AnimationSettingsSheet(vm, a, k, f, full, { full = it }) { onion = true }
         if (onion) OnionColoursSheet(vm, a, cardFrame(maxWidth, room, OnionSize.Height)) { onion = false }
+        // Back: the onion page first, then Settings
+        InnerBack(onion, vm) { onion = false }
     }
     if (vm.frameOptionsOpen && !a.pages) FrameOptionsSheet(vm, a, k, cardFrame(maxWidth, maxHeight - footButtons(), AssistSize.SheetHeight))
 }
@@ -300,9 +303,36 @@ private fun AnimationSettingsSheet(vm: PocketViewModel, a: AnimationSettings, ca
  */
 fun settingsCardColors(k: CardColors, full: Boolean, light: Boolean): CardColors = when {
     full && light -> k.copy(card = Color(0xFFFBFBFB), guideGroup = Color(0xFFECECEC))
-    // full on the dark interface: solid, so its groups' gaps show over a white canvas
-    full -> k.copy(card = k.card.copy(alpha = 1f))
+    // full on the dark interface: solid #1F1F20 (as measured), so its groups' gaps show over a white canvas
+    full -> k.copy(card = SettingsDark.Sheet)
     else -> k
+}
+
+/**
+ * Animation Assist's Settings pulled up on the dark interface (an5): the sheet #1F1F20, the sliders'
+ * tracks #232323-#272728 with a 2.7-tall blue fill, their thumbs small blue capsules 11.7 x 10.
+ */
+object SettingsDark {
+    val Sheet = Color(0xFF1F1F20)
+    val Track = Color(0xFF252526)
+    val Fill = 2.7.dp
+    val ThumbWidth = 11.7.dp
+    val ThumbHeight = 10.dp
+}
+
+/**
+ * Onion skin colors on the dark interface (on*): dark glass #252525, the grabber's bar #6C6D73,
+ * Reset #C0C0C0, the swatches a ~1-pt #959695 rim (none in light), the tabs on #252525 with the
+ * chosen one a #393939 capsule (its glyph blue), the others #C3C3C3.
+ */
+object OnionDark {
+    val Sheet = Color(0xFF252525)
+    val Grabber = Color(0xFF6C6D73)
+    val Reset = Color(0xFFC0C0C0)
+    val SwatchRim = Color(0xFF959695)
+    val SwatchRimWidth = 0.85.dp
+    val TabChosen = Color(0xFF393939)
+    val TabGlyph = Color(0xFFC3C3C3)
 }
 
 /** Onion skin colors' name: a dark grey (#393939) on the light interface, the rows' ink on the dark one. */
@@ -374,28 +404,31 @@ private fun OnionColoursSheet(vm: PocketViewModel, a: AnimationSettings, f: Card
     }
     val shape = SmoothCornerShape(CardSize.Corner)
     Box(
-        Modifier.offset(f.x, f.y).size(f.width, f.height).shadow(12.dp, shape).clip(shape).background(if (c.light) Color(0xF2F5F5F5) else CardDark.card)
+        Modifier.offset(f.x, f.y).size(f.width, f.height).shadow(12.dp, shape).clip(shape).background(if (c.light) Color(0xF2F5F5F5) else OnionDark.Sheet)
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
         Box(
             Modifier.fillMaxWidth().height(o.ResetTop + o.ResetHeight).cardGrab { if (!it) close() },
             contentAlignment = Alignment.TopCenter,
         ) {
-            Box(Modifier.offset(y = o.GrabberTop).size(o.GrabberWidth, o.GrabberBar).clip(CircleShape).background(if (c.light) Color(0xFFB9BABE) else CardDark.grabber))
+            Box(Modifier.offset(y = o.GrabberTop).size(o.GrabberWidth, o.GrabberBar).clip(CircleShape).background(if (c.light) Color(0xFFB9BABE) else OnionDark.Grabber))
         }
+        // at least as wide as measured, and as the word needs (it was cut off at the measured width)
         Box(
-            Modifier.offset(o.ResetX, o.ResetTop).size(o.ResetWidth, o.ResetHeight).clickable {
+            Modifier.offset(o.ResetX, o.ResetTop).height(o.ResetHeight).widthIn(min = o.ResetWidth).clickable {
                 vm.changeAnimation { it.copy(before = listOf(0f, 0f, 0f), after = listOf(0f, 0f, 0f)) }
             },
             contentAlignment = Alignment.CenterStart,
         ) {
-            Text("Reset", color = if (c.light) Color(0xFF393939) else c.rowText, fontSize = 17.sp, maxLines = 1, softWrap = false)
+            Text("Reset", color = if (c.light) Color(0xFF393939) else OnionDark.Reset, fontSize = 17.sp, maxLines = 1, softWrap = false)
         }
         for ((i, rgb) in listOf(before, after).withIndex()) {
             val end = if (i == 0) o.FirstSwatchEnd else o.SecondSwatchEnd
             Box(
                 Modifier.offset(f.width - end - o.SwatchWidth, o.SwatchTop).size(o.SwatchWidth, o.SwatchHeight).clip(SmoothCornerShape(o.SwatchCorner))
-                    .background(rgbColour(rgb)).clickable { target = i },
+                    .background(rgbColour(rgb))
+                    .then(if (c.light) Modifier else Modifier.border(OnionDark.SwatchRimWidth, OnionDark.SwatchRim, SmoothCornerShape(o.SwatchCorner)))
+                    .clickable { target = i },
             )
         }
         OwnColourPickers(
@@ -408,7 +441,7 @@ private fun OnionColoursSheet(vm: PocketViewModel, a: AnimationSettings, f: Card
             set.add(target)
         }
         Box(Modifier.offset(o.TabsX, o.TabsTop)) {
-            IconTabs(tab, o.Tab, o.TabHeight, spread(o.TabPitch, ColourTab.entries.size, extra), o.Capsule, o.CapsuleHeight, if (c.light) Color(0xFFD1D1D1) else c.tabSelected, if (c.light) Color(0xFF3B3B3B) else c.glyph) { tab = it }
+            IconTabs(tab, o.Tab, o.TabHeight, spread(o.TabPitch, ColourTab.entries.size, extra), o.Capsule, o.CapsuleHeight, if (c.light) Color(0xFFD1D1D1) else OnionDark.TabChosen, if (c.light) Color(0xFF3B3B3B) else OnionDark.TabGlyph) { tab = it }
         }
     }
 }
@@ -445,7 +478,7 @@ private fun FrameOptionsSheet(vm: PocketViewModel, a: AnimationSettings, k: Card
 
 @Composable
 private fun androidx.compose.foundation.layout.BoxScope.SheetTitle(title: String, k: CardColors) {
-    Text(title, Modifier.align(Alignment.CenterStart).padding(start = AssistSize.SheetTitleX), color = k.ink, fontSize = 23.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    Text(title, Modifier.align(Alignment.CenterStart).padding(start = AssistSize.SheetTitleX), color = k.ink, fontSize = 23.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
 }
 
 @Composable
@@ -460,6 +493,7 @@ private fun AssistSwitchRow(name: String, on: Boolean, k: CardColors, onChange: 
 @Composable
 private fun AssistSlider(name: String, text: String, value: Float, k: CardColors, onEnd: () -> Unit = {}, onChange: (Float) -> Unit) {
     val accent = LocalPocketColors.current.accent
+    val light = LocalPocketColors.current.light
     val change by rememberUpdatedState(onChange)
     val end by rememberUpdatedState(onEnd)
     Box(
@@ -484,10 +518,20 @@ private fun AssistSlider(name: String, text: String, value: Float, k: CardColors
             val h = GuideSize.TrackHeight.toPx()
             val d = AssistSize.SliderThumb.toPx()
             val x = from + d / 2f + (to - from - d) * value.coerceIn(0f, 1f)
-            drawRoundRect(k.line, Offset(from, y - h / 2f), Size(to - from, h), CornerRadius(h / 2f))
-            drawRoundRect(accent, Offset(from, y - h / 2f), Size(x - from, h), CornerRadius(h / 2f))
-            drawCircle(Color.Black.copy(alpha = 0.18f), d / 2f + 0.5.dp.toPx(), Offset(x, y + 0.5.dp.toPx()))
-            drawCircle(Color.White, d / 2f, Offset(x, y))
+            if (light) {
+                drawRoundRect(k.line, Offset(from, y - h / 2f), Size(to - from, h), CornerRadius(h / 2f))
+                drawRoundRect(accent, Offset(from, y - h / 2f), Size(x - from, h), CornerRadius(h / 2f))
+                drawCircle(Color.Black.copy(alpha = 0.18f), d / 2f + 0.5.dp.toPx(), Offset(x, y + 0.5.dp.toPx()))
+                drawCircle(Color.White, d / 2f, Offset(x, y))
+            } else {
+                // dark: a 2.7 blue fill on a near-black track, the thumb a small blue capsule
+                val t = SettingsDark
+                val fh = t.Fill.toPx()
+                drawRoundRect(t.Track, Offset(from, y - fh / 2f), Size(to - from, fh), CornerRadius(fh / 2f))
+                drawRoundRect(accent, Offset(from, y - fh / 2f), Size(x - from, fh), CornerRadius(fh / 2f))
+                val (tw, th) = t.ThumbWidth.toPx() to t.ThumbHeight.toPx()
+                drawRoundRect(accent, Offset(x - tw / 2f, y - th / 2f), Size(tw, th), CornerRadius(th / 2f))
+            }
         },
     ) {
         Row(Modifier.fillMaxWidth().padding(start = GuideSize.LabelX, end = GuideSize.LabelX, top = 8.dp)) {

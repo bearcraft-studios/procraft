@@ -88,12 +88,14 @@ class PocketMeasured28Test {
     }
 
     @Test
-    fun theLibrarysMenuShowsEveryLibraryThenRenamesAndShares() {
+    fun theLibrarysMenuRenamesAndSharesThenShowsEveryLibrary() {
+        // the phone's (12-11): Rename library, Share library, a gap, Show all libraries; 254 x 159
         var did = ""
         val menu = libraryMenu(showAll = { did += "a" }, rename = { did += "r" }, share = { did += "s" })
-        assertEquals(listOf(listOf("Show all libraries"), listOf("Rename library", "Share library")), menu.map { s -> s.map { it.label } })
+        assertEquals(listOf(listOf("Rename library", "Share library"), listOf("Show all libraries")), menu.map { s -> s.map { it.label } })
+        assertEquals(159f, glassMenuHeight(menu.map { it.size }).value, 0.01f)
         menu.flatten().forEach { it.act() }
-        assertEquals("ars", did)
+        assertEquals("rsa", did)
         assertTrue(menu.flatten().all { it.icon != null && !it.danger })
     }
 

@@ -163,6 +163,39 @@ object GuideKeypadSize {
     val CardTop = 5.8.dp
 }
 
+/**
+ * The Drawing Guide's colours on the dark interface, as measured (dg1-dg8): the handles' popovers
+ * an opaque dark bubble with white words; the picked grid size and the chosen unit blue; the
+ * keypad's near-black panel, dark unit keys, Backspace and Done, lighter digit keys, grey words;
+ * the card pulled up with its rows and the grid size's pill dark grey, its words white.
+ */
+object GuideDark {
+    /** The popovers' bubble: #2E2E2E-#313131 as read, the same over the white canvas (it takes no tint). */
+    val Pop = Color(0xFF2F2F2F)
+    val PopInk = Color(0xFFFEFEFE)
+    /** The picked grid size's pill and the chosen unit's key. */
+    val Picked = Color(0xFF0075FD)
+    val Panel = Color(0xFF1A1A1B)
+    /** The unit keys, Backspace and Done. */
+    val Key = Color(0xFF2A2A2B)
+    val Digit = Color(0xFF515052)
+    /** The keys' words and digits and Backspace's glyph (the chosen unit's word stays #E5E5E5). */
+    val KeyInk = Color(0xFFA9A9A9)
+    /** The pulled-up card's rows (#2C2C2D or near it). */
+    val Group = Color(0xFF2C2C2D)
+    /** The grid size's pill at rest (g003: #292929, a shade under its row) and its value. */
+    val Pill = Color(0xFF292929)
+    val PillInk = Color(0xFFF3F3F3)
+    /** The card's title, Cancel's cross and the kinds' glyphs. */
+    val Ink = Color(0xFFFFFFFF)
+    /** Done's disc: about #0A8BFD, as on the light card. */
+    val Done = Color(0xFF0A8BFD)
+}
+
+/** The Drawing Guide's card colours: [base] as it is on the light interface; on the dark one its rows, pill, words and Done as measured ([GuideDark]). */
+fun guideCardColors(base: CardColors, light: Boolean): CardColors =
+    if (light) base else base.copy(guideGroup = GuideDark.Group, pill = GuideDark.Pill, title = GuideDark.Ink, cross = GuideDark.Ink, glyph = GuideDark.Ink, done = GuideDark.Done)
+
 /** A keypad key's left for column [col] (0-4), from the 390-pt panel's left. */
 fun keypadX(col: Int): Dp = GuideKeypadSize.Margin + (GuideKeypadSize.Key + GuideKeypadSize.Gap) * col
 
@@ -250,7 +283,7 @@ fun guideLineWidth(thickness: Float): Float = 0.25f + 1.5f * thickness.coerceIn(
 fun BoxWithConstraintsScope.GuideEditor(vm: PocketViewModel) {
     if (!vm.guideEditing) return
     val g = vm.guide ?: return
-    val k = cardColors()
+    val k = guideCardColors(cardColors(), LocalPocketColors.current.light)
     when {
         vm.symmetryTypeOpen -> {
             val f = cardFrame(maxWidth, maxHeight - footButtons(), CardSize.SymmetryHeight)
@@ -272,6 +305,19 @@ fun BoxWithConstraintsScope.GuideEditor(vm: PocketViewModel) {
     }
     if (vm.guideKeypad) GuideKeypad(vm, g)
     GuideNodePopover(vm, g)
+}
+
+/** What Back closes in the Drawing Guide's editor. */
+enum class GuideBack { Popover, Keypad, Editor }
+
+/**
+ * What Back closes in the Drawing Guide's editor, the innermost first: a handle's [popover], then
+ * the grid size's [keypad] (what was typed kept), then the editor itself (its changes dropped).
+ */
+fun guideBack(popover: Boolean, keypad: Boolean): GuideBack = when {
+    popover -> GuideBack.Popover
+    keypad -> GuideBack.Keypad
+    else -> GuideBack.Editor
 }
 
 fun PocketViewModel.resetGuidePlace() {
@@ -306,7 +352,7 @@ private fun BoxWithConstraintsScope.GuideNodePopover(vm: PocketViewModel, g: Gui
     val w = if (point != null) p.PointWidth else p.ResetWidth
     val hx = (at.x / density).dp
     val (left, top) = guidePopOrigin(hx, (at.y / density).dp, items.size, w, maxWidth, point != null)
-    val fill = if (c.light) Color(0xFFF0F0F0) else Color(0xFF2C2C2E)
+    val fill = if (c.light) Color(0xFFF0F0F0) else GuideDark.Pop
     Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { vm.guideNode = null } })
     Canvas(Modifier.offset(left, top).size(w, p.Row * items.size + p.Arrow)) {
         val body = p.Row.toPx() * items.size
@@ -324,7 +370,7 @@ private fun BoxWithConstraintsScope.GuideNodePopover(vm: PocketViewModel, g: Gui
     Column(Modifier.offset(left, top).width(w)) {
         items.forEach { (label, act) ->
             Box(Modifier.fillMaxWidth().height(p.Row).clickable(onClick = act), contentAlignment = Alignment.Center) {
-                Text(label, color = if (c.light) Color.Black else c.rowText, fontSize = 15.5.sp, maxLines = 1)
+                Text(label, color = if (c.light) Color.Black else GuideDark.PopInk, fontSize = 15.5.sp, maxLines = 1)
             }
         }
     }
@@ -336,11 +382,11 @@ private fun BoxWithConstraintsScope.GuideKeypad(vm: PocketViewModel, g: GuideInf
     val c = LocalPocketColors.current
     val s = GuideKeypadSize
     val light = c.light
-    val panel = if (light) Color(0xFFD4D7DE) else Color(0xFF2B2B2B)
-    val grey = if (light) Color(0xFFABB1BB) else Color(0xFF3A3A3A)
-    val chosen = if (light) Color(0xFF818B96) else Color(0xFF6A6A6A)
-    val digit = if (light) Color(0xFFFEFEFE) else Color(0xFF4A4A4A)
-    val ink = if (light) Color(0xFF3C3C3C) else Color(0xFFE5E5E5)
+    val panel = if (light) Color(0xFFD4D7DE) else GuideDark.Panel
+    val grey = if (light) Color(0xFFABB1BB) else GuideDark.Key
+    val chosen = if (light) Color(0xFF818B96) else GuideDark.Picked
+    val digit = if (light) Color(0xFFFEFEFE) else GuideDark.Digit
+    val ink = if (light) Color(0xFF3C3C3C) else GuideDark.KeyInk
     val top = maxHeight - footButtons() - s.Panel
     val x0 = ((maxWidth - PocketSize.ReferenceWidth) / 2).coerceAtLeast(0.dp)
     Box(Modifier.offset(y = top).fillMaxWidth().height(maxHeight - top).background(panel).pointerInput(Unit) { detectTapGestures { } }) {
@@ -466,17 +512,18 @@ private fun BoxScope.HueBar(g: GuideInfo, onChange: (Float) -> Unit) {
 @Composable
 private fun BoxScope.GuideSlider(name: String, value: Float, text: String, k: CardColors, pill: Boolean = false, picked: Boolean = false, onPill: () -> Unit = {}, onChange: (Float) -> Unit) {
     val accent = LocalPocketColors.current.accent
+    val light = LocalPocketColors.current.light
     val change by rememberUpdatedState(onChange)
     Box(Modifier.matchParentSize().slide(GuideSize.TrackStart, GuideSize.TrackEnd) { change(it) })
     Text(name, Modifier.offset(GuideSize.LabelX, GuideSize.LabelMid - 12.dp), color = k.label, fontSize = 17.sp, maxLines = 1)
     if (pill) {
         Box(
-            Modifier.align(Alignment.TopEnd).offset(x = -GuideSize.PillEnd, y = GuideSize.PillTop).height(GuideSize.PillHeight).clip(CircleShape).background(if (picked) accent else k.pill)
+            Modifier.align(Alignment.TopEnd).offset(x = -GuideSize.PillEnd, y = GuideSize.PillTop).height(GuideSize.PillHeight).clip(CircleShape).background(if (!picked) k.pill else if (light) accent else GuideDark.Picked)
                 .clickable(onClick = onPill).padding(horizontal = GuideSize.PillPad),
             contentAlignment = Alignment.Center,
         ) {
             // tapped, the value is picked (blue) until the first key replaces it
-            Text(text, color = if (picked) Color.White else k.ink, fontSize = 16.sp, maxLines = 1)
+            Text(text, color = if (picked) Color.White else if (light) k.ink else GuideDark.PillInk, fontSize = 16.sp, maxLines = 1)
         }
     } else {
         Text(text, Modifier.align(Alignment.TopEnd).offset(x = -GuideSize.ValueEnd, y = GuideSize.LabelMid - 12.dp), color = k.ink, fontSize = 16.sp, maxLines = 1)
@@ -527,7 +574,7 @@ private fun BoxScope.SymmetryTypeHeader(k: CardColors, onBack: () -> Unit) {
     ) {
         Icon(PcIcons.ChevronLeft, "Back", Modifier.size(22.dp), tint = k.cross)
     }
-    Text("Type of Symmetry", Modifier.align(Alignment.Center), color = k.ink, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    Text("Type of Symmetry", Modifier.align(Alignment.Center), color = k.ink, fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
 }
 
 /** Type of Symmetry: Vertical, Horizontal, Quadrant and Radial, the chosen one ticked. */

@@ -162,7 +162,7 @@ fun SheetHeader(title: String, onTitle: (() -> Unit)? = null, titleX: Dp = Pocke
     Row(Modifier.fillMaxWidth().padding(start = titleX, end = 16.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
             title, Modifier.weight(1f).then(if (onTitle != null) Modifier.clickable(onClick = onTitle) else Modifier),
-            color = c.title, fontSize = titleSize.value.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            color = c.title, fontSize = titleSize.value.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         Row(horizontalArrangement = Arrangement.spacedBy(7.dp), content = buttons)
     }
@@ -280,3 +280,15 @@ fun SliderRow(name: String, value: Float, text: String = percentText(value), wid
         }
     }
 }
+
+/**
+ * Back while [open] shuts what is open inside a panel ([close]: a page, a chooser, a keypad, a
+ * swiped row) and leaves the panel open; a menu or an alert over it ([vm]'s) goes first.
+ */
+@Composable
+fun InnerBack(open: Boolean, vm: PocketViewModel? = null, close: () -> Unit) {
+    androidx.activity.compose.BackHandler(innerBackTakes(open, vm?.menu != null, vm?.alert != null), close)
+}
+
+/** Whether Back goes to what is [open] inside a panel: not while a [menu] or an [alert] stands over it. */
+fun innerBackTakes(open: Boolean, menu: Boolean, alert: Boolean): Boolean = open && !menu && !alert

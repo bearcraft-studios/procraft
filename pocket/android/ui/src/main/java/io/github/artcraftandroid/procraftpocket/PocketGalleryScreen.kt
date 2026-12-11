@@ -132,7 +132,30 @@ fun PocketGallery(vm: PocketViewModel) {
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us ->
         if (us.isNotEmpty()) vm.importFiles(us) { n -> tell(if (n == 1) "A file couldn't be imported." else "$n files couldn't be imported.") }
     }
-    androidx.activity.compose.BackHandler(enabled = vm.openStack != null) { vm.closeStack() }
+    // Back closes what is open over the gallery, the innermost first; only with nothing open does the app go
+    val backCloses = galleryBack(
+        GalleryOpen(
+            alert = vm.alert != null, menu = vm.menu != null, preview = previewing != null, customCanvas = vm.customCanvasOpen,
+            newCanvas = vm.newCanvasOpen, deleting = vm.deleting != null, cellMenu = swiped != null, selecting = selecting, stack = vm.openStack != null,
+        ),
+    )
+    androidx.activity.compose.BackHandler(enabled = backCloses != null) {
+        when (backCloses) {
+            GalleryBack.Alert -> vm.alert = null
+            GalleryBack.Menu -> vm.menu = null
+            GalleryBack.Preview -> previewing = null
+            GalleryBack.CustomCanvas -> vm.closeCustomCanvas()
+            GalleryBack.NewCanvas -> vm.newCanvasOpen = false
+            GalleryBack.CellMenu -> swiped = null
+            GalleryBack.Select -> {
+                selecting = false
+                picked = emptySet()
+            }
+            GalleryBack.Stack -> vm.closeStack()
+            // the Deleting card: the artworks go on going, and the app stays until they have
+            GalleryBack.Wait, null -> Unit
+        }
+    }
     BoxWithConstraints(
         Modifier.fillMaxSize().background(c.gallery).onGloballyPositioned { boxAt = it.positionInRoot() }
             // a tap on the gallery's free space closes a cell's menu
@@ -213,7 +236,7 @@ fun PocketGallery(vm: PocketViewModel) {
                             { vm.duplicateArtworks(listOf(item.dir)); swiped = null },
                             {
                                 swiped = null
-                                vm.alert = deleteAlert(if (item.isStack) "Delete this stack?" else "Delete this artwork?", "You can't undo this.") { vm.deleteArtworks(listOf(item.dir)) }
+                                vm.alert = cellDeleteAlert(item.isStack) { vm.deleteArtworks(listOf(item.dir)) }
                             },
                         ),
                         shareAt = shareAt,
@@ -301,6 +324,40 @@ fun PocketGallery(vm: PocketViewModel) {
     }
 }
 
+/** What is open over the gallery, for what Back closes ([galleryBack]). */
+data class GalleryOpen(
+    val alert: Boolean = false,
+    val menu: Boolean = false,
+    val preview: Boolean = false,
+    val customCanvas: Boolean = false,
+    val newCanvas: Boolean = false,
+    val deleting: Boolean = false,
+    val cellMenu: Boolean = false,
+    val selecting: Boolean = false,
+    val stack: Boolean = false,
+)
+
+/** What Back closes on the gallery ([Wait]: nothing, while the Deleting card shows). */
+enum class GalleryBack { Alert, Menu, Preview, CustomCanvas, NewCanvas, Wait, CellMenu, Select, Stack }
+
+/**
+ * What Back closes on the gallery, the innermost first: an alert, a menu, Preview, the custom
+ * canvas editor, the new-canvas sheet; while artworks are being deleted it waits; then a swiped
+ * cell's menu, Select, and an open stack. Null with nothing open: the app goes, as Back leaves any.
+ */
+fun galleryBack(open: GalleryOpen): GalleryBack? = when {
+    open.alert -> GalleryBack.Alert
+    open.menu -> GalleryBack.Menu
+    open.preview -> GalleryBack.Preview
+    open.customCanvas -> GalleryBack.CustomCanvas
+    open.newCanvas -> GalleryBack.NewCanvas
+    open.deleting -> GalleryBack.Wait
+    open.cellMenu -> GalleryBack.CellMenu
+    open.selecting -> GalleryBack.Select
+    open.stack -> GalleryBack.Stack
+    else -> null
+}
+
 /**
  * Select mode once the gallery's artworks go from [had] to those in [dirs]: the picks that went drop
  * out, and the mode ends when the last artwork goes (Select on an empty gallery stays until Done);
@@ -325,7 +382,7 @@ private fun Wordmark(modifier: Modifier) {
             withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append("ProCraft") }
             append(" Pocket")
         },
-        modifier.height(42.dp), color = c.galleryTitle, fontSize = 34.sp,
+        modifier.height(42.dp), color = c.galleryTitle, fontSize = 34.sp, letterSpacing = PocketSize.TitleTracking,
     )
 }
 
@@ -354,7 +411,7 @@ object StackScreen {
     val GridLower = 1.dp
 }
 
-/** An open stack's name in the wordmark's place ([x], [top]: the wordmark's box), the chevron before it going back to the gallery. */
+/** An open stack's name in the wordmark's place ([x], [top]: the wordmark's box); the chevron before it and the name itself both go back to the gallery (as measured). */
 @Composable
 private fun StackTitle(name: String, x: androidx.compose.ui.unit.Dp, top: androidx.compose.ui.unit.Dp, back: () -> Unit) {
     val c = LocalPocketColors.current
@@ -379,8 +436,8 @@ private fun StackTitle(name: String, x: androidx.compose.ui.unit.Dp, top: androi
             }
         }
         Text(
-            name, Modifier.padding(start = x + s.NameX, end = 16.dp).offset(y = -s.BackY), color = c.galleryTitle,
-            fontSize = s.NameSize, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            name, Modifier.padding(start = x + s.NameX, end = 16.dp).offset(y = -s.BackY).clickable(onClickLabel = "Back", onClick = back), color = c.galleryTitle,
+            fontSize = s.NameSize, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -772,7 +829,7 @@ private fun DeletingCard(d: Deleting) {
             Row(Modifier.fillMaxWidth().height(s.TitleCentre * 2), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                 Icon(PcIcons.Trash, null, Modifier.size(s.Bin), tint = s.Blue)
                 Spacer(Modifier.size(8.dp))
-                Text("Deleting", color = ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text("Deleting", color = ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
             }
             Text(
                 d.name, Modifier.fillMaxWidth().offset(y = s.NameTop).padding(horizontal = 16.dp), color = ink, fontSize = 18.sp,
@@ -782,3 +839,14 @@ private fun DeletingCard(d: Deleting) {
         }
     }
 }
+
+/**
+ * A swiped cell's Delete asks first: a stack as the phone asks ("Delete this group?", that its
+ * artworks go and it can't be undone), an artwork as before.
+ */
+fun cellDeleteAlert(stack: Boolean, onDelete: () -> Unit): AlertShown =
+    if (stack) {
+        deleteAlert("Delete this group?", "Are you sure you want to delete these artworks?\nThis cannot be undone.", onDelete)
+    } else {
+        deleteAlert("Delete this artwork?", "You can't undo this.", onDelete)
+    }

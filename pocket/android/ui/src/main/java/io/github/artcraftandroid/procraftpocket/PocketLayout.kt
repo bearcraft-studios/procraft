@@ -3,6 +3,7 @@ package io.github.artcraftandroid.procraftpocket
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 /** Pocket's sizes, as measured on the phone (dp = points). */
 object PocketSize {
@@ -102,6 +103,14 @@ object PocketSize {
 
     /** Titles' size: 23, by their ink (Colors 67.7 × 16.3, Actions 80 × 16.7, Layers 68.3 wide). */
     val SheetTitleSize = 23.dp
+
+    /**
+     * The letter spacing of bold titles (20 and over): the phone's run wider for their height than
+     * the face's bold, and 0.5 between letters brings them there (on the S25 New canvas 138.6 wide
+     * for 138.3, Actions 79.8 for 80, Gradient Library 149.8 for 153.7; without it 134.2, 76.9 and
+     * 142.5). Other words take none ([PocketTypography]).
+     */
+    val TitleTracking = 0.5.sp
     val SheetRoundButton = 43.dp
     val RowHeight = 44.dp
     val RowPitch = 45.dp
@@ -130,6 +139,8 @@ object PocketSize {
     val StudioPaneX = 68.dp
     val StudioSectionX = 28.dp
     val StudioRowWidth = 282.dp
+    /** A switch row: its switch ends 268 from the row's start (364 on the phone, as measured). */
+    val StudioToggleWidth = 268.dp
     val StudioRowHeight = 55.dp
     val StudioDone = 44.dp
     // below the safe area's top (47 on the phone): the brush at 46, a second brush at 110, the pages from 196

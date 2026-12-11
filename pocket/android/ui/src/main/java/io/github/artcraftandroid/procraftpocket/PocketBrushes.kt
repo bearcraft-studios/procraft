@@ -330,6 +330,8 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, s
     var query by remember { mutableStateOf("") }
     var swiped by remember { mutableStateOf<Pair<UInt, UInt>?>(null) }
     var renaming by remember { mutableStateOf(false) }
+    // Back: the name being typed is let go, a swiped row closes, then the sheet goes
+    InnerBack(renaming || swiped != null, vm) { if (renaming) renaming = false else swiped = null }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -502,7 +504,7 @@ private fun LibraryNameField(name: String, onDone: (String?) -> Unit) {
     BasicTextField(
         text, { text = it },
         Modifier.fillMaxWidth().padding(start = PocketSize.LibraryTitleX, end = 16.dp, bottom = 8.dp).height(44.dp).focusRequester(focus),
-        textStyle = TextStyle(color = c.title, fontSize = PocketSize.SheetTitleSize.value.sp, fontWeight = FontWeight.Bold), singleLine = true,
+        textStyle = TextStyle(color = c.title, fontSize = PocketSize.SheetTitleSize.value.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking), singleLine = true,
         cursorBrush = SolidColor(c.accent),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), keyboardActions = KeyboardActions(onDone = { onDone(text) }),
     )
@@ -644,6 +646,32 @@ object AboutSize {
     val ResetTall = 64.7.dp
     val ButtonCorner = 10.dp
     val WordsX = 15.dp
+}
+
+/** The taper bar on the dark interface, as measured (st3): its box darker than the page, the band dark grey, the lines light grey, the handles' dots blue. */
+object TaperDark {
+    val Fill = Color(0xFF1B1B1B)
+    /** The band: #3A3A3A-#3C3C3C as read. */
+    val Band = Color(0xFF3B3B3B)
+    val Line = Color(0xFFA8A8A8)
+    val Dot = Color(0xFF0075FD)
+}
+
+/**
+ * About this brush on the dark interface, as measured (st4): the name grey and bold; the maker's
+ * card dark grey with the picture on a near-black disc, "Made by" and the signature light; the two
+ * buttons a little darker than the card, their words light.
+ */
+object AboutDark {
+    val Name = Color(0xFFAAAAAA)
+    val Card = Color(0xFF2C2C2C)
+    /** The picture's disc: #222425-#242424 as read. */
+    val Picture = Color(0xFF232424)
+    val MadeBy = Color(0xFFC0C0C0)
+    val Signature = Color(0xFFC9C9C9)
+    /** Create new reset point and Reset brush: #282828-#2C2C2C as read. */
+    val Button = Color(0xFF2A2A2A)
+    val ButtonInk = Color(0xFFC0C0C0)
 }
 
 /**
@@ -789,7 +817,10 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
         vm.changed()
     }
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    BoxWithConstraints(Modifier.fillMaxSize().background(c.sheet).clickable(enabled = false) {}) {
+    val s = studioColors()
+    BoxWithConstraints(Modifier.fillMaxSize().background(s.page).clickable(enabled = false) {}) {
+        // the side bar the brush places and the pages' icons stand on
+        Box(Modifier.width(PocketSize.StudioPaneX).fillMaxHeight().background(s.sidebar))
         val pad by produceState<ImageBitmap?>(null, tick, maxWidth) {
             value = withContext(Dispatchers.IO) { session.studioPreview(720u, 640u)?.toImageBitmap() }
         }
@@ -829,7 +860,7 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
             STUDIO_ICONS.forEachIndexed { i, icon ->
                 Box(Modifier.padding(bottom = PocketSize.StudioRailPitch - 45.dp).size(PocketSize.StudioRailCell, 45.dp).clickable { page = i }, contentAlignment = Alignment.Center) {
                     if (i == page) Box(Modifier.size(44.dp).clip(CircleShape).background(c.accent))
-                    Icon(icon, POCKET_STUDIO[i].name, Modifier.size(34.dp), tint = if (i == page) c.onAccent else c.glyph)
+                    Icon(icon, POCKET_STUDIO[i].name, Modifier.size(34.dp), tint = if (i == page) c.onAccent else s.icon)
                 }
             }
         }
@@ -840,7 +871,7 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
             for (section in POCKET_STUDIO[page].sections) {
                 section.title?.let {
                     Box(Modifier.height(StudioPageSize.Head)) {
-                        Text(it, Modifier.paddingFromBaseline(top = StudioPageSize.TitleBaseline), color = c.title, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text(it, Modifier.paddingFromBaseline(top = StudioPageSize.TitleBaseline), color = s.title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
                     }
                 }
                 section.rows.forEachIndexed { i, row ->
@@ -850,6 +881,8 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
                 Spacer(Modifier.height(StudioPageSize.Foot))
             }
         }
+        // the line under the drawing pad, over the pages as they scroll
+        Box(Modifier.offset(PocketSize.StudioPaneX, StudioDividerTop).width(maxWidth - PocketSize.StudioPaneX).height(1.dp).background(s.divider))
         editing?.let { kind -> SourceEditor(session, kind) { kept -> editing = null; if (kept) tick++ } }
     }
 }
@@ -866,10 +899,10 @@ private fun StudioControl(vm: PocketViewModel, row: StudioRow, values: Map<Strin
         // its name and switch centred 9 under its top, standing over it
         is StudioRow.Toggle -> Box(Modifier.height(StudioPageSize.ToggleRow)) {
             Row(
-                Modifier.offset(y = StudioPageSize.ToggleMiddle - PocketSize.RowHeight / 2).width(stretched(PocketSize.StudioRowWidth, LocalWidthExtra.current)).height(PocketSize.RowHeight),
+                Modifier.offset(y = StudioPageSize.ToggleMiddle - PocketSize.RowHeight / 2).width(stretched(PocketSize.StudioToggleWidth, LocalWidthExtra.current)).height(PocketSize.RowHeight),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(row.label, Modifier.weight(1f), color = c.rowText, fontSize = 15.sp)
+                Text(row.label, Modifier.weight(1f), color = studioColors().switchName, fontSize = 15.sp)
                 PocketSwitch((values[row.key] ?: 0f) >= 0.5f) { session.setStudioSetting(row.key, if (it) 1f else 0f); changed() }
             }
         }
@@ -913,9 +946,10 @@ private fun TaperBarRow(start: Float, end: Float, onChange: (Boolean, Float) -> 
     val width = stretched(t.Width, LocalWidthExtra.current)
     val now by androidx.compose.runtime.rememberUpdatedState(start to end)
     val change by androidx.compose.runtime.rememberUpdatedState(onChange)
-    val box = if (c.light) androidx.compose.ui.graphics.Color(0xFFEAEAEA) else c.row
-    val band = if (c.light) androidx.compose.ui.graphics.Color(0xFFA3A3A3) else androidx.compose.ui.graphics.Color(0xFF6E6E6E)
-    val line = if (c.light) androidx.compose.ui.graphics.Color(0xFF787978) else androidx.compose.ui.graphics.Color(0xFF9A9A9A)
+    val box = if (c.light) androidx.compose.ui.graphics.Color(0xFFEAEAEA) else TaperDark.Fill
+    val band = if (c.light) androidx.compose.ui.graphics.Color(0xFFA3A3A3) else TaperDark.Band
+    val line = if (c.light) androidx.compose.ui.graphics.Color(0xFF787978) else TaperDark.Line
+    val dot = if (c.light) c.accent else TaperDark.Dot
     Box(Modifier.height(t.Row)) {
         androidx.compose.foundation.Canvas(
             Modifier.offset(t.X, t.Top).size(width, t.Height).pointerInput(Unit) {
@@ -957,7 +991,7 @@ private fun TaperBarRow(start: Float, end: Float, onChange: (Boolean, Float) -> 
             for (x in listOf(sx, ex)) {
                 drawRect(line, androidx.compose.ui.geometry.Offset(x - t.Line.toPx() / 2f, 0f), androidx.compose.ui.geometry.Size(t.Line.toPx(), h))
                 drawCircle(androidx.compose.ui.graphics.Color.White, t.Handle.toPx() / 2f, androidx.compose.ui.geometry.Offset(x, mid))
-                drawCircle(c.accent, t.Dot.toPx() / 2f, androidx.compose.ui.geometry.Offset(x, mid))
+                drawCircle(dot, t.Dot.toPx() / 2f, androidx.compose.ui.geometry.Offset(x, mid))
             }
         }
     }
@@ -975,37 +1009,40 @@ private fun AboutBrush(vm: PocketViewModel, session: CanvasSession, tick: Int, t
     val about = remember(tick) { session.studioAbout() }
     val picture = remember(about.picture) { about.picture?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
     val signature = remember(about.signature) { about.signature?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
-    val card = if (c.light) androidx.compose.ui.graphics.Color(0xFFE3E3E3) else c.row
-    val ink = if (c.light) androidx.compose.ui.graphics.Color.Black else c.rowText
+    val card = if (c.light) androidx.compose.ui.graphics.Color(0xFFE3E3E3) else AboutDark.Card
+    val button = if (c.light) card else AboutDark.Button
+    val ink = if (c.light) androidx.compose.ui.graphics.Color.Black else AboutDark.ButtonInk
+    val nameInk = if (c.light) ink else AboutDark.Name
+    val maker = if (c.light) androidx.compose.ui.graphics.Color(0xFF393939) else AboutDark.MadeBy
     val shape = SmoothCornerShape(a.ButtonCorner)
     Column {
         Box(Modifier.size(stretched(a.NameWidth, extra), a.NameHeight)) {
             androidx.compose.foundation.text.BasicTextField(
                 typedName.value, { typedName.value = it.take(256) }, Modifier.fillMaxWidth().paddingFromBaseline(top = a.NameBaseline),
-                textStyle = androidx.compose.ui.text.TextStyle(color = ink, fontSize = 20.5.sp, fontWeight = FontWeight.Bold), singleLine = true,
+                textStyle = androidx.compose.ui.text.TextStyle(color = nameInk, fontSize = 20.5.sp, fontWeight = FontWeight.Bold), singleLine = true,
                 cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
             )
         }
         Spacer(Modifier.height(a.CardTop - a.NameHeight))
         Box(Modifier.offset(x = a.CardX).size(stretched(a.CardWidth, extra), a.CardHeight).clip(SmoothCornerShape(a.CardCorner)).background(card)) {
-            Box(Modifier.align(Alignment.TopCenter).offset(y = a.PictureTop).size(a.Picture).clip(CircleShape).background(if (c.light) androidx.compose.ui.graphics.Color(0xFFC9C9C9) else c.thumb), contentAlignment = Alignment.Center) {
+            Box(Modifier.align(Alignment.TopCenter).offset(y = a.PictureTop).size(a.Picture).clip(CircleShape).background(if (c.light) androidx.compose.ui.graphics.Color(0xFFC9C9C9) else AboutDark.Picture), contentAlignment = Alignment.Center) {
                 if (picture != null) Image(picture, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
                 else Icon(PcIcons.Brush, null, Modifier.size(52.dp), tint = c.glyph)
             }
             Text(
                 "Made by ${about.author.takeIf { it.isNotBlank() } ?: "ProCraft"}", Modifier.align(Alignment.TopCenter).paddingFromBaseline(top = a.MadeByBaseline).padding(horizontal = 12.dp),
-                color = if (c.light) androidx.compose.ui.graphics.Color(0xFF393939) else c.rowText, fontSize = 22.sp, maxLines = 1,
+                color = maker, fontSize = 22.sp, maxLines = 1,
             )
             signature?.let {
                 Image(
                     it, null, Modifier.align(Alignment.TopCenter).offset(y = a.SignatureTop).fillMaxWidth().height(a.SignatureHeight).padding(vertical = (a.SignatureHeight - a.SignatureInk) / 2),
-                    contentScale = androidx.compose.ui.layout.ContentScale.Fit, colorFilter = ColorFilter.tint(if (c.light) androidx.compose.ui.graphics.Color(0xFF393939) else c.rowText),
+                    contentScale = androidx.compose.ui.layout.ContentScale.Fit, colorFilter = ColorFilter.tint(if (c.light) maker else AboutDark.Signature),
                 )
             }
         }
         Spacer(Modifier.height(a.CardToButtons))
         Box(
-            Modifier.offset(x = a.CardX).size(stretched(a.CardWidth, extra), a.NewPoint).clip(shape).background(card).clickable {
+            Modifier.offset(x = a.CardX).size(stretched(a.CardWidth, extra), a.NewPoint).clip(shape).background(button).clickable {
                 vm.alert = AlertShown("New reset point?", "Reset brush will bring it back to how it is now. You can't undo this.", "Make", danger = false) { session.studioNewResetPoint(); changed() }
             }.padding(start = a.WordsX),
             contentAlignment = Alignment.CenterStart,
@@ -1015,7 +1052,7 @@ private fun AboutBrush(vm: PocketViewModel, session: CanvasSession, tick: Int, t
         Spacer(Modifier.height(a.ButtonGap))
         val made = about.resetMade
         Column(
-            Modifier.offset(x = a.CardX).size(stretched(a.CardWidth, extra), if (made != null) a.ResetTall else a.NewPoint).clip(shape).background(card).clickable {
+            Modifier.offset(x = a.CardX).size(stretched(a.CardWidth, extra), if (made != null) a.ResetTall else a.NewPoint).clip(shape).background(button).clickable {
                 vm.alert = AlertShown("Reset this brush?", "It goes back to its last reset point, or to how it came. You can't undo this.", "Reset") { session.studioReset(); changed() }
             }.padding(start = a.WordsX),
             verticalArrangement = Arrangement.Center,

@@ -56,7 +56,7 @@ fun CopyPastePanel(vm: PocketViewModel) {
             Modifier.offset((maxWidth - s.CopyPasteWidth) / 2, (maxHeight - s.CopyPasteHeight) / 2).size(s.CopyPasteWidth, s.CopyPasteHeight)
                 .shadow(16.dp, shape).clip(shape).background(c.popup).pointerInput(Unit) { detectTapGestures { } },
         ) {
-            Text("Copy & Paste", Modifier.offset(s.CopyPasteTitleX, s.CopyPasteTitleY), color = c.title, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("Copy & Paste", Modifier.offset(s.CopyPasteTitleX, s.CopyPasteTitleY), color = c.title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking)
             for (b in CopyPasteButton.entries) {
                 val enabled = b != CopyPasteButton.Paste || vm.clipboard != null
                 val (x, y) = copyPasteSpot(b)

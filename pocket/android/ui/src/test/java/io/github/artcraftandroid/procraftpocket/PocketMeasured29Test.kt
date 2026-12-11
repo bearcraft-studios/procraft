@@ -61,21 +61,15 @@ class PocketMeasured29Test {
     }
 
     @Test
-    fun anAdjustmentOnATextLayerAsksToRasterizeFirst() {
-        // on a text layer: painting's alert first; the adjustment opens only once Rasterize is chosen
-        var asked = 0
-        var opened = 0
-        var then: () -> Unit = {}
-        adjustmentTap(onTextLayer = true, ask = { asked++; then = it }) { opened++ }
-        assertEquals(1, asked)
-        assertEquals(0, opened)
-        then()
-        assertEquals(1, opened)
-        // (on the S25 the tap did nothing at all there)
-        // on any other layer it opens at once
-        adjustmentTap(onTextLayer = false, ask = { asked++ }) { opened++ }
-        assertEquals(1, asked)
-        assertEquals(2, opened)
+    fun anAdjustmentOnATextLayerRasterizesItWithoutAsking() {
+        // the phone (12-11, ta1-ta6): Gaussian Blur on a fresh text layer opened at once, no alert,
+        // and left a plain picture layer; so the layer is rasterized first, then the adjustment opens
+        var did = ""
+        adjustmentTap(onTextLayer = true, rasterize = { did += "r" }) { did += "o" }
+        assertEquals("ro", did)
+        // on any other layer it opens at once, nothing rasterized
+        adjustmentTap(onTextLayer = false, rasterize = { did += "r" }) { did += "o" }
+        assertEquals("roo", did)
     }
 
     @Test

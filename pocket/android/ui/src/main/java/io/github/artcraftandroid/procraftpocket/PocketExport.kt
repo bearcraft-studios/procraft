@@ -38,6 +38,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -52,6 +53,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.ImageBitmap
@@ -685,7 +687,11 @@ class PocketExports(private val scope: CoroutineScope, private val app: Applicat
     }
 }
 
-/** The share screens' colours: light as measured; dark from the tablet's export screen and Pocket's dark panels. */
+/**
+ * The share screens' colours, both as measured (dark on the animated HEVC screen, hv1; its slider
+ * track not read, the dark panels' own). [label] is a switch's name, [name] a slider's and
+ * [value] the slider's value.
+ */
 data class ExportColors(
     val page: Color,
     val title: Color,
@@ -695,6 +701,8 @@ data class ExportColors(
     val sliderTrack: Color,
     val label: Color,
     val dim: Color,
+    val name: Color,
+    val value: Color,
 )
 
 val ExportLight = ExportColors(
@@ -702,12 +710,40 @@ val ExportLight = ExportColors(
     segmentTrack = Color(0xFFE4E4E4), sliderTrack = Color(0xFFE9E9E9), label = Color(0xFF000000),
     // #F8F8F8 under it reads #3C3C3C
     dim = Color(0xC2000000),
+    name = PocketLight.rowText, value = Color(0xFF000000),
 )
 
 val ExportDark = ExportColors(
-    page = Color(0xFF1F1F1F), title = PocketDark.title, cancelDisc = PocketDark.roundButton, cancelGlyph = PocketDark.glyph,
-    segmentTrack = PocketDark.row, sliderTrack = PocketDark.track, label = PocketDark.title, dim = Color(0xC2000000),
+    page = Color(0xFF1F1F1F), title = Color(0xFFC0C0C0), cancelDisc = Color(0xFF1C1C1C), cancelGlyph = Color(0xFFC4C4C4),
+    segmentTrack = Color(0xFF353535), sliderTrack = PocketDark.track, label = Color(0xFF7F807F), dim = Color(0xC2000000),
+    name = Color(0xFF7F807F), value = Color(0xFFFFFFFF),
 )
+
+/**
+ * The animated export screen's own dark colours, as measured (hv1): Export a lighter blue disc
+ * and Cancel each with a 1-pt rim lit from the upper left (brightest there and at the lower right,
+ * faint at the other two diagonals: [diagonalRim]), the preview on black, the
+ * chosen segment, slider and switch blue, the other segment's word and the off switch's track.
+ */
+object AnimatedExportDark {
+    val Export = Color(0xFF0090FF)
+    /** Export's rim (x002): on the axes, at the upper left and lower right, at the other diagonals. */
+    val ExportRim = Color(0xFF00E1FF)
+    val ExportRimBright = Color(0xFF00F8FE)
+    val ExportRimDim = Color(0xFF00A8FE)
+    /** Cancel's rim, its 3 px read outer to inner (#3E/#35/#2C on the axes): the middle one's on the axes, the brightest and the faintest diagonals. */
+    val CancelRim = Color(0xFF353535)
+    val CancelRimBright = Color(0xFF424242)
+    val CancelRimDim = Color(0xFF262626)
+    val Preview = Color(0xFF000000)
+    val Blue = Color(0xFF0075FD)
+    val SegmentLabel = Color(0xFFC0C0C0)
+    val SwitchOff = Color(0xFF727276)
+}
+
+/** The interface colours the animated export screen's settings draw with: [c] on the light interface; on the dark one its own blue, segment word and off switch ([AnimatedExportDark]). */
+fun animatedSettingsColors(c: PocketColors): PocketColors =
+    if (c.light) c else c.copy(accent = AnimatedExportDark.Blue, rowText = AnimatedExportDark.SegmentLabel, switchOff = AnimatedExportDark.SwitchOff)
 
 @Composable
 fun exportColors(): ExportColors = if (LocalPocketColors.current.light) ExportLight else ExportDark
@@ -731,7 +767,7 @@ fun PdfQualityDialog(vm: PocketViewModel, session: CanvasSession, kind: StillExp
             ) {
                 Icon(PcIcons.Page, null, Modifier.size(24.dp), tint = c.accent)
                 Spacer(Modifier.width(10.dp))
-                Text("Choose PDF quality", color = m.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text("Choose PDF quality", color = m.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
             }
             PdfQuality.entries.forEachIndexed { i, q ->
                 Box(
@@ -762,7 +798,7 @@ fun ExportingCard(vm: PocketViewModel, done: Float) {
             ) {
                 Icon(PcIcons.ShareOut, null, Modifier.size(26.dp), tint = c.accent)
                 Spacer(Modifier.width(8.dp))
-                Text("Exporting", color = m.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text("Exporting", color = m.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
             }
             val accent = c.accent
             if (vm.exports.ring) {
@@ -820,29 +856,39 @@ fun AnimatedExportScreen(vm: PocketViewModel, session: CanvasSession, format: An
         )
         val sidePx = with(LocalDensity.current) { maxOf(f.preview.width, f.preview.height).roundToPx() }
         // wider than the screen it keeps its size (unbounded), its sides going off both edges alike
-        Box(Modifier.wrapContentSize(Alignment.TopStart, unbounded = true).offset(f.preview.x, f.preview.y).size(f.preview.width, f.preview.height)) {
+        // on the dark interface the preview stands on black
+        val previewGround = if (c.light) Modifier else Modifier.background(AnimatedExportDark.Preview)
+        Box(Modifier.wrapContentSize(Alignment.TopStart, unbounded = true).offset(f.preview.x, f.preview.y).size(f.preview.width, f.preview.height).then(previewGround)) {
             AnimatedPreview(session, settings.transparentFor(format), fps, sidePx)
         }
         Text(
             format.title, Modifier.offset(s.TitleX, top + s.TitleTop), color = k.title, fontSize = s.TitleSize.sp,
-            fontWeight = FontWeight.Bold, maxLines = 1,
+            fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1,
         )
+        // dark, Cancel and Export each have a rim lit from the upper left
+        val d = AnimatedExportDark
+        val cancelRim = if (c.light) Modifier else Modifier.border(1.dp, diagonalRim(d.CancelRim, d.CancelRimBright, d.CancelRimDim), CircleShape)
+        val exportRim = if (c.light) Modifier else Modifier.border(1.dp, diagonalRim(d.ExportRim, d.ExportRimBright, d.ExportRimDim), CircleShape)
         Box(
             Modifier.offset(maxWidth - s.CancelRight - s.CancelSide, top + s.ButtonsTop).size(s.CancelSide).clip(CircleShape)
-                .background(k.cancelDisc).clickable { vm.exports.animated = null },
+                .background(k.cancelDisc).then(cancelRim).clickable { vm.exports.animated = null },
             contentAlignment = Alignment.Center,
         ) {
             Icon(PcIcons.Cross, "Cancel", Modifier.size(22.dp), tint = k.cancelGlyph)
         }
         Box(
             Modifier.offset(maxWidth - s.ExportRight - s.ExportWidth, top + s.ButtonsTop).size(s.ExportWidth, s.ExportHeight).clip(CircleShape)
-                .background(if (c.light) AnimationExportBlue else c.accent).clickable(enabled = vm.exports.progress == null) { vm.exports.shareAnimation(session, format, settings) },
+                .background(if (c.light) AnimationExportBlue else AnimatedExportDark.Export).then(exportRim)
+                .clickable(enabled = vm.exports.progress == null) { vm.exports.shareAnimation(session, format, settings) },
             contentAlignment = Alignment.Center,
         ) {
             Icon(PcIcons.DoneTick, "Export", Modifier.size(40.dp), tint = c.onAccent)
         }
-        Column(Modifier.offset(f.settings.x, f.settings.y).size(f.settings.width, f.settings.height).verticalScroll(rememberScrollState())) {
-            AnimatedSettingsColumn(format, settings, fps, f.settings.width, k) { settings = it }
+        // the settings' blue, segment words and off switches as the dark screen has them
+        CompositionLocalProvider(LocalPocketColors provides animatedSettingsColors(c)) {
+            Column(Modifier.offset(f.settings.x, f.settings.y).size(f.settings.width, f.settings.height).verticalScroll(rememberScrollState())) {
+                AnimatedSettingsColumn(format, settings, fps, f.settings.width, k) { settings = it }
+            }
         }
         // what couldn't be made is said over the preview
         MessageBar(vm.message, Modifier.fillMaxWidth().offset(y = top + s.PreviewTop + 8.dp))
@@ -917,8 +963,8 @@ private fun ExportSlider(name: String, value: Float, text: String, width: Dp, k:
     val v = value.coerceIn(0f, 1f)
     Box(Modifier.width(width).height(s.SliderRowHeight).padding(horizontal = s.SliderInset)) {
         Row(Modifier.fillMaxWidth().height(s.SliderLabelCentre * 2), verticalAlignment = Alignment.CenterVertically) {
-            Text(name, Modifier.weight(1f), color = c.rowText, fontSize = 15.sp, maxLines = 1)
-            Text(text, color = k.label, fontSize = 15.sp, maxLines = 1)
+            Text(name, Modifier.weight(1f), color = k.name, fontSize = 15.sp, maxLines = 1)
+            Text(text, color = k.value, fontSize = 15.sp, maxLines = 1)
         }
         BoxWithConstraints(
             Modifier.fillMaxWidth().offset(y = s.SliderTrackCentre - 12.dp).height(24.dp)
@@ -933,3 +979,14 @@ private fun ExportSlider(name: String, value: Float, text: String, width: Dp, k:
         }
     }
 }
+
+/**
+ * A rim's colour round a disc, clockwise from 3 o'clock as a sweep runs: [axis] on the four axes,
+ * [bright] at the lower right and upper left (a light from the upper left), [dim] at the lower left
+ * and upper right, blended between.
+ */
+fun diagonalRimStops(axis: Color, bright: Color, dim: Color): List<Pair<Float, Color>> =
+    listOf(0f to axis, 0.125f to bright, 0.25f to axis, 0.375f to dim, 0.5f to axis, 0.625f to bright, 0.75f to axis, 0.875f to dim, 1f to axis)
+
+/** [diagonalRimStops] as a brush round the disc's middle. */
+fun diagonalRim(axis: Color, bright: Color, dim: Color): Brush = Brush.sweepGradient(*diagonalRimStops(axis, bright, dim).toTypedArray())

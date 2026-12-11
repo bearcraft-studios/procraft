@@ -47,6 +47,10 @@ object BrushSwipe {
     val InkLight = Color(0xFF222222)
     val Red = Color(0xFFFE3946)
 
+    /** Dark (bl*): Share and Duplicate #494948-#4B4B4A with their glyphs and words #C3C3C3-#C4C4C4; Delete as in light. */
+    val GreyDark = Color(0xFF494948)
+    val InkDark = Color(0xFFC4C4C4)
+
     /** How far a row is dragged across before it opens or closes (not measured: the layer rows'). */
     val Opens = 40.dp
 }
@@ -83,10 +87,10 @@ fun BrushSwipeButtons(width: Dp, tall: Dp, onAct: (Int) -> Unit) {
     val glyphs = listOf(PcIcons.SwipeShare, PcIcons.SwipeDuplicate, PcIcons.SwipeTrash)
     for ((i, x) in brushSwipeButtonsX(width).withIndex()) {
         val red = i == 2
-        val ink = if (red) Color.White else if (c.light) s.InkLight else c.title
+        val ink = if (red) Color.White else if (c.light) s.InkLight else s.InkDark
         Box(
             Modifier.offset(x = x).size(w, tall).clip(SmoothCornerShape(s.Corner))
-                .background(if (red) s.Red else if (c.light) s.GreyLight else c.field).clickable { onAct(i) },
+                .background(if (red) s.Red else if (c.light) s.GreyLight else s.GreyDark).clickable { onAct(i) },
         ) {
             Icon(glyphs[i], null, Modifier.align(Alignment.Center).offset(y = -s.GlyphAbove).size(s.Glyph), tint = ink)
             // the word's box as tall as its letters, placed so its capitals' middle is WordBelow under the button's
@@ -110,13 +114,12 @@ suspend fun shareBrush(context: Context, session: CanvasSession, set: UInt, inde
 }
 
 /**
- * The library page's "…" menu (glass, from its button): every library (the half sheet's cards),
- * then Rename library and Share library. (The phone's own menu was not captured: its rows are the
- * phone's library actions in this order.)
+ * The library page's "…" menu (glass, from its button, 254 x 159), as measured: Rename library and
+ * Share library, a gap, then Show all libraries (the half sheet's cards).
  */
 fun libraryMenu(showAll: () -> Unit, rename: () -> Unit, share: () -> Unit): List<List<MenuItem>> = listOf(
-    listOf(MenuItem("Show all libraries", PcIcons.MenuLibraries, act = showAll)),
     listOf(MenuItem("Rename library", PcIcons.MenuRename, act = rename), MenuItem("Share library", PcIcons.MenuShare, act = share)),
+    listOf(MenuItem("Show all libraries", PcIcons.MenuLibraries, act = showAll)),
 )
 
 /** A row dragged [dx] across let go: open (left past [opens]), closed (right past it), or as it was (null). */

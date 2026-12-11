@@ -47,6 +47,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -87,6 +89,9 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
     /** A palette just added, for the list to bring into view once. */
     var added by mutableStateOf<Int?>(null)
 
+    /** The palette whose name was tapped to rename it: the sheet stands at its full height meanwhile. */
+    var renaming by mutableStateOf<Int?>(null)
+
     init {
         refresh()
     }
@@ -102,6 +107,15 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
         store.add()
         store.rename((store.list().size - 1).toUInt(), NEW_PALETTE_NAME)
         madeFirst()
+    }
+
+    /** Palette [i] named [name] as typed (a blank name keeps the old one); the renaming ends. */
+    fun rename(i: Int, name: String) {
+        renaming = null
+        val n = name.trim()
+        if (n.isEmpty() || i !in palettes.indices) return
+        store.rename(i.toUInt(), n)
+        refresh()
     }
 
     fun restoreExamples() {
@@ -304,16 +318,37 @@ fun paletteGridSize(extra: Dp = 0.dp): Pair<Dp, Dp> {
 fun swatchMenuOrigin(cell: Anchor, screenWidth: Dp): Pair<Dp, Dp> =
     (cell.left + 40.dp).coerceAtMost(screenWidth - MenuSize.Margin - MenuSize.GlassWidth).coerceAtLeast(MenuSize.Margin) to cell.bottom
 
-/** The Palettes page's colours: light as measured; dark from the panel's own. */
-private data class PaletteColors(val card: Color, val rim: Color, val empty: Color, val line: Color, val name: Color, val dots: Color, val modes: Color, val check: Color)
+/** The Palettes page's colours: light as measured; dark as measured where seen (Cards, p2cards), else from the panel's own. */
+internal data class PaletteColors(
+    val card: Color, val rim: Color, val empty: Color, val line: Color, val name: Color, val dots: Color, val modes: Color, val check: Color,
+    val cardsCard: Color = card, val modesInk: Color = name, val placeholder: Color = name.copy(alpha = 0.2f),
+)
+
+/**
+ * The dark Palettes page as measured: the Cards view's cards #4C4C4B-#4D4D4C, names bold #C4C4C4,
+ * the default's check a #0090FD disc, "…" #A9A9A9; Compact | Cards on a #474747-#4E4E4D track, the
+ * other segment's words #C4C4C4; a name being typed again shows the old one as a very dim
+ * placeholder (#353536 on the #2A2A2B header).
+ */
+object PaletteDark {
+    val CardsCard = Color(0xFF4C4C4C)
+    val Name = Color(0xFFC4C4C4)
+    val Check = Color(0xFF0090FD)
+    val Dots = Color(0xFFA9A9A9)
+    val Modes = Color(0xFF4A4A4A)
+    val ModesInk = Color(0xFFC4C4C4)
+    val Placeholder = Color(0xFF353536)
+}
 
 @Composable
 private fun paletteColors(): PaletteColors {
     val c = LocalPocketColors.current
     return if (c.light) {
-        PaletteColors(Color(0xFFE5E5E5), Color(0xFFC6C6C6), Color(0xFFCDCDCD), Color(0xFFE3E3E3), Color(0xFF222222), Color(0xFF555655), Color(0xFFEBEBEB), c.accent)
+        // the placeholder as faint over the light header as the dark one's over its own
+        PaletteColors(Color(0xFFE5E5E5), Color(0xFFC6C6C6), Color(0xFFCDCDCD), Color(0xFFE3E3E3), Color(0xFF222222), Color(0xFF555655), Color(0xFFEBEBEB), c.accent, placeholder = Color(0xFFD9D9D9))
     } else {
-        PaletteColors(c.row, c.layerRow, c.thumb.copy(alpha = 0.25f), c.coloursSheet, c.title, c.glyph, c.row, c.accent)
+        val d = PaletteDark
+        PaletteColors(c.row, c.layerRow, c.thumb.copy(alpha = 0.25f), c.coloursSheet, d.Name, d.Dots, d.Modes, d.Check, cardsCard = d.CardsCard, modesInk = d.ModesInk, placeholder = d.Placeholder)
     }
 }
 
@@ -345,7 +380,7 @@ fun PalettesPage(vm: PocketViewModel, modifier: Modifier) {
     Box(modifier.fillMaxWidth()) {
         Text(
             "Palettes", Modifier.offset(PocketSize.SheetTitleX - PocketSize.SheetInset, top + s.TitleTop), color = c.title,
-            fontSize = PocketSize.SheetTitleSize.value.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+            fontSize = PocketSize.SheetTitleSize.value.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1,
         )
         val addAt = remember { AnchorBox() }
         // the buttons keep to the right edge on a wider phone
@@ -393,9 +428,9 @@ private fun PaletteModes(cards: Boolean, modifier: Modifier, k: PaletteColors, o
                 Modifier.weight(1f).fillMaxSize().clip(CircleShape).background(if (on) c.accent else Color.Transparent).clickable { onChoose(i == 1) },
                 horizontalArrangement = androidx.compose.foundation.layout.Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(pair.second, null, Modifier.size(22.dp), tint = if (on) c.onAccent else c.title)
+                Icon(pair.second, null, Modifier.size(22.dp), tint = if (on) c.onAccent else k.modesInk)
                 Spacer(Modifier.width(8.dp))
-                Text(pair.first, color = if (on) c.onAccent else c.title, fontSize = 15.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
+                Text(pair.first, color = if (on) c.onAccent else k.modesInk, fontSize = 15.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
             }
         }
     }
@@ -413,7 +448,7 @@ private fun PaletteCard(vm: PocketViewModel, i: Int, p: Palette, active: Boolean
     val (gridWidth, gridHeight) = paletteGridSize(extra)
     val tall = if (cards) cardsCardHeight(cardsSlots(p.colors).size, extra) else s.CardHeight
     val dotsAt = remember { AnchorBox() }
-    Box(Modifier.padding(start = s.CardX).size(stretched(s.CardWidth, extra), tall).clip(shape).background(k.card).border(if (cards) s.CardsRim else s.Rim, if (cards && LocalPocketColors.current.light) Color(0xFFC5C5C5) else k.rim, shape)) {
+    Box(Modifier.padding(start = s.CardX).size(stretched(s.CardWidth, extra), tall).clip(shape).background(if (cards) k.cardsCard else k.card).border(if (cards) s.CardsRim else s.Rim, if (cards && LocalPocketColors.current.light) Color(0xFFC5C5C5) else k.rim, shape)) {
         if (active) {
             Box(
                 Modifier.offset(s.CheckCentreX - s.Check / 2, s.HeaderCentreY - s.Check / 2).size(s.Check).clip(CircleShape).background(k.check),
@@ -422,10 +457,16 @@ private fun PaletteCard(vm: PocketViewModel, i: Int, p: Palette, active: Boolean
                 Icon(PcIcons.Tick, null, Modifier.size(10.dp), tint = Color.White)
             }
         }
-        Text(
-            p.name, Modifier.offset(if (active) s.NameX else s.NameXUnchecked, s.NameBaseline - 14.dp).width(stretched(260.dp, extra)), color = k.name,
-            fontSize = s.NameSize.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
+        // a tap on the name renames it: typed afresh over the old name, kept at Return
+        val nameAt = Modifier.offset(if (active) s.NameX else s.NameXUnchecked, s.NameBaseline - 14.dp).width(stretched(260.dp, extra))
+        if (store.renaming == i) {
+            PaletteNameField(p.name, k, nameAt) { store.rename(i, it) }
+        } else {
+            Text(
+                p.name, nameAt.clickable { store.renaming = i }, color = k.name,
+                fontSize = s.NameSize.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
         // "…": a 36 × 40 touch round its dots; its menu opens 3.3 under their middle, or 5.5 over it
         Canvas(
             Modifier.offset(stretched(s.DotsCentreX, extra) - s.DotsTouch / 2, s.HeaderCentreY - 20.dp).size(s.DotsTouch, 40.dp).anchored(dotsAt, density).pointerInput(i, active) {
@@ -444,6 +485,40 @@ private fun PaletteCard(vm: PocketViewModel, i: Int, p: Palette, active: Boolean
             CompactGrid(vm, i, p, k, Modifier.offset(s.GridX, s.GridTop).size(gridWidth, gridHeight), extra)
         }
     }
+}
+
+/**
+ * A palette's name typed again (as measured): empty, the old name [old] a dim placeholder and the
+ * caret at its start, the keyboard up with capitals for a sentence; Return (or leaving it) keeps
+ * what was typed ([onDone]: a blank name keeps the old one).
+ */
+@Composable
+private fun PaletteNameField(old: String, k: PaletteColors, modifier: Modifier, onDone: (String) -> Unit) {
+    val c = LocalPocketColors.current
+    var text by remember { mutableStateOf("") }
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    var focused by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    androidx.compose.foundation.text.BasicTextField(
+        text, { text = it.take(64) },
+        modifier.focusRequester(focus).onFocusChanged { f ->
+            if (f.isFocused) focused = true else if (focused) onDone(text)
+        },
+        textStyle = androidx.compose.ui.text.TextStyle(color = k.name, fontSize = PaletteSize.NameSize.sp, fontWeight = FontWeight.Bold),
+        singleLine = true,
+        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+            capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Sentences,
+            imeAction = androidx.compose.ui.text.input.ImeAction.Default,
+        ),
+        keyboardActions = androidx.compose.foundation.text.KeyboardActions { onDone(text) },
+        cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
+        decorationBox = { inner ->
+            Box {
+                if (text.isEmpty()) Text(old, color = k.placeholder, fontSize = PaletteSize.NameSize.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                inner()
+            }
+        },
+    )
 }
 
 /** The "…" menu: Set as active (unless it is), Duplicate, Share | Delete, which asks first. */

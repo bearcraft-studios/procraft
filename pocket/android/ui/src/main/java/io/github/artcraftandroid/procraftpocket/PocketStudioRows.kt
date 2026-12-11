@@ -124,11 +124,35 @@ fun studioKindsPart(track: Dp, count: Int): Dp {
     return (track - k.PartPad * 2 - k.PartGap * (n - 1)) / n
 }
 
-/** The studio rows' own colours: the light ones as measured, the dark ones our own. */
-data class StudioColors(val track: Color, val tick: Color, val kindsTrack: Color, val kindsText: Color, val shadow: Color)
+/**
+ * The brush studio's own colours: its page and the side bar the pages' icons stand on (x 0-68),
+ * the 1-pt line under the drawing pad, the icons, the section titles, a slider's name and value and
+ * track, a switch row's name. All measured in both interfaces (light: page #F2F2F2, side bar
+ * #EAEAEA, line #D5D5D5, black words and icons; dark: page #1F1F1F, side bar #272727, line #303030,
+ * icons #A9A9A9, titles #AAAAAA, a slider's name #C0C0C0 and value white on a #171717 track, "Link
+ * tip sizes" dim #7F807F); dark (b003, b004) too the both-ways tick #313131, the kinds capsule's
+ * track #353535 with the other part's glyph and word #C0C0C0, and the thumb's even shadow, 32% black
+ * at its edge and gone by 2 pt ([shadowSigma]: a Gaussian's; light, the shadow layer's [StudioSliderSize.ShadowBlur]).
+ */
+data class StudioColors(
+    val track: Color, val tick: Color, val kindsTrack: Color, val kindsText: Color, val shadow: Color,
+    val page: Color, val sidebar: Color, val divider: Color, val icon: Color, val title: Color,
+    val name: Color, val value: Color, val switchName: Color, val shadowSigma: Dp? = null,
+)
 
-val StudioLight = StudioColors(Color(0xFFD8D8D8), Color(0xFFDFDFDF), Color(0xFFE4E4E4), Color(0xFF393939), Color(0x66000000))
-val StudioDark = StudioColors(Color(0xFF414141), Color(0xFF4A4A4A), Color(0xFF2A2A2A), Color(0xFFD2D2D2), Color(0x99000000))
+val StudioLight = StudioColors(
+    Color(0xFFD8D8D8), Color(0xFFDFDFDF), Color(0xFFE4E4E4), Color(0xFF393939), Color(0x66000000),
+    page = Color(0xFFF2F2F2), sidebar = Color(0xFFEAEAEA), divider = Color(0xFFD5D5D5), icon = Color(0xFF000000), title = Color(0xFF000000),
+    name = Color(0xFF000000), value = Color(0xFF000000), switchName = Color(0xFF565756),
+)
+val StudioDark = StudioColors(
+    Color(0xFF171717), Color(0xFF313131), Color(0xFF353535), Color(0xFFC0C0C0), Color(0xA3000000),
+    page = Color(0xFF1F1F1F), sidebar = Color(0xFF272727), divider = Color(0xFF303030), icon = Color(0xFFA9A9A9), title = Color(0xFFAAAAAA),
+    name = Color(0xFFC0C0C0), value = Color(0xFFFEFEFE), switchName = Color(0xFF7F807F), shadowSigma = 0.8.dp,
+)
+
+/** The 1-pt line under the drawing pad, across the pages' side (from x 68): its top, from the screen's. */
+val StudioDividerTop = 379.7.dp
 
 @Composable
 fun studioColors(): StudioColors = if (LocalPocketColors.current.light) StudioLight else StudioDark
@@ -145,9 +169,9 @@ fun StudioSlider(name: String, value: Float, text: String, both: Boolean, onChan
     val trackWidth = stretched(StudioSliderSize.TrackWidth, extra)
     val track by rememberUpdatedState(trackWidth)
     Box(Modifier.width(StudioSliderSize.TrackX + trackWidth + StudioSliderSize.ThumbWidth / 2).height(StudioSliderSize.Height)) {
-        Text(name, Modifier.padding(start = StudioSliderSize.LabelX).paddingFromBaseline(top = StudioSliderSize.Baseline), color = c.rowText, fontSize = 16.sp, maxLines = 1)
+        Text(name, Modifier.padding(start = StudioSliderSize.LabelX).paddingFromBaseline(top = StudioSliderSize.Baseline), color = s.name, fontSize = 16.sp, maxLines = 1)
         Box(Modifier.width(stretched(StudioSliderSize.ValueEnd, extra)), contentAlignment = Alignment.TopEnd) {
-            Text(text, Modifier.paddingFromBaseline(top = StudioSliderSize.Baseline), color = c.rowText, fontSize = 16.sp, maxLines = 1)
+            Text(text, Modifier.paddingFromBaseline(top = StudioSliderSize.Baseline), color = s.value, fontSize = 16.sp, maxLines = 1)
         }
         Canvas(
             Modifier.matchParentSize().pointerInput(Unit) {
@@ -178,7 +202,8 @@ fun StudioSlider(name: String, value: Float, text: String, both: Boolean, onChan
             val left = mid - thumb.width / 2f
             drawIntoCanvas { canvas ->
                 val paint = Paint().apply { color = c.accent }
-                paint.asFrameworkPaint().setShadowLayer(StudioSliderSize.ShadowBlur.toPx(), 0f, 0f, s.shadow.toArgb())
+                val blur = s.shadowSigma?.let { blurRadiusFor(it.toPx()) } ?: StudioSliderSize.ShadowBlur.toPx()
+                paint.asFrameworkPaint().setShadowLayer(blur, 0f, 0f, s.shadow.toArgb())
                 canvas.drawRoundRect(left, y - thumb.height / 2f, left + thumb.width, y + thumb.height / 2f, corner, corner, paint)
             }
         }

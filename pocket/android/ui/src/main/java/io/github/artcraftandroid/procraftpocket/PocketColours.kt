@@ -76,6 +76,9 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.unit.IntOffset
 
 /** Harmony's modes: each the turns (degrees) its other colours sit from the chosen one. */
 enum class HarmonyMode(val label: String, val degrees: List<Float>) {
@@ -122,6 +125,21 @@ object HistorySize {
     val LiftWidth = 39.3.dp
     val LiftHeight = 39.dp
     val LiftCorner = 6.dp
+}
+
+/**
+ * History on the dark interface, as measured (h1): the name light grey, Clear a dark grey with
+ * grey words, the empty slots grey with hairlines of the sheet's near-black between them.
+ */
+object HistoryDark {
+    val Label = Color(0xFFC4C4C4)
+    /** Clear's fill: #2C2C2C-#303030 as read. */
+    val Clear = Color(0xFF2E2E2E)
+    val ClearText = Color(0xFFB4B4B4)
+    /** The empty slots: #3A-#40, mostly #3B3B3B. */
+    val Empty = Color(0xFF3B3B3B)
+    /** The hairlines between empty slots: the sheet's colour (#252525; #2F2F2F at most where they blur). */
+    val Line = Color(0xFF252525)
 }
 
 /** How many colours History shows. */
@@ -178,15 +196,24 @@ fun ColoursSheet(vm: PocketViewModel, session: CanvasSession) {
     // pulled up (kept while it is open, not the next time), the pickers show History over the tabs
     var expanded by remember { mutableStateOf(false) }
     val tall = expanded && tab != ColourTab.Palettes && !turned()
+    // a palette's name tapped to rename it: the sheet at its full height until Return (as measured)
+    val renaming = tab == ColourTab.Palettes && vm.palettes.renaming != null
     PocketSheet(
-        if (tall) Detent.Half else Detent.Small, { expanded = it == Detent.Half }, { vm.open(null) }, fill = c.coloursSheet,
-        detents = if (tab == ColourTab.Palettes) listOf(Detent.Small) else listOf(Detent.Small, Detent.Half),
-        height = if (tall) tab.expandedHeight else tab.sheetHeight, cardWidth = PocketSize.ColourCardWidth,
+        palettesDetent(renaming, tall), { expanded = it == Detent.Half }, { vm.open(null) }, fill = c.coloursSheet,
+        detents = if (renaming) listOf(Detent.Full) else if (tab == ColourTab.Palettes) listOf(Detent.Small) else listOf(Detent.Small, Detent.Half),
+        height = if (renaming) null else if (tall) tab.expandedHeight else tab.sheetHeight, cardWidth = PocketSize.ColourCardWidth,
     ) {
         if (tab == ColourTab.Palettes) PalettesPage(vm, Modifier.weight(1f)) else ColourPickers(vm, session, tab, rgb, hue, hsv, ::pick)
         if (tall) HistoryBlock(vm, tab.expandedHeight - tab.sheetHeight)
         ColourTabs(tab) { tab = it }
     }
+}
+
+/** The colour sheet's detent: full while a palette is renamed (its grabber 42 down, as measured), else as its tab stands. */
+fun palettesDetent(renaming: Boolean, tall: Boolean): Detent = when {
+    renaming -> Detent.Full
+    tall -> Detent.Half
+    else -> Detent.Small
 }
 
 /** How far the chosen colour tab's grey stands under its cell's top: centred, 4 (68 less 60, halved). */
@@ -286,17 +313,17 @@ private fun HistoryBlock(vm: PocketViewModel, height: Dp) {
     Box(Modifier.fillMaxWidth().height(height)) {
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(bottom = s.RowToTabs)) {
             Box(Modifier.fillMaxWidth().height(s.ClearHeight)) {
-                Text("History", Modifier.align(Alignment.CenterStart).padding(start = s.LabelX), color = if (c.light) Color(0xFF222222) else c.rowText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text("History", Modifier.align(Alignment.CenterStart).padding(start = s.LabelX), color = if (c.light) Color(0xFF222222) else HistoryDark.Label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 Box(
                     Modifier.align(Alignment.CenterEnd).padding(end = s.ClearEnd).size(s.ClearWidth, s.ClearHeight).clip(SmoothCornerShape(s.ClearCorner))
-                        .background(if (c.light) Color(0xFFEAEAEA) else c.row).clickable { vm.clearHistory() },
+                        .background(if (c.light) Color(0xFFEAEAEA) else HistoryDark.Clear).clickable { vm.clearHistory() },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text("Clear", color = if (c.light) Color(0xFF2B2B2B) else c.rowText, fontSize = 12.sp, maxLines = 1)
+                    Text("Clear", color = if (c.light) Color(0xFF2B2B2B) else HistoryDark.ClearText, fontSize = 12.sp, maxLines = 1)
                 }
             }
             Box(Modifier.height(s.ClearToRow))
-            HistoryRow(vm.history, if (c.light) Color(0xFFDDDDDD) else c.row, c.coloursSheet) { vm.useColour(it) }
+            HistoryRow(vm.history, if (c.light) Color(0xFFDDDDDD) else HistoryDark.Empty, if (c.light) c.coloursSheet else HistoryDark.Line) { vm.useColour(it) }
         }
     }
 }
@@ -503,6 +530,8 @@ private fun HarmonyPicker(h: Float, s: Float, v: Float, pick: (Float, Float, Flo
     val c = LocalPocketColors.current
     var mode by remember { mutableStateOf(HarmonyMode.Complementary) }
     var choosing by remember { mutableStateOf(false) }
+    // Back: the modes' list closes, the sheet stays
+    InnerBack(choosing) { choosing = false }
     val ringColours = remember { colourModelRing(ColourModel.HSB, 361u).map { rgbColour(it.toInt()) } }
     val brightness by rememberUpdatedState(v)
     val onPick by rememberUpdatedState(pick)
@@ -614,6 +643,8 @@ fun trackColourAt(stops: List<Int>, t: Float): Int {
 private fun ValuePicker(rgb: Int, h: Float, s: Float, v: Float, pick: (Float, Float, Float) -> Unit) {
     val c = LocalPocketColors.current
     var typing by remember { mutableStateOf<String?>(null) }
+    // Back: the keypad closes untyped, as a second tap on Hexadecimal does; the sheet stays
+    InnerBack(typing != null) { typing = null }
     fun fromRgb(r: Int, g: Int, b: Int) {
         val hsv = rgbToHsv((r shl 16) or (g shl 8) or b)
         pick(if (hsv[1] > 0f) hsv[0] else h, hsv[1], hsv[2])
@@ -623,45 +654,69 @@ private fun ValuePicker(rgb: Int, h: Float, s: Float, v: Float, pick: (Float, Fl
     val b = rgb and 0xFF
     val hues = remember { colourModelRing(ColourModel.HSB, 61u).map { it.toInt() } }
     val full = colourModelRgb(ColourModel.HSB, h, 1f, v).toInt()
-    Column(Modifier.verticalScroll(rememberScrollState())) {
-        ValueCard {
-            ValueLineRow(0, "H", h, "${(h * 360).toInt()}°", hues) { pick(it, s, v) }
-            ValueLineRow(1, "S", s, "${(s * 100).toInt()}%", valueTrack(ValueLine.Saturation, rgb, full)) { pick(h, it, v) }
-            ValueLineRow(2, "B", v, "${(v * 100).toInt()}%", valueTrack(ValueLine.Brightness, rgb, full)) { pick(h, s, it) }
-        }
-        Spacer(Modifier.height(ValueSize.CardGap))
-        ValueCard {
-            ValueLineRow(0, "R", r / 255f, "$r", valueTrack(ValueLine.Red, rgb, full)) { fromRgb((it * 255).toInt(), g, b) }
-            ValueLineRow(1, "G", g / 255f, "$g", valueTrack(ValueLine.Green, rgb, full)) { fromRgb(r, (it * 255).toInt(), b) }
-            ValueLineRow(2, "B", b / 255f, "$b", valueTrack(ValueLine.Blue, rgb, full)) { fromRgb(r, g, (it * 255).toInt()) }
-        }
-        Spacer(Modifier.height(ValueSize.CardGap))
-        Box(
-            Modifier.fillMaxWidth().height(ValueSize.HexHeight).clip(SmoothCornerShape(12.dp)).background(c.row)
-                .clickable { typing = if (typing == null) "" else null },
-        ) {
-            Text("Hexadecimal", Modifier.align(Alignment.CenterStart).padding(start = ValueSize.NameX), color = c.rowText, fontSize = 15.sp, maxLines = 1)
+    Box {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            ValueCard {
+                ValueLineRow(0, "H", h, "${(h * 360).toInt()}°", hues) { pick(it, s, v) }
+                ValueLineRow(1, "S", s, "${(s * 100).toInt()}%", valueTrack(ValueLine.Saturation, rgb, full)) { pick(h, it, v) }
+                ValueLineRow(2, "B", v, "${(v * 100).toInt()}%", valueTrack(ValueLine.Brightness, rgb, full)) { pick(h, s, it) }
+            }
+            Spacer(Modifier.height(ValueSize.CardGap))
+            ValueCard {
+                ValueLineRow(0, "R", r / 255f, "$r", valueTrack(ValueLine.Red, rgb, full)) { fromRgb((it * 255).toInt(), g, b) }
+                ValueLineRow(1, "G", g / 255f, "$g", valueTrack(ValueLine.Green, rgb, full)) { fromRgb(r, (it * 255).toInt(), b) }
+                ValueLineRow(2, "B", b / 255f, "$b", valueTrack(ValueLine.Blue, rgb, full)) { fromRgb(r, g, (it * 255).toInt()) }
+            }
+            Spacer(Modifier.height(ValueSize.CardGap))
             Box(
-                Modifier.align(Alignment.CenterEnd).padding(end = ValueSize.PillEnd).size(ValueSize.PillWidth, ValueSize.PillHeight)
-                    .clip(SmoothCornerShape(5.dp)).background(c.pill),
-                contentAlignment = Alignment.Center,
+                Modifier.fillMaxWidth().height(ValueSize.HexHeight).clip(SmoothCornerShape(12.dp)).background(c.row)
+                    .clickable { typing = if (typing == null) "" else null },
             ) {
-                Text("#" + (typing?.padEnd(6, '·') ?: "%06X".format(rgb)), color = c.rowText, fontSize = 12.sp, maxLines = 1)
+                Text("Hexadecimal", Modifier.align(Alignment.CenterStart).padding(start = ValueSize.NameX), color = c.rowText, fontSize = 15.sp, maxLines = 1)
+                Box(
+                    Modifier.align(Alignment.CenterEnd).padding(end = ValueSize.PillEnd).size(ValueSize.PillWidth, ValueSize.PillHeight)
+                        .clip(SmoothCornerShape(5.dp)).background(c.pill),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("#" + (typing?.padEnd(6, '·') ?: "%06X".format(rgb)), color = c.rowText, fontSize = 12.sp, maxLines = 1)
+                }
             }
         }
+        // the keypad floats over the page at its measured place, in a window of its own so it stands
+        // over the tabs and takes touches there too
         typing?.let { typed ->
-            Spacer(Modifier.height(8.dp))
-            HexKeypad { key ->
-                val next = if (key == null) typed.dropLast(1) else (typed + key).take(6)
-                typing = next
-                if (next.length == 6) {
-                    val v6 = next.toInt(16)
-                    fromRgb((v6 shr 16) and 0xFF, (v6 shr 8) and 0xFF, v6 and 0xFF)
-                    typing = null
+            val density = LocalDensity.current
+            val at = with(density) { IntOffset(HexKeypadSize.X.roundToPx(), HexKeypadSize.Y.roundToPx()) }
+            Popup(offset = at, properties = PopupProperties(focusable = false, clippingEnabled = false)) {
+                HexKeypad { key ->
+                    val next = if (key == null) typed.dropLast(1) else (typed + key).take(6)
+                    typing = next
+                    if (next.length == 6) {
+                        val v6 = next.toInt(16)
+                        fromRgb((v6 shr 16) and 0xFF, (v6 shr 8) and 0xFF, v6 and 0xFF)
+                        typing = null
+                    }
                 }
             }
         }
     }
+}
+
+/**
+ * The hexadecimal keypad's panel, as measured: 257 × 339, its left 8 in from the Value cards' (24
+ * on the phone) and its top 71 under the first card's (462 under 391); the keys 77 × 50, 4 apart,
+ * from 9 in and 10 down; corners 22.
+ */
+object HexKeypadSize {
+    val X = 8.dp
+    val Y = 71.dp
+    val Width = 257.dp
+    val Height = 339.dp
+    val KeysX = 9.dp
+    val KeysY = 10.dp
+    val Corner = 22.dp
+    /** The light panel: #F3F1F4-#F4F4F6 as read. */
+    val LightFill = Color(0xFFF4F3F5)
 }
 
 /** A Value card: three lines, 48.9 apart, on a rounded card across the sheet. */
@@ -704,30 +759,64 @@ private fun ValueLineRow(index: Int, name: String, value: Float, text: String, s
     }
 }
 
+/**
+ * The hexadecimal keypad on the dark interface, as measured (cv2, cv3): a glass between the keys,
+ * #2D2F30 at the top darkening to #222222 lower down; the keys, which let it through, darkening
+ * with it from the top row to the bottom (0xRRGGBB); the digits near white, Backspace's glyph grey.
+ */
+object HexKeypadDark {
+    val GlassTop = Color(0xFF2D2F30)
+    val GlassBottom = Color(0xFF222222)
+    /** The upper rows' keys: #494948-#4A4A49 as read. */
+    const val KeyTop = 0x4A4A49
+    /** The lowest rows' keys: #3F3F40-#444445 as read. */
+    const val KeyBottom = 0x424243
+    val Digit = Color(0xFFEDEDED)
+    val Backspace = Color(0xFFA8A8A8)
+}
+
+/** The hexadecimal keypad's rows: D E F, A B C, three rows of digits, then 0 and Backspace. */
+const val HEX_KEY_ROWS = 6
+
+/** A key's fill in the dark keypad's [row] (0 the top): from [HexKeypadDark.KeyTop] evenly down to [HexKeypadDark.KeyBottom]. */
+fun hexKeyDark(row: Int): Color =
+    rgbColour(trackColourAt(listOf(HexKeypadDark.KeyTop, HexKeypadDark.KeyBottom), row.coerceIn(0, HEX_KEY_ROWS - 1) / (HEX_KEY_ROWS - 1f)))
+
 /** The hexadecimal keypad: D E F, A B C, then the digits, 0 twice as wide beside Backspace (null). */
 @Composable
 private fun HexKeypad(onKey: (Char?) -> Unit) {
     val c = LocalPocketColors.current
     val rows = listOf("DEF", "ABC", "789", "456", "123")
-    Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        for (row in rows) {
+    // the panel's glass shows between the keys (the dark one darkening downwards)
+    val k = HexKeypadSize
+    val shape = SmoothCornerShape(k.Corner)
+    val glass = if (c.light) Modifier.background(k.LightFill) else Modifier.background(Brush.verticalGradient(listOf(HexKeypadDark.GlassTop, HexKeypadDark.GlassBottom)))
+    Column(
+        Modifier.size(k.Width, k.Height).shadow(14.dp, shape).clip(shape).then(glass).padding(start = k.KeysX, top = k.KeysY),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        rows.forEachIndexed { r, row ->
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                for (k in row) Key(k.toString(), 77.dp) { onKey(k) }
+                for (k in row) Key(k.toString(), 77.dp, r) { onKey(k) }
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Key("0", 158.dp) { onKey('0') }
-            Box(Modifier.size(77.dp, 50.dp).clip(SmoothCornerShape(10.dp)).background(c.row).clickable { onKey(null) }, contentAlignment = Alignment.Center) {
-                Icon(PcIcons.HexBackspace, "Backspace", Modifier.size(28.dp), tint = c.glyph)
+            Key("0", 158.dp, rows.size) { onKey('0') }
+            Box(
+                Modifier.size(77.dp, 50.dp).clip(SmoothCornerShape(10.dp)).background(if (c.light) c.row else hexKeyDark(rows.size)).clickable { onKey(null) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(PcIcons.HexBackspace, "Backspace", Modifier.size(28.dp), tint = if (c.light) c.glyph else HexKeypadDark.Backspace)
             }
         }
     }
 }
 
+/** A key of the hexadecimal keypad, in its [row] (0 the top). */
 @Composable
-private fun Key(label: String, width: Dp, onTap: () -> Unit) {
+private fun Key(label: String, width: Dp, row: Int, onTap: () -> Unit) {
     val c = LocalPocketColors.current
-    Box(Modifier.size(width, 50.dp).clip(SmoothCornerShape(10.dp)).background(c.row).clickable(onClick = onTap), contentAlignment = Alignment.Center) {
-        Text(label, color = c.title, fontSize = 22.sp, fontWeight = FontWeight.Medium)
+    Box(Modifier.size(width, 50.dp).clip(SmoothCornerShape(10.dp)).background(if (c.light) c.row else hexKeyDark(row)).clickable(onClick = onTap), contentAlignment = Alignment.Center) {
+        Text(label, color = if (c.light) c.title else HexKeypadDark.Digit, fontSize = 22.sp, fontWeight = FontWeight.Medium)
     }
 }

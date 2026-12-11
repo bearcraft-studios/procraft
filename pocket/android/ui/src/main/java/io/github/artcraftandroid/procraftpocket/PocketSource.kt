@@ -226,6 +226,8 @@ fun SourceEditor(session: CanvasSession, kind: SourceKind, close: (Boolean) -> U
     val scope = rememberCoroutineScope()
     var working by remember { mutableStateOf(session.studioSourcePicture(kind).takeIf { it.isNotEmpty() } ?: session.studioSource(kind)) }
     var library by remember { mutableStateOf(false) }
+    // Back: the source library gives the buttons back, then the editor goes as Cancel (the studio stays)
+    InnerBack(true) { if (library) library = false else close(false) }
     val picture = remember(working) { greyPicture(working) }
     val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
         uri ?: return@rememberLauncherForActivityResult
@@ -240,7 +242,7 @@ fun SourceEditor(session: CanvasSession, kind: SourceKind, close: (Boolean) -> U
     BoxWithConstraints(Modifier.fillMaxSize().background(c.sheet).clickable(enabled = false) {}) {
         val side = maxWidth - 32.dp
         Row(Modifier.offset(16.dp, top + 4.dp).width(maxWidth - 32.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (grain) "Grain Editor" else "Shape Editor", Modifier.weight(1f), color = c.title, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(if (grain) "Grain Editor" else "Shape Editor", Modifier.weight(1f), color = c.title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
             Box(Modifier.height(40.dp).clip(CircleShape).background(c.capsule).clickable { close(false) }.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
                 Text("Cancel", color = c.title, fontSize = 15.sp, maxLines = 1)
             }

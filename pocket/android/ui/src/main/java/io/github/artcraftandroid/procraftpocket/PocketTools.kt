@@ -62,12 +62,13 @@ val ADJUSTMENT_GROUPS: List<List<Pair<Adjustment, String>>> = listOf(
 )
 
 /**
- * A tap on an adjustment: on a text layer ([onTextLayer]) it [ask]s to rasterize the layer first, as
- * painting does, and [begin]s once rasterized (Cancel leaves it, Edit Text edits the words); on any
- * other layer it begins at once.
+ * A tap on an adjustment: it begins at once; on a text layer ([onTextLayer]) the layer is first
+ * made a picture without asking ([rasterize]: its name kept, its words no longer edited), as
+ * measured. (Painting on a text layer still asks.)
  */
-fun adjustmentTap(onTextLayer: Boolean, ask: (then: () -> Unit) -> Unit, begin: () -> Unit) {
-    if (onTextLayer) ask(begin) else begin()
+fun adjustmentTap(onTextLayer: Boolean, rasterize: () -> Unit, begin: () -> Unit) {
+    if (onTextLayer) rasterize()
+    begin()
 }
 
 /**
@@ -90,6 +91,20 @@ fun AdjustmentsSheet(vm: PocketViewModel, session: CanvasSession) {
             if (was != null && !ended) session.adjustmentEnd(true)
         }
     }
+    // an adjustment a QuickMenu button asked for opens at once, as its row's tap opens it
+    LaunchedEffect(vm.adjustAsked) {
+        val asked = vm.adjustAsked ?: return@LaunchedEffect
+        vm.adjustAsked = null
+        val a = ADJUSTMENT_GROUPS.flatten().firstOrNull { it.first == asked } ?: return@LaunchedEffect
+        if (open == null) {
+            adjustmentTap(vm.textLayerInUse(), { vm.rasterizeInUse() }) {
+                if (session.adjustmentStart(a.first)) {
+                    ended = false
+                    open = a
+                }
+            }
+        }
+    }
     val adjusting = open
     if (adjusting == null) {
         PocketSheet(detent, { detent = it }, { vm.open(null) }) {
@@ -99,7 +114,7 @@ fun AdjustmentsSheet(vm: PocketViewModel, session: CanvasSession) {
                     RowGroup {
                         for (a in group) {
                             GroupRow(a.second, onClick = {
-                                adjustmentTap(vm.textLayerInUse(), { then -> vm.askRasterize(then) }) {
+                                adjustmentTap(vm.textLayerInUse(), { vm.rasterizeInUse() }) {
                                     if (session.adjustmentStart(a.first)) {
                                         ended = false
                                         open = a
@@ -143,6 +158,8 @@ fun SelectionSheet(vm: PocketViewModel, session: CanvasSession) {
     }
     DisposableEffect(Unit) { onDispose { session.closeSelectionTool(false) } }
     var page by remember { mutableStateOf(SelectionPage.Tools) }
+    // Back on Feather or Save & Load gives the tools back, as the page's own back does
+    InnerBack(page != SelectionPage.Tools, vm) { page = SelectionPage.Tools }
     if (page != SelectionPage.Tools) {
         val feather = page == SelectionPage.Feather
         // leaving Feather (Back, the sheet pulled down or closed) makes its feathering one step
@@ -190,6 +207,8 @@ fun TransformSheet(vm: PocketViewModel, session: CanvasSession) {
     var tall by remember { mutableStateOf(false) }
     var kind by remember { mutableIntStateOf(0) }
     var page by remember { mutableStateOf(TransformPage.Tools) }
+    // Back on Snapping or Interpolation gives the tools back, as the page's own back does
+    InnerBack(page != TransformPage.Tools, vm) { page = TransformPage.Tools }
     DisposableEffect(Unit) {
         // the box drawn over the canvas; a warp lays its mesh over what began
         val first = TRANSFORM_KINDS[kind].first
@@ -414,7 +433,7 @@ fun actionGroups(tab: ActionsTab, vm: PocketViewModel, session: CanvasSession?, 
             ActionRow.Switch("Brush Pressure Slider", vm.pressureSlider) { vm.changePressureSlider(it) },
             ActionRow.Value("Brush scaling", if (vm.brushOnScreen) "Screen" else "Canvas") { vm.brushScalingOpen = true },
         ),
-        listOf(ActionRow.Switch("Project canvas", vm.projectCanvas) { vm.changeProjectCanvas(it) }, ActionRow.Switch("QuickMenu", false) {}),
+        listOf(ActionRow.Switch("Project canvas", vm.projectCanvas) { vm.changeProjectCanvas(it) }, ActionRow.Switch("QuickMenu", vm.quickMenu) { vm.changeQuickMenu(it) }),
         listOf(ActionRow.Switch("Brush cursor", vm.brushCursor) { vm.changeBrushCursor(it) }),
         listOf(
             ActionRow.Slider("Stabilisation", vm.stabilisation) { vm.changeInput(stabilisation = it) },

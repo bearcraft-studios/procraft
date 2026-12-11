@@ -2,12 +2,15 @@ package io.github.artcraftandroid.procraftpocket
 
 import android.content.Context
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.sp
 
 /**
  * The colours of Pocket's interface, by what they colour. Two sets: [PocketDark], the default,
@@ -132,7 +135,8 @@ val PocketDark = PocketColors(
     messageText = Color(0xFFB5B5B5),
     sheet = Color(0xFF383838),
     layersSheet = Color(0xFF383838),
-    coloursSheet = Color(0xFF383838),
+    // the phone's own dark Colours sheet (as History's slots and Clear stand on it)
+    coloursSheet = Color(0xFF252525),
     grabber = Color(0x7AC6C6C6),
     dim = Color(0x38000000),
     title = Color(0xFFC7C7C7),
@@ -154,11 +158,11 @@ val PocketDark = PocketColors(
 /**
  * The dark colours measured on the phone's own dark interface (its Light interface off): the
  * wordmark and an open stack's title and chevron, the names, and the size and count lines in the
- * gallery; the side bar's see-through capsule and thumb ([SideSliderDark]).
+ * gallery; the side bar's see-through capsule and thumb ([SideSliderDark]); the Colours sheet.
  */
 val DarkFromPhone = mapOf(
     "galleryTitle" to 0xFFEFEFEF, "galleryName" to 0xFFA8A8A8, "gallerySize" to 0xFF656665,
-    "sliderTrack" to 0x47454545L, "sliderThumb" to 0x409C9C9CL,
+    "sliderTrack" to 0x47454545L, "sliderThumb" to 0x409C9C9CL, "coloursSheet" to 0xFF252525,
 )
 
 /**
@@ -169,7 +173,7 @@ val DarkFromTablet = mapOf(
     "gallery" to "GalleryBackground", "glass" to "Capsule", "capsule" to "Capsule", "capsuleEdge" to "CapsuleEdge",
     "glyph" to "BarGlyph", "glyphDim" to "ActionGlyph", "capsuleWell" to "ActionDisc",
     "message" to "MessageBar", "messageText" to "MessageText", "sheet" to "PopoverFill", "layersSheet" to "PopoverFill",
-    "coloursSheet" to "PopoverFill", "grabber" to "Grabber", "dim" to "PopoverShadow", "title" to "PanelTitle",
+    "grabber" to "Grabber", "dim" to "PopoverShadow", "title" to "PanelTitle",
     "row" to "Row", "layerRow" to "Row", "rowText" to "ActionsRow", "secondaryText" to "TextDim",
     "tabSelected" to "HexField", "field" to "HexField", "pill" to "ModelButton", "thumb" to "ThumbBackground",
     "track" to "SlideTrack", "switchOff" to "SwitchOff", "danger" to "MenuDanger", "roundButton" to "ChevronDisc",
@@ -230,9 +234,39 @@ fun PocketTheme(light: Boolean, content: @Composable () -> Unit) {
     } else {
         darkColorScheme(primary = c.accent, background = c.gallery, surface = c.sheet, onSurface = c.title)
     }
-    MaterialTheme(colorScheme = scheme) {
+    MaterialTheme(colorScheme = scheme, typography = PocketTypography) {
         CompositionLocalProvider(LocalPocketColors provides c, content = content)
     }
+}
+
+/**
+ * Pocket's text styles: Material's with no letter spacing. Its bodyLarge, what Text draws in, puts
+ * 0.5 between letters, so the words ran wider than the phone's measured ones ("Flip horizontally"
+ * 97.8 for a 90 capsule, "Screen Size" 88.5 for 84); sizes and line heights stay Material's. The
+ * titles that need it take [PocketSize.TitleTracking] themselves.
+ */
+val PocketTypography: Typography = Typography().withoutLetterSpacing()
+
+/** These styles with no letter spacing, all else kept. */
+fun Typography.withoutLetterSpacing(): Typography {
+    fun TextStyle.plain() = copy(letterSpacing = 0.sp)
+    return Typography(
+        displayLarge = displayLarge.plain(),
+        displayMedium = displayMedium.plain(),
+        displaySmall = displaySmall.plain(),
+        headlineLarge = headlineLarge.plain(),
+        headlineMedium = headlineMedium.plain(),
+        headlineSmall = headlineSmall.plain(),
+        titleLarge = titleLarge.plain(),
+        titleMedium = titleMedium.plain(),
+        titleSmall = titleSmall.plain(),
+        bodyLarge = bodyLarge.plain(),
+        bodyMedium = bodyMedium.plain(),
+        bodySmall = bodySmall.plain(),
+        labelLarge = labelLarge.plain(),
+        labelMedium = labelMedium.plain(),
+        labelSmall = labelSmall.plain(),
+    )
 }
 
 /** Pocket's own settings, kept by the system: the light interface (off: dark) and the like. */
@@ -313,8 +347,26 @@ class PocketPrefs(context: Context) {
         get() = prefs.getBoolean(BRUSH_CURSOR, false)
         set(on) = prefs.edit().putBoolean(BRUSH_CURSOR, on).apply()
 
+    /** QuickMenu (Actions › Prefs): a finger's double tap on the canvas opens it; off at first. */
+    var quickMenu: Boolean
+        get() = prefs.getBoolean(QUICK_MENU, false)
+        set(on) = prefs.edit().putBoolean(QUICK_MENU, on).apply()
+
+    /** QuickMenu's menus as the shared core keeps them (names and buttons); none kept: "QuickMenu 1" as it starts. */
+    var quickMenus: String?
+        get() = prefs.getString(QUICK_MENUS, null)
+        set(v) = prefs.edit().putString(QUICK_MENUS, v).apply()
+
+    /** Which of QuickMenu's menus is in use (its place in the list). */
+    var quickMenuActive: Int
+        get() = prefs.getInt(QUICK_MENU_ACTIVE, 0)
+        set(v) = prefs.edit().putInt(QUICK_MENU_ACTIVE, v).apply()
+
     private companion object {
         const val FILE = "pocket_interface"
+        const val QUICK_MENU = "quick_menu"
+        const val QUICK_MENUS = "quick_menus"
+        const val QUICK_MENU_ACTIVE = "quick_menu_active"
         const val PROJECT_CANVAS = "project_canvas"
         const val BRUSH_CURSOR = "brush_cursor"
         const val LIGHT_INTERFACE = "light_interface"

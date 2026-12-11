@@ -143,7 +143,7 @@ fun BoxWithConstraintsScope.QuickShapeBar(vm: PocketViewModel) {
     if (vm.shapeEditing) ShapeNodes(info.handles)
     val shape = SmoothCornerShape(s.Corner)
     Box(Modifier.offset(f.x, f.y).size(f.width, f.height).clip(shape).background(k.card).border(1.dp, k.rim, shape).pointerInput(Unit) { detectTapGestures { } }) {
-        Text("QuickShape", Modifier.offset(s.TitleX, s.TitleCapTop - 5.dp), color = k.title, fontSize = s.TitleSize.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text("QuickShape", Modifier.offset(s.TitleX, s.TitleCapTop - 5.dp), color = k.title, fontSize = s.TitleSize.sp, fontWeight = FontWeight.SemiBold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
         Text(quickShapeName(info.kind), Modifier.offset(s.TitleX, s.KindTop - 3.dp), color = k.kind, fontSize = s.KindSize.sp, maxLines = 1)
         Box(
             Modifier.offset(stretched(s.EditX, extra), s.ButtonTop).size(s.EditWidth, s.Button).clip(CircleShape).background(k.button).clickable { vm.shapeEditing = !vm.shapeEditing },

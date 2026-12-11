@@ -58,9 +58,9 @@ class PocketDevice11Test {
         val full = settingsCardColors(CardLight, full = true, light = true)
         assertEquals(Color(0xFFFBFBFB), full.card)
         assertEquals(Color(0xFFECECEC), full.guideGroup)
-        // half way up, the card's own; pulled up on the dark interface, the card made solid
+        // half way up, the card's own; pulled up on the dark interface, solid #1F1F20 (as measured 12-11)
         assertEquals(CardLight, settingsCardColors(CardLight, full = false, light = true))
-        assertEquals(CardDark.copy(card = CardDark.card.copy(alpha = 1f)), settingsCardColors(CardDark, full = true, light = false))
+        assertEquals(CardDark.copy(card = Color(0xFF1F1F20)), settingsCardColors(CardDark, full = true, light = false))
         // Onion skin colors' name #393939 on the light interface
         assertEquals(Color(0xFF393939), onionRowInk(CardLight, true))
         assertEquals(CardDark.ink, onionRowInk(CardDark, false))

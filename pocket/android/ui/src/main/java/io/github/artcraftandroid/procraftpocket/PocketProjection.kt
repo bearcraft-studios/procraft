@@ -39,24 +39,37 @@ const val CURSOR_LEAST_RADIUS = 2f
 fun brushCursorAt(on: Boolean, x: Float, y: Float, radius: Float?): BrushCursorAt? =
     if (!on || radius == null || !radius.isFinite() || radius < CURSOR_LEAST_RADIUS) null else BrushCursorAt(x, y, radius)
 
-/** The cursor's line and the light edge just outside it, so it reads on any colour. */
+/** The cursor's line, as measured: about 1 pt, near-black (#01060B), drawn over the stroke. */
 object BrushCursorLine {
     val Width = 1.dp
-    val Edge = 1.dp
-    val Ink = Color.Black
-    val EdgeInk = Color.White
+    val Ink = Color(0xFF01060B)
 }
 
-/** The brush's outline under the finger while it paints, a thin dark line with a light edge outside it. */
+/**
+ * The brush's own outline ([shape]: loops of x, y pairs in brush diameters about its middle, as
+ * the shared core traces it) placed under the finger at [at], [at]'s radius half a diameter, in
+ * window pixels: each loop's points. None traced (the round tip): a circle of points.
+ */
+fun brushCursorLoops(at: BrushCursorAt, shape: List<List<Float>>): List<List<Offset>> {
+    val d = at.radius * 2f
+    val traced = shape.filter { it.size >= 6 }.map { loop -> loop.chunked(2).filter { it.size == 2 }.map { (x, y) -> Offset(at.x + x * d, at.y + y * d) } }
+    if (traced.isNotEmpty()) return traced
+    val n = 64
+    return listOf(List(n) { i -> (2.0 * Math.PI * i / n).let { a -> Offset(at.x + at.radius * kotlin.math.cos(a).toFloat(), at.y + at.radius * kotlin.math.sin(a).toFloat()) } })
+}
+
+/** The brush's outline in its own shape under the finger while it paints: a thin near-black line (gone when the finger lifts). */
 @Composable
-fun BrushCursorRing(at: BrushCursorAt) {
+fun BrushCursorRing(at: BrushCursorAt, shape: List<List<Float>>) {
     Canvas(Modifier.fillMaxSize()) {
         val l = BrushCursorLine
-        val w = l.Width.toPx()
-        val e = l.Edge.toPx()
-        val centre = Offset(at.x, at.y)
-        drawCircle(l.EdgeInk, at.radius + (w + e) / 2f, centre, style = Stroke(e))
-        drawCircle(l.Ink, at.radius, centre, style = Stroke(w))
+        val path = androidx.compose.ui.graphics.Path()
+        for (loop in brushCursorLoops(at, shape)) {
+            path.moveTo(loop[0].x, loop[0].y)
+            for (p in loop.drop(1)) path.lineTo(p.x, p.y)
+            path.close()
+        }
+        drawPath(path, l.Ink, style = Stroke(l.Width.toPx()))
     }
 }
 

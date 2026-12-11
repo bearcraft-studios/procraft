@@ -13,13 +13,25 @@ differs on purpose, in plain words.
   holds each dark colour to the tablet's value, so the two apps stay one family. The gallery's words
   (the wordmark, names, size and count lines), its thumbnails' rim and shadow and a swiped cell's
   menu are the phone's own dark gallery's, measured; so are the canvas's see-through side bar and its
-  drag card, though what shows through them is not blurred as on the phone.
+  drag card, though what shows through them is not blurred as on the phone, the Colours sheet and
+  the brush studio's page, side bar, line and words.
 - **The system bars follow the interface.** On the light interface the status bar's icons and the
   bar of buttons at the foot (which the reference phone hasn't) turn dark on a light shade; on the
   dark one, light on dark.
 
 ## Panels and rows
 
+- **A card's title row drags it too.** Pulled up, a tool's card (Animation Settings, Frame
+  options, Crop & Resize, the Drawing Guide) goes up or down by its title's row as by its grabber;
+  only the grabber was seen dragged.
+- **Android's Back closes the innermost first.** A gradient stop's colours, the Drawing Guide's
+  handle popover and its grid size keypad close before the tool under them does; so do the onion
+  skin colours page (Settings stays), the layers' blend modes and a swiped layer or brush row, the
+  harmony modes and the hex keypad (the colour sheet stays), the gradient editor (back to the
+  library), the Shape/Grain editor (as Cancel; the studio stays) and Selection's and Transform's
+  pages (back to their tools). On the gallery
+  it closes an alert, a menu, Preview, the new-canvas sheet, a swiped artwork's buttons, Select
+  and then an open stack; only with nothing open does it leave the app.
 - **No face painting preset.** The new-canvas list has the standard presets and the screen's
   size; there is no face painting, so there is no preset for it.
 - **No cloud storage row.** Prefs has no row for keeping brushes in a cloud; Pocket keeps them on
@@ -46,16 +58,22 @@ differs on purpose, in plain words.
   takes the extra width and the sets' column keeps its own. The colour disc, the Classic square and
   the Harmony wheel widen with the sheet until it is too short for them, then fit its height; the
   gallery's thumbnails grow with their cells, as on a turned phone.
-- **The brush library's "…" menu lists three of its actions.** Show all libraries (back to the
-  libraries' cards), Rename library (typed in the title's place) and Share library; the phone's own
-  menu was not opened, so its order and any further rows are Pocket's. Share library shows the
-  Exporting card while the file is written (the whole library: about a minute on a phone), with
-  Cancel, as the tablet app does. Deleting a brush asks in
-  Pocket's own words; on the dark interface the swiped row's grey buttons take the panel's field
-  colour (only the light ones were measured).
-- **Brush cursor draws a circle.** With it on, the stamp's size shows under the finger while it
-  paints, as a thin dark ring with a light edge; the phone's own cursor was not seen. QuickMenu's
-  switch is shown but does nothing yet: what it opens on the phone was not seen.
+- **Share library shows the Exporting card.** While the library's file is written (the whole
+  library: about a minute on a phone), with Cancel, as the tablet app does. Rename library types
+  the new name in the title's place. Deleting a brush asks in Pocket's own words.
+- **Brush cursor stays black over dark paint.** The phone's 1-pt outline takes about 1 - (the paint
+  under it)² of each channel, so it turns white over black. Pocket's outline is drawn by the
+  interface over the canvas's own surface, which it can't read, so it stays near-black. Doing it
+  the phone's way needs a new pass in the renderer (the brush's outline sent to it every frame and
+  drawn over the picture with that blend), which is left for later.
+- **Set Action lists what Pocket can't do yet.** A button can be set to any of the phone's 56
+  actions, and its words change, but these do nothing yet when tapped: Actual size, Alpha Lock,
+  Drawing Assist, Eyedropper, Fill layer, Layer opacity, Next frame, Previous frame, Onion skin,
+  Previous brush, Previous color, QuickShape, QuickShape stroke, Recolor, Select layer contents and
+  Solo visibility. On a dark interface the name typed in place is white (the phone's dark typing
+  wasn't read).
+- **QuickMenu's list keeps one order.** A new menu goes at the top, as on the phone, and the list
+  stays in that order; the phone sometimes showed the oldest first again on a new canvas.
 - **Project canvas shows on any presenting display.** With it on, a connected display (a cable,
   a cast screen) shows the artwork alone, fitted on black, as long as the canvas is open.
 - **The gallery's toolbar stands clear of a bar of buttons.** Where a phone keeps back/home buttons
@@ -70,12 +88,11 @@ differs on purpose, in plain words.
 - **The time-lapse is kept as pictures.** Pocket records a picture of the canvas after each change,
   as the tablet does, and replays those. A time-lapse that came in as video inside an artwork file
   doesn't replay in Pocket yet, and Canvas information's video size is the pictures' size.
-- **The tool cards' dark look is the tablet's.** Crop & Resize and the Drawing Guide's cards were
-  measured in the light interface; in the dark one they take the tablet's crop settings' colours.
+- **Crop & Resize's dark card is the tablet's.** It was measured in the light interface; in the
+  dark one it takes the tablet's crop settings' colours.
 - **A vanishing point's Select only closes its popover.** What Select does was not seen; Delete
   takes the point away and a grid's Reset puts its centre back in the middle, upright.
-- **The grid size keypad stays its measured size on a wider phone,** in the middle of its panel; its
-  dark colours are our own.
+- **The grid size keypad stays its measured size on a wider phone,** in the middle of its panel.
 - **A touch on the canvas closes the brush library, Layers, Colours and Actions,** and paints
   nothing, as on the tablet. What the reference phone does with such a touch was not watched. The
   tools' own sheets (Adjustments, Selection, Transform) stay open, since they work on the canvas.
@@ -89,9 +106,6 @@ differs on purpose, in plain words.
 
 - **The words under an adjustment's name are our own.** The bars and cards say to slide on the
   canvas, and Clone's bar says to hold the puck, in Pocket's own words.
-- **An adjustment chosen on a text layer asks to rasterize it first,** with painting's alert
-  (Cancel, Rasterize, Edit Text); Rasterize then opens the adjustment. What the phone does there
-  wasn't seen.
 - **A tap on the canvas opens no menu.** The phone has no Cancel; Done keeps the adjustment and a
   two-finger tap takes its changes back, as measured. The tablet's tap menu (Apply, Preview, Reset)
   is left out.
@@ -108,12 +122,11 @@ differs on purpose, in plain words.
 - **The pucks are our own.** Perspective Blur's and Chromatic Aberration's pucks are a pale disc
   with a dot, 45 across as measured; Directional's arrow is a plain line. Clone's is the measured
   ring, black or white by what lies under its middle.
-- **Gradient Map's Add makes a new gradient after the chosen one.**
-- **Deleting a gradient stop is our own.** A tap on the bar adds a stop there in the gradient's
-  colour and a drag moves one, as measured; how the phone deletes one wasn't seen, so holding one
-  offers Delete (two are always kept). The name is kept as it is typed.
+- **A gradient's Duplicate goes just after it.** Add puts the new gradient first in the row, as
+  measured; where Duplicate puts its copy, and whether the chosen one stays chosen, was not seen.
 - **The dark adjustments take the cards' own colours.** Only the light interface was measured,
-  but for Gradient Map: its dark library, editor and a stop's colours are the phone's own.
+  but for Gradient Map (its dark library, editor and a stop's colours) and the bars (Clone's, as
+  QuickShape's): those are the phone's own.
 
 ## Brush Studio
 
@@ -155,8 +168,9 @@ differs on purpose, in plain words.
 ## Colours
 
 - **History is not shown on a turned phone.** Only the upright sheet was measured.
-- **Onion skin colors and a gradient stop's colours go into History as their picker closes.** The
-  phone added them without a stroke; when exactly was not seen.
+- **Onion skin colors go into History as their sheet closes.** The phone added them without a
+  stroke; when exactly was not seen. (A gradient stop's colour goes in as its popover opens, as
+  measured.)
 
 ## Palettes
 
@@ -168,7 +182,10 @@ differs on purpose, in plain words.
   tap keeps the colour in use there). A colour's name is white over a dark swatch.
 - **A held swatch's menu stands under it.** Only the first cell's menu was measured (40 in from the
   cell's left); the others keep to the screen, 16 in from its sides.
-- **The dark palettes and alert take the panels' own colours.** Only the light interface was measured.
+- **The dark Compact view takes the panels' own colours.** The dark Cards view, the alert and a
+  renamed palette's placeholder are the phone's; on the light interface that placeholder is our own.
+- **A palette's name ends with the keyboard's Done key.** The phone's keyboard shows a plain return
+  arrow there; Android's keyboards label a one-line field's key Done. Either keeps the name.
 
 ## Layers
 
@@ -214,8 +231,7 @@ differs on purpose, in plain words.
   why (a PSD too big for the phone reads as one that couldn't be read).
 - **Photo opens the picture as a new artwork** at once, as the tablet does.
 - **A stack's cell isn't lifted to drag**, and within a stack nothing stacks (stacks never nest): a
-  drop there only reorders. Tapping an open stack's name does nothing (on the phone it is a button,
-  not tried). A swiped cell's Share asks for the format in the same menu as the toolbar's; a
+  drop there only reorders. A swiped cell's Share asks for the format in the same menu as the toolbar's; a
   stack's shares its artworks. Android's Back leaves an open stack too.
 - **The drag's timings are rounded.** Hovering tints after 0.7 s (a 0.5-s drop reordered, 1.5 s
   stacked) and a stack springs open at 1.2 s (seen at 1 to 1.5 s, frames 0.4 s apart). A drop
@@ -234,6 +250,10 @@ differs on purpose, in plain words.
 
 ## Text
 
+- **Add text leaves the canvas where it is.** On a square canvas the phone zooms the canvas out to
+  about 63% of its fitted size, centred, and stands the new box on its top edge, mostly above it.
+  Pocket stands the new box a quarter of the way down the window (above the canvas's top where that
+  is, as the phone allows) without zooming.
 - **The typefaces are the phone's own.** Edit style's Typeface list offers Android's font families
   (Sans Serif, Serif, Monospace and the rest) and the fonts added with Import, each name drawn in
   its own face. The styles beside them are ProCraft's (Thin to Black, each upright and slanted), the

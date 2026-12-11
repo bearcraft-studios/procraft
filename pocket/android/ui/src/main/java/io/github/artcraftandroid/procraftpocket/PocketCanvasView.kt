@@ -53,6 +53,13 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
     /** After every touch (and a crop's frame moved by the touches' timers). */
     var onTouched: () -> Unit = {}
 
+    /** Whether QuickMenu is on: a finger's second quick tap then opens it ([onDoubleTap]) and paints nothing. */
+    var quickMenuOn: () -> Boolean = { false }
+    var onDoubleTap: () -> Unit = {}
+
+    /** The touch under way, for a finger's double tap: where and when it went down, whether it moved or was joined. */
+    private val taps = DoubleTaps()
+
     /** One finger at window pixel (x, y), its stroke's newest stamp [radius] across on the screen (none: not painting, or let go). */
     var onCursor: (Float, Float, Float?) -> Unit = { _, _, _ -> }
 
@@ -154,6 +161,8 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val s = session
         touching = e.actionMasked != MotionEvent.ACTION_UP && e.actionMasked != MotionEvent.ACTION_CANCEL
+        val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        val quick = quickMenuOn() && taps.track(e, pointerKindOf(e, e.actionIndex) == PointerKind.FINGER, slop, android.view.ViewConfiguration.get(context).scaledDoubleTapSlop.toFloat())
         val out = when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = e.actionIndex
@@ -185,6 +194,8 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
                     palms.remove(e.getPointerId(i)) -> emptyList()
                     // the system took the pointer back: what it did is undone, not ended
                     e.flags and MotionEvent.FLAG_CANCELED != 0 -> s.touchCancelOne(e.getPointerId(i).toULong())
+                    // a finger's second quick tap: QuickMenu opens, and the tap paints nothing
+                    quick -> s.touchCancelOne(e.getPointerId(i).toULong()).also { post { onDoubleTap() } }
                     else -> s.touchUp(e.getPointerId(i).toULong(), samples(e, i))
                 }
             }

@@ -300,8 +300,134 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     /** A finger at window pixel (x, y) painting a stamp [radius] across on the screen (none: not painting, or gone). */
     fun showCursor(x: Float, y: Float, radius: Float?) {
         val now = brushCursorAt(brushCursor, x, y, radius)
+        // the brush's own outline, traced once as a stroke begins (the brush can't change mid-stroke)
+        if (now != null && cursor == null) cursorShape = runCatching { session?.brushOutline() }.getOrNull().orEmpty()
         if (now != cursor) cursor = now
     }
+
+    /** QuickMenu (Actions › Prefs): a finger's double tap on the canvas opens it. */
+    var quickMenu by mutableStateOf(prefs.quickMenu)
+        private set
+
+    fun changeQuickMenu(on: Boolean) {
+        quickMenu = on
+        prefs.quickMenu = on
+        if (!on) quick.close()
+    }
+
+    /** QuickMenu's menus (kept as the shared core keeps them) and what is open of them over the canvas. */
+    val quick = PocketQuick(prefs.quickMenus, prefs.quickMenuActive, { saved, active ->
+        prefs.quickMenus = saved
+        prefs.quickMenuActive = active
+    })
+
+    /** A finger's double tap on the canvas: QuickMenu opens, when it is on. */
+    fun openQuickMenu() {
+        if (!quickMenu || session == null) return
+        quick.openMenu()
+    }
+
+    /** An adjustment a QuickMenu button asked for: the Adjustments panel opens it at once. */
+    var adjustAsked by mutableStateOf<io.github.artcraftandroid.procraft.core.Adjustment?>(null)
+
+    /** Runs QuickMenu's button [slot] and closes it: its brush given to the tool, else its action ([runQuick]). */
+    fun runQuickSlot(slot: Int) {
+        val menu = quick.menu ?: return
+        val a = menu.slots.getOrNull(slot) ?: return
+        val key = menu.brushes.getOrElse(slot) { 0uL }
+        quick.close()
+        val s = session ?: return
+        if (a == io.github.artcraftandroid.procraft.core.QuickAction.BRUSHES && key != 0uL) {
+            val b = s.quickBrush(key)
+            if (b != null && s.selectBrush(b.set, b.index)) {
+                changed()
+                return
+            }
+        }
+        runQuick(a)
+    }
+
+    /** What QuickMenu's button [slot] says: the brush's name when it is set to one still in the library, else its action's (none for No Action). */
+    fun quickSlotLabel(slot: Int): String {
+        val menu = quick.menu ?: return ""
+        val a = menu.slots.getOrNull(slot) ?: return ""
+        val key = menu.brushes.getOrElse(slot) { 0uL }
+        if (a == io.github.artcraftandroid.procraft.core.QuickAction.BRUSHES && key != 0uL) {
+            session?.quickBrush(key)?.let { return it.name }
+        }
+        return quickButtonLabel(a)
+    }
+
+    /** Set Action's pick of brush [index] of set [set]: the button keeps its key (the library follows it about). */
+    fun pickQuickBrush(set: Int, index: Int) {
+        val key = session?.quickBrushKey(set.toUInt(), index.toUInt()) ?: 0uL
+        if (key == 0uL) quick.closeSetAction() else quick.pick(io.github.artcraftandroid.procraft.core.QuickAction.BRUSHES, key)
+    }
+
+    /** Does what QuickMenu's button set to [a] does (QuickMenu closed). What Pocket has no feature for yet does nothing (DEVIATIONS). */
+    fun runQuick(a: io.github.artcraftandroid.procraft.core.QuickAction) {
+        quick.close()
+        val s = session ?: return
+        val current = { s.layers().firstOrNull { it.current } }
+        when (quickRun(a)) {
+            QuickRun.NewLayer -> s.addLayer()
+            QuickRun.FlipHorizontal -> s.flipCanvas(true)
+            QuickRun.FlipVertical -> s.flipCanvas(false)
+            QuickRun.ClearLayer -> s.clearLayer()
+            QuickRun.MergeDown -> current()?.let { s.mergeDown(it.id) }
+            QuickRun.DuplicateLayer -> current()?.let { s.duplicateLayer(it.id) }
+            QuickRun.DeleteLayer -> current()?.let { s.deleteLayer(it.id) }
+            QuickRun.LayerVisibility -> current()?.let { s.setLayerVisible(it.id, !it.visible) }
+            QuickRun.Copy -> { copy(); return }
+            QuickRun.CopyCanvas -> { copyAll(); return }
+            QuickRun.Cut -> { cut(); return }
+            QuickRun.Paste -> { paste(); return }
+            QuickRun.Clipboard -> copyPasteOpen = true
+            QuickRun.Undo -> { undo(); return }
+            QuickRun.Redo -> { redo(); return }
+            QuickRun.Paint -> { tapTool(ToolKind.PAINT); return }
+            QuickRun.Smudge -> { tapTool(ToolKind.SMUDGE); return }
+            QuickRun.Erase -> { tapTool(ToolKind.ERASE); return }
+            QuickRun.Brushes -> { open(Panel.Brushes); return }
+            QuickRun.Layers -> { open(Panel.Layers); return }
+            QuickRun.Colours -> { open(Panel.Colours); return }
+            QuickRun.Adjustments -> { open(Panel.Adjustments); return }
+            QuickRun.Selection -> { open(Panel.Selection); return }
+            QuickRun.Transform -> { open(Panel.Transform); return }
+            QuickRun.Adjustment -> {
+                adjustAsked = quickAdjustment(a) { io.github.artcraftandroid.procraft.core.quickActionAdjustment(it) }
+                open(Panel.Adjustments)
+                return
+            }
+            QuickRun.AddText -> { addText(); return }
+            QuickRun.PressureSlider -> { changePressureSlider(!pressureSlider); return }
+            QuickRun.ProjectCanvas -> { changeProjectCanvas(!projectCanvas); return }
+            QuickRun.Reference -> { reference.changeOn(!reference.on); return }
+            QuickRun.AnimationAssist -> { setAnimationAssist(animation == null || animation?.pages == true); return }
+            QuickRun.PageAssist -> { setPageAssist(animation?.pages != true); return }
+            QuickRun.FullScreen -> barsHidden = !barsHidden
+            QuickRun.BrushScaling -> changeBrushScaling(!brushOnScreen)
+            QuickRun.Guide2d -> { toggleGuideKind(GuideType.GRID); return }
+            QuickRun.GuideIsometric -> { toggleGuideKind(GuideType.ISOMETRIC); return }
+            QuickRun.GuidePerspective -> { toggleGuideKind(GuideType.PERSPECTIVE); return }
+            QuickRun.GuideSymmetry -> { toggleGuideKind(GuideType.SYMMETRY); return }
+            QuickRun.Nothing -> return
+        }
+        changed()
+    }
+
+    /** A guide's visibility button: the Drawing Guide on as [kind], or off if it already is that. */
+    private fun toggleGuideKind(kind: GuideType) {
+        val s = session ?: return
+        val g = s.guide()
+        if (g.on && g.kind == kind) return setGuideOn(false)
+        if (!g.on) setGuideOn(true)
+        chooseGuideKind(kind)
+    }
+
+    /** The brush cursor's shape: the brush's own outline (none for the round tip: a circle). */
+    var cursorShape by mutableStateOf<List<List<Float>>>(emptyList())
+        private set
 
     /** Opens [p], or closes it when it is open: one panel at a time. */
     fun toggle(p: Panel) = open(if (panel == p) null else p)
@@ -1098,8 +1224,8 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Paint (or Smudge, Erase, or an adjustment) touched the text layer in use: the alert offers to
-     * rasterize it, to paint on it ([then], once it is), or to edit its words instead.
+     * Paint (or Smudge or Erase) touched the text layer in use: the alert offers to rasterize it, to
+     * paint on it ([then], once it is), or to edit its words instead.
      */
     fun askRasterize(then: () -> Unit = {}) {
         val s = session ?: return
@@ -1113,6 +1239,13 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             },
             edit = { editText(l) },
         )
+    }
+
+    /** An adjustment chosen on the text layer in use: made a picture at once, nothing asked (its name kept). */
+    fun rasterizeInUse() {
+        val s = session ?: return
+        val l = s.layers().firstOrNull { it.current } ?: return
+        if (s.rasterizeLayer(l.id)) changed()
     }
 
     /** The layer in use is a text layer (its words still editable). */
@@ -1565,6 +1698,8 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             if (alert != null) alert = null else menu = null
             return true
         }
+        // QuickMenu: the name typed, a sub-list, Set Action, the list of menus, then the ring
+        if (quick.back()) return true
         // text being edited: Edit style's sheet gives the keyboard back, then the edit ends, kept
         if (text.editing) {
             if (text.styleOpen) text.showKeyboard() else text.end(true)
@@ -1586,7 +1721,11 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                 animationSettingsOpen -> animationSettingsOpen = false
                 frameOptionsOpen -> frameOptionsOpen = false
                 symmetryTypeOpen -> symmetryTypeOpen = false
-                guideEditing -> closeGuideEditor(false)
+                guideEditing -> when (guideBack(guideNode != null, guideKeypad)) {
+                    GuideBack.Popover -> guideNode = null
+                    GuideBack.Keypad -> guideKeypad = false
+                    GuideBack.Editor -> closeGuideEditor(false)
+                }
                 crop != null -> endCrop(false)
                 copyPasteOpen -> copyPasteOpen = false
                 delaysOpen -> delaysOpen = false

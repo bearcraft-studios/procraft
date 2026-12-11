@@ -214,18 +214,18 @@ class PocketMeasured9Test {
         near("editor top", 725f, top + a.EditorTop)
         near("bar top", 763f, top + a.EditorTop + a.NameHeight)
         near("bar foot", 807f, top + a.EditorTop + a.NameHeight + a.Bar)
-        // stops 42 across, 1 in from the bar's ends: Mystic's at 29-71 and 319-361
+        // the end stops' middles 22 in from the bar's ends: Mystic's at 50 and 340
         near("left stop", 50f, x + stopCentre(0f), 0.5f)
         near("right stop", 340f, x + stopCentre(1f), 0.5f)
         for (p in listOf(0f, 0.3f, 1f)) assertEquals(p, stopPosition(stopCentre(p)), 0.001f)
         assertEquals(0, stopAt(stopCentre(0f) + 10.dp, listOf(0f, 1f)))
         assertEquals(1, stopAt(stopCentre(1f) - 20.dp, listOf(0f, 1f)))
         assertNull(stopAt(stopCentre(0.5f), listOf(0f, 1f)))
-        // a stop's colours: 0-260 × 395-735
-        near("popover top", 395f, top - a.PopAbove)
-        near("popover foot", 735f, top - a.PopAbove + a.PopHeight)
-        near("popover disc", 442.7f, top - a.PopAbove + a.PopDiscTop)
-        near("popover tabs", 688f, top - a.PopAbove + a.PopTabsTop)
+        // a stop's colours: 0-260, its foot at 741 over its arrow (12-11; 735 read on 12-08 without it)
+        near("popover top", 401f, top - a.PopAbove)
+        near("popover foot", 741f, top - a.PopAbove + a.PopHeight)
+        near("popover disc", 448.7f, top - a.PopAbove + a.PopDiscTop)
+        near("popover tabs", 694f, top - a.PopAbove + a.PopTabsTop)
         // a wider phone: the bar takes the extra width, the stops' insets kept
         near("wide right stop", 333.4f + wide.value - 22f, stopCentre(1f, stretched(a.EditorWidth, wide)))
     }

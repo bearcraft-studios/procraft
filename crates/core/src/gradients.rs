@@ -35,6 +35,12 @@ fn ours() -> Vec<GradientInfo> {
     ]
 }
 
+/// A new gradient: black to white, named "Gradient".
+fn fresh() -> GradientInfo {
+    let stops = vec![GradientStop { position: 0.0, rgb: 0x000000 }, GradientStop { position: 1.0, rgb: 0xFFFFFF }];
+    GradientInfo { name: "Gradient".into(), stops }
+}
+
 /// The colour gradient `g` has at `p` (0..1): its stops' colours mixed between them.
 pub fn colour_at(g: &GradientInfo, p: f32) -> u32 {
     let mut stops = g.stops.clone();
@@ -124,11 +130,16 @@ impl Gradients {
         let mut at = 0;
         self.change(|list| {
             at = (after as usize + 1).min(list.len());
-            let stops =
-                vec![GradientStop { position: 0.0, rgb: 0x000000 }, GradientStop { position: 1.0, rgb: 0xFFFFFF }];
-            list.insert(at, GradientInfo { name: "Gradient".into(), stops });
+            list.insert(at, fresh());
         });
         at as u32
+    }
+
+    /// A new gradient, black to white, at the start of the library (where the phone's Add puts
+    /// it); returns where it went, 0.
+    pub fn add_first(&self) -> u32 {
+        self.change(|list| list.insert(0, fresh()));
+        0
     }
 
     /// A copy of gradient `index` just after it; returns where it went.
@@ -279,5 +290,25 @@ mod tests {
         let again = Gradients::open(path.to_string_lossy().into_owned());
         assert_eq!(again.list(), lib.list());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_first_puts_the_new_gradient_at_the_start_and_add_after_still_after() {
+        let lib = Gradients { file: None, kept: Mutex::new(ours()) };
+        let before: Vec<String> = lib.list().iter().map(|g| g.name.clone()).collect();
+        assert_eq!(lib.add_first(), 0);
+        let list = lib.list();
+        assert_eq!(list.len(), before.len() + 1);
+        assert_eq!(list[0].name, "Gradient");
+        assert_eq!(
+            list[0].stops,
+            vec![GradientStop { position: 0.0, rgb: 0 }, GradientStop { position: 1.0, rgb: 0xFF_FFFF }]
+        );
+        // the others keep their order, one place on
+        assert_eq!(list[1..].iter().map(|g| g.name.clone()).collect::<Vec<_>>(), before);
+        // the tablet's Add is unchanged: just after the chosen one
+        assert_eq!(lib.add_after(2), 3);
+        assert_eq!(lib.list()[3].name, "Gradient");
+        assert_eq!(lib.list()[2].name, before[1]);
     }
 }

@@ -88,6 +88,8 @@ fun PocketCanvas(vm: PocketViewModel) {
                         v.onPickEnd = { taken -> if (taken) vm.finishPick() else vm.cancelPick() }
                         v.onTouched = { vm.followTouch() }
                         v.onCursor = { x, y, r -> vm.showCursor(x, y, r) }
+                        v.quickMenuOn = { vm.quickMenu }
+                        v.onDoubleTap = { vm.openQuickMenu() }
                         v.onViewMoved = { vm.refreshView() }
                         v.onViewSettles = { vm.followView() }
                         v.onGuide = { vm.guideTouched() }
@@ -106,7 +108,8 @@ fun PocketCanvas(vm: PocketViewModel) {
             )
         }
         ProjectCanvas(vm.projectCanvas, session)
-        vm.cursor?.let { BrushCursorRing(it) }
+        vm.cursor?.let { BrushCursorRing(it, vm.cursorShape) }
+        if (vm.quick.open) QuickMenuLayer(vm)
         GuideOverlay(vm)
         TransformOverlay(vm)
         // text being edited takes the touches on the canvas (its box, a tap outside to end it)

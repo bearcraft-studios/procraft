@@ -76,11 +76,13 @@ pub enum QuickAction {
     Noise,
     PerspectiveBlur,
     Sharpen,
+    /// The phone's: the side bar's lower slider on or off (the phone app's Prefs).
+    BrushPressureSlider,
 }
 
 /// Each action: the name it is kept under (so a button keeps its action when the label changes),
 /// its label, and whether it is one of the adjustments.
-const ACTIONS: [(QuickAction, &str, &str, bool); 71] = [
+const ACTIONS: [(QuickAction, &str, &str, bool); 72] = [
     (QuickAction::None, "NONE", "No Action", false),
     (QuickAction::Guide2d, "GUIDE_2D", "2D Guide visibility", false),
     (QuickAction::ActualSize, "ACTUAL_SIZE", "Actual size", false),
@@ -152,7 +154,16 @@ const ACTIONS: [(QuickAction, &str, &str, bool); 71] = [
     (QuickAction::Noise, "NOISE", "Noise", true),
     (QuickAction::PerspectiveBlur, "PERSPECTIVE_BLUR", "Perspective Blur", true),
     (QuickAction::Sharpen, "SHARPEN", "Sharpen", true),
+    (QuickAction::BrushPressureSlider, "BRUSH_PRESSURE_SLIDER", "Brush Pressure Slider", false),
 ];
+
+/// The actions only the phone app lists (the tablet has no Brush Pressure Slider).
+const PHONE_ONLY: [QuickAction; 1] = [QuickAction::BrushPressureSlider];
+
+/// The actions the phone's Set Action doesn't list (it has no Fit canvas, Layer Select or single
+/// touch modes).
+const TABLET_ONLY: [QuickAction; 4] =
+    [QuickAction::FitCanvas, QuickAction::LayerSelect, QuickAction::CompanionMove, QuickAction::CompanionZoom];
 
 /// The buttons a QuickMenu starts with, clockwise from the top.
 const DEFAULTS: [QuickAction; 6] = [
@@ -183,8 +194,20 @@ pub fn quick_action_adjusts(action: QuickAction) -> bool {
 /// The picker's rows: the actions by name (as written, capitals first), `None` for Adjustments.
 #[uniffi::export]
 pub fn quick_actions_listed() -> Vec<Option<QuickAction>> {
+    listed(&PHONE_ONLY)
+}
+
+/// The phone app's Set Action rows: one list by name (as written, capitals first), `None` for
+/// Adjustments; its 56 rows leave out what only the tablet has and add Brush Pressure Slider.
+#[uniffi::export]
+pub fn phone_quick_actions_listed() -> Vec<Option<QuickAction>> {
+    listed(&TABLET_ONLY)
+}
+
+/// The actions but the adjustments and those `left_out`, and Adjustments (`None`), by name.
+fn listed(left_out: &[QuickAction]) -> Vec<Option<QuickAction>> {
     let mut rows: Vec<(&str, Option<QuickAction>)> =
-        ACTIONS.iter().filter(|e| !e.3).map(|e| (e.2, Some(e.0))).collect();
+        ACTIONS.iter().filter(|e| !e.3 && !left_out.contains(&e.0)).map(|e| (e.2, Some(e.0))).collect();
     rows.push(("Adjustments", None));
     rows.sort_by(|a, b| a.0.cmp(b.0));
     rows.into_iter().map(|r| r.1).collect()
@@ -379,6 +402,30 @@ pub fn quick_menu_renamed(menus: Vec<QuickMenuSet>, index: u32, name: String) ->
     menus
 }
 
+/// The menus with a new one at the top, as the phone's "+" adds it: "QuickMenu N" (N as
+/// [`quick_menu_added`] counts), its six buttons No Action. The menu in use moves down one.
+#[uniffi::export]
+pub fn quick_menu_added_first(menus: Vec<QuickMenuSet>) -> Vec<QuickMenuSet> {
+    let mut menus = quick_menu_added(menus);
+    if let Some(new) = menus.pop() {
+        menus.insert(0, new);
+    }
+    menus
+}
+
+/// Which menu is in use on the phone once menu `removed` has gone, `active` having been: the
+/// same one, or the one left at the top when that went.
+#[uniffi::export]
+pub fn quick_menu_active_after_top(active: u32, removed: u32) -> u32 {
+    if removed < active {
+        active - 1
+    } else if removed == active {
+        0
+    } else {
+        active
+    }
+}
+
 /// Which menu is active once menu `removed` has gone, `active` having been: the same one, or the
 /// one before the active one when that went (the first when the first went).
 #[uniffi::export]
@@ -518,7 +565,9 @@ mod tests {
         assert!(choices.contains(&Some(QuickAction::Undo)) && choices.contains(&Some(QuickAction::Redo)));
         assert!(choices.contains(&Some(QuickAction::Bloom)));
         assert!(!choices.contains(&Some(QuickAction::Brushes)));
-        assert_eq!(choices.len(), ACTIONS.len());
+        // (nor the phone's own: the tablet has no Brush Pressure Slider)
+        assert!(!choices.contains(&Some(QuickAction::BrushPressureSlider)));
+        assert_eq!(choices.len(), ACTIONS.len() - PHONE_ONLY.len());
     }
 
     #[test]
@@ -615,6 +664,60 @@ mod tests {
     #[test]
     fn a_hold_opens_what_it_lists_in_a_quarter_second() {
         assert_eq!(quick_menu_hold_ms(), 250);
+    }
+
+    #[test]
+    fn the_phone_lists_its_56_actions_by_name() {
+        let rows = phone_quick_actions_listed();
+        assert_eq!(rows.len(), 56);
+        let labels: Vec<String> = rows.iter().map(|r| r.map_or("Adjustments".into(), quick_action_label)).collect();
+        // as the phone lists them, in its order
+        let phone = "2D Guide visibility|Actual size|Add Text|Adjustments|Alpha Lock|Animation Assist|\
+            Brush Pressure Slider|Brush scaling|Clear layer|Clipboard|Clone|Copy|Copy canvas|Cut|Delete layer|\
+            Drawing Assist|Duplicate layer|Erase|Eyedropper|Fill layer|Flip horizontally|Flip vertically|\
+            Full screen|Isometric Guide visibility|Layer opacity|Layer visibility|Liquify|Merge down|New layer|\
+            Next frame|No Action|Onion skin|Open Adjustments|Open Color panel|Open Layers panel|Page Assist|\
+            Paint|Paste|Perspective Guide visibility|Previous brush|Previous color|Previous frame|\
+            Project canvas|QuickShape|QuickShape stroke|Recolor|Redo|Reference|Select brush|\
+            Select layer contents|Selection tool|Smudge|Solo visibility|Symmetry Guide visibility|\
+            Transform tool|Undo";
+        assert_eq!(labels.join("|"), phone);
+        // the tablet's picker keeps its own
+        let tablet = quick_actions_listed();
+        assert!(!tablet.contains(&Some(QuickAction::BrushPressureSlider)));
+        assert!(tablet.contains(&Some(QuickAction::CompanionZoom)) && tablet.contains(&Some(QuickAction::FitCanvas)));
+        assert_eq!(tablet.len(), 59);
+        // kept by its name like the rest
+        let mut menus = quick_menus(None, None);
+        menus[0].slots[1] = QuickAction::BrushPressureSlider;
+        assert_eq!(quick_menus(Some(quick_menus_saved(menus.clone())), None), menus);
+    }
+
+    #[test]
+    fn the_phone_adds_a_menu_at_the_top() {
+        let one = quick_menus(None, None);
+        let two = quick_menu_added_first(one.clone());
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].name, "QuickMenu 2");
+        assert_eq!(two[0].slots, vec![QuickAction::None; 6]);
+        assert_eq!(two[1], one[0]);
+        // the new one deleted, the next is "QuickMenu 2" again
+        assert_eq!(quick_menu_added_first(two[1..].to_vec())[0].name, "QuickMenu 2");
+        let three = quick_menu_added_first(two);
+        assert_eq!(
+            three.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["QuickMenu 3", "QuickMenu 2", "QuickMenu 1"]
+        );
+        // kept in that order
+        assert_eq!(quick_menus(Some(quick_menus_saved(three.clone())), None), three);
+    }
+
+    #[test]
+    fn deleting_the_menu_in_use_on_the_phone_takes_the_one_at_the_top() {
+        assert_eq!(quick_menu_active_after_top(2, 2), 0);
+        assert_eq!(quick_menu_active_after_top(0, 0), 0);
+        assert_eq!(quick_menu_active_after_top(2, 0), 1);
+        assert_eq!(quick_menu_active_after_top(1, 2), 1);
     }
 
     #[test]

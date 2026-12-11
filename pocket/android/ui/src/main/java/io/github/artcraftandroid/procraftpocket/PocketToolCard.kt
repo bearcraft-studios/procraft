@@ -197,7 +197,8 @@ fun ToolCard(k: CardColors, f: CardFrame, onTall: (Boolean) -> Unit, header: @Co
     val shape = SmoothCornerShape(CardSize.Corner)
     Box(Modifier.offset(f.x, f.y).size(f.width, f.height).shadow(12.dp, shape).clip(shape).background(k.card).pointerInput(Unit) { detectTapGestures { } }) {
         Grab(k, f.width, CardSize.HeadTop, CardSize.GrabberWidth, CardSize.GrabberHeight, Modifier.cardGrab(onTall))
-        Box(Modifier.offset(y = CardSize.HeadTop).fillMaxWidth().height(CardSize.HeadButton), content = header)
+        // the title's row drags the card as its grabber does (its buttons still take taps)
+        Box(Modifier.offset(y = CardSize.HeadTop).fillMaxWidth().height(CardSize.HeadButton).cardGrab(onTall), content = header)
         content()
     }
 }
@@ -206,7 +207,7 @@ fun ToolCard(k: CardColors, f: CardFrame, onTall: (Boolean) -> Unit, header: @Co
 @Composable
 fun BoxScope.CardHeader(title: String, k: CardColors, f: CardFrame, onEnd: (Boolean) -> Unit) {
     val (cancel, done) = cardHeadX(f)
-    Text(title, Modifier.align(Alignment.CenterStart).padding(start = CardSize.TitleX), color = k.title, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    Text(title, Modifier.align(Alignment.CenterStart).padding(start = CardSize.TitleX), color = k.title, fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
     Box(Modifier.offset(x = cancel - f.x)) { CardButton(k, false, CardSize.HeadButton, k.headCancel) { onEnd(false) } }
     Box(Modifier.offset(x = done - f.x)) { CardButton(k, true, CardSize.HeadButton, k.headCancel) { onEnd(true) } }
 }

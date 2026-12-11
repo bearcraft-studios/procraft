@@ -204,6 +204,8 @@ fun LayersSheet(vm: PocketViewModel, session: CanvasSession) {
     var swiped by remember { mutableStateOf<ULong?>(null) }
     var dragging by remember { mutableStateOf<ULong?>(null) }
     var dragged by remember { mutableFloatStateOf(0f) }
+    // Back: the blend modes give the list back, a swiped row closes, then the sheet goes
+    InnerBack(blend != null || swiped != null, vm) { if (blend != null) blend = null else swiped = null }
     val rev = vm.revision
     val layers = remember(rev) { session.layers() }
     val lines = remember(layers) { layerLines(layers, { it.id }, { it.parent }, { it.collapsed }) }

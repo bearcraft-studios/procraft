@@ -186,15 +186,34 @@ fun glassMenu(sections: List<List<MenuItem>>, anchor: Anchor, screenHeight: Dp):
 }
 
 /** The menus' and alert's colours: light as measured; dark from the panels' own. */
-internal data class MenuColors(val fill: Color, val line: Color, val ink: Color, val danger: Color, val dim: Color, val card: Color, val rim: Color, val cancel: Color, val alertDanger: Color)
+internal data class MenuColors(
+    val fill: Color, val line: Color, val ink: Color, val danger: Color, val dim: Color, val card: Color, val rim: Color, val cancel: Color, val alertDanger: Color,
+    val alertInk: Color = ink, val cancelInk: Color = ink,
+)
+
+/**
+ * The alert on the dark interface, as measured (Delete Palette, p12): the card #222222 with a 1-pt
+ * #47-#53 rim, its glyph blue, title and words #C4C4C4; Cancel #252525-#282828 with white words,
+ * the act red #FE2D2E with white; the rest dimmed by 70% (a white canvas reads #4B4B4A).
+ */
+object AlertDark {
+    val Card = Color(0xFF222222)
+    val Rim = Color(0xFF4D4D4D)
+    val Ink = Color(0xFFC4C4C4)
+    val Cancel = Color(0xFF272727)
+    val CancelInk = Color.White
+    val Danger = Color(0xFFFE2D2E)
+    val Dim = Color(0xB3000000)
+}
 
 @Composable
 internal fun menuColors(): MenuColors {
     val c = LocalPocketColors.current
     return MenuColors(
-        fill = c.popup, line = c.track, ink = c.title, danger = c.danger, dim = Color(0x99000000),
-        card = if (c.light) Color(0xFFE3E3E3) else Color(0xFF2C2C2E), rim = if (c.light) Color(0xFFFEFEFE) else Color(0xFF3A3A3C),
-        cancel = if (c.light) Color(0xFFD7D7D7) else Color(0xFF48484A), alertDanger = Color(0xFFFF0202),
+        fill = c.popup, line = c.track, ink = c.title, danger = c.danger, dim = if (c.light) Color(0x99000000) else AlertDark.Dim,
+        card = if (c.light) Color(0xFFE3E3E3) else AlertDark.Card, rim = if (c.light) Color(0xFFFEFEFE) else AlertDark.Rim,
+        cancel = if (c.light) Color(0xFFD7D7D7) else AlertDark.Cancel, alertDanger = if (c.light) Color(0xFFFF0202) else AlertDark.Danger,
+        alertInk = if (c.light) c.title else AlertDark.Ink, cancelInk = if (c.light) c.title else AlertDark.CancelInk,
     )
 }
 
@@ -253,11 +272,11 @@ fun AlertLayer(alert: AlertShown, close: () -> Unit) {
                     Icon(glyph, null, Modifier.size(s.AlertGlyph), tint = LocalPocketColors.current.accent)
                     Spacer(Modifier.width(s.AlertGlyphGap))
                 }
-                Text(alert.title, color = k.ink, fontSize = s.AlertTitleSize.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, maxLines = 1)
+                Text(alert.title, color = k.alertInk, fontSize = s.AlertTitleSize.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, textAlign = TextAlign.Center, maxLines = 1)
             }
             Text(
                 alert.message, Modifier.offset((s.AlertWidth - s.AlertMessageWidth) / 2, s.AlertMessageTop).width(s.AlertMessageWidth),
-                color = k.ink, fontSize = s.AlertMessageSize.sp, lineHeight = 20.sp, textAlign = TextAlign.Center,
+                color = k.alertInk, fontSize = s.AlertMessageSize.sp, lineHeight = 20.sp, textAlign = TextAlign.Center,
             )
             val x = (s.AlertWidth - s.AlertButtonWidth) / 2
             val tall = if (alert.middle != null) s.Alert3ButtonHeight else s.AlertButtonHeight
@@ -265,7 +284,7 @@ fun AlertLayer(alert: AlertShown, close: () -> Unit) {
             alertChoices(alert).forEachIndexed { i, (label, y) ->
                 val last = i == 1 && alert.middle == null || i == 2
                 val fill = if (i == 0) k.cancel else if (last && alert.danger) k.alertDanger else blue
-                AlertCapsule(label, fill, if (i == 0) k.ink else Color.White, x, y, tall) {
+                AlertCapsule(label, fill, if (i == 0) k.cancelInk else Color.White, x, y, tall) {
                     close()
                     when {
                         i == 0 -> alert.onOther()
