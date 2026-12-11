@@ -7516,6 +7516,103 @@ mod tests {
         assert!(got.last().unwrap().pos.distance(lifted) > 1.0, "short of the pen");
     }
 
+    /// Discord (an imported brush's timed end under the stabiliser): the path the app's smoothing
+    /// still holds back as the pen lifts is handed to an outside engine timed as the input it came
+    /// of, a sample at the tuned rate apart and ending at the lift, so an engine that thins a
+    /// stroke's end over its last moments thins it along the last of that path, as it does with no
+    /// smoothing. Timed all at the lift, all of it would lie at the end's thinness: a thin tail as
+    /// long as smoothing held back.
+    #[test]
+    fn the_path_smoothing_holds_back_at_the_lift_is_handed_timed_so_a_timed_end_tapers_along_it() {
+        // a line along y = 100 at 1200 px a second, a sample every 240th of one (5 px), 4 a batch,
+        // a second long, lifted still moving
+        let n = 241;
+        let at =
+            |i: usize| Sample::at(Vec2::new(20.0 + 5.0 * i as f32, 100.0), 0.7, 1000.0 + i as f64 * 1000.0 / 240.0);
+        let lift = at(n - 1);
+        let step = 1000.0 / PEN_RATE;
+        // an end thinned over its last 50 ms, eased out squared, as imported brushes' engines thin
+        // it: a point's width (of the stroke's), `before_end` ms before the last point's time
+        let width = |before_end: f64| {
+            let u = (before_end / 50.0).clamp(0.0, 1.0) as f32;
+            1.0 - (1.0 - u) * (1.0 - u)
+        };
+        let mut without = None;
+        let mut wrong = Vec::new();
+        for (what, input) in [
+            ("no smoothing", InputSettings::default()),
+            ("stabilization 50%", InputSettings { stabilization: 0.5, ..InputSettings::default() }),
+            ("stabilization 100%", InputSettings { stabilization: 1.0, ..InputSettings::default() }),
+            ("motion filtering 100%", InputSettings { motion_filtering: 1.0, ..InputSettings::default() }),
+            ("both 100%", InputSettings { stabilization: 1.0, motion_filtering: 1.0, ..InputSettings::default() }),
+            ("pressure smoothing 100%", InputSettings { pressure_smoothing: 1.0, ..InputSettings::default() }),
+            (
+                "stabilization and pressure smoothing 100%",
+                InputSettings { stabilization: 1.0, pressure_smoothing: 1.0, ..InputSettings::default() },
+            ),
+        ] {
+            let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut b = StrokeBuilder::new(plain(), 20.0, Pointer::Stylus)
+                .with_input(input)
+                .with_engine(Box::new(Handed(Arc::clone(&kept))));
+            b.add(&[at(0)]);
+            for f in 0..(n - 1) / 4 {
+                b.add(&(f * 4 + 1..=f * 4 + 4).map(at).collect::<Vec<_>>());
+            }
+            let settled = kept.lock().unwrap().len();
+            b.finish();
+            let got = kept.lock().unwrap().clone();
+            // what was held back, from the last point handed before the lift
+            let from = settled.saturating_sub(1);
+            let end = got.last().map_or(0.0, |s| s.time_ms);
+            // the path from the `from`th point on over the stretches starting at a point `keep` takes
+            let length = |from: usize, keep: &dyn Fn(&Sample) -> bool| -> f32 {
+                got[from..].windows(2).filter(|w| keep(&w[0])).map(|w| w[0].pos.distance(w[1].pos)).sum()
+            };
+            let reach = length(from, &|_: &Sample| true);
+            let thinnest = length(from, &|s: &Sample| width(end - s.time_ms) < 0.01);
+            let tapered = length(0, &|s: &Sample| width(end - s.time_ms) < 1.0);
+            let steps: Vec<f64> = got[from..].windows(2).map(|w| w[1].time_ms - w[0].time_ms).collect();
+            let (least, most) = steps.iter().fold((step, step), |(l, m), &d| (l.min(d), m.max(d)));
+            eprintln!(
+                "{what}: held back {reach:.0} px in {} points, {:.1} ms from the last laid to the lift (steps \
+                 {least:.3}..{most:.3} ms); at the end's thinness {thinnest:.1} px, tapered over {tapered:.1} px",
+                got.len() - settled,
+                end - got[from].time_ms,
+            );
+            if got.last().is_none_or(|s| s.pos.distance(lift.pos) > 1e-2 || (s.time_ms - lift.time_ms).abs() > 1e-6) {
+                wrong.push(format!("{what}: ends at {:?}, not at the lift", got.last()));
+            }
+            // (the end put exactly where the pen lifted, a hair from where smoothing ended it, comes
+            // with the lift's time too)
+            let last = steps.len().saturating_sub(1);
+            let off: Vec<(usize, f64, f32)> = got[from..]
+                .windows(2)
+                .enumerate()
+                .map(|(i, w)| (i, w[1].time_ms - w[0].time_ms, w[0].pos.distance(w[1].pos)))
+                .filter(|&(i, d, apart)| (d - step).abs() > 1e-6 && !(i == last && d.abs() < 1e-6 && apart < 1e-2))
+                .collect();
+            if !off.is_empty() {
+                let first = &off[..off.len().min(3)];
+                wrong.push(format!(
+                    "{what}: {} held back points not a sample's {step} ms on, first {first:?}",
+                    off.len()
+                ));
+            }
+            if thinnest > 1e-3 {
+                wrong.push(format!("{what}: {thinnest} px at the end's thinness"));
+            }
+            let plain_taper = *without.get_or_insert(tapered);
+            if (tapered - plain_taper).abs() > 5.5 {
+                wrong.push(format!("{what}: tapered over {tapered} px, {plain_taper} with no smoothing"));
+            }
+            if what == "stabilization 100%" && reach < 500.0 {
+                wrong.push(format!("{what}: held back only {reach} px"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn an_outside_engines_stroke_takes_the_apps_smoothing_not_its_brushs_own() {
         // the brush's StreamLine, stabilisation and pressure smoothing belong to the app's reading
