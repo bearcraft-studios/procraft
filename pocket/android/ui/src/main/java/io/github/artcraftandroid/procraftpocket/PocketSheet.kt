@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.tappableElement
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -76,7 +76,7 @@ fun PocketSheet(
         if (maxWidth > maxHeight) {
             val safeEnd = WindowInsets.safeDrawing.asPaddingValues().calculateEndPadding(LocalLayoutDirection.current)
             val f = landscapeCard(maxWidth, maxHeight, safeEnd, cardWidth, cardHeight)
-            val shape = RoundedCornerShape(PocketSize.SheetCorner)
+            val shape = SmoothCornerShape(PocketSize.SheetCorner)
             Column(
                 Modifier.offset(f.x, f.y).size(f.width, f.height).shadow(12.dp, shape).clip(shape).background(fill)
                     .pointerInput(Unit) { detectTapGestures { } },
@@ -87,18 +87,33 @@ fun PocketSheet(
             return@BoxWithConstraints
         }
         val safeTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+        // a list pushed up in a sheet below its full height takes the sheet up first, as measured
+        val raise by rememberUpdatedState { scrollRaisesSheet(detent, detents, -1f).also { if (it) onDetent(Detent.Full) } }
+        val raising = androidx.compose.runtime.remember {
+            object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
+                override fun onPreScroll(available: androidx.compose.ui.geometry.Offset, source: androidx.compose.ui.input.nestedscroll.NestedScrollSource): androidx.compose.ui.geometry.Offset {
+                    if (source != androidx.compose.ui.input.nestedscroll.NestedScrollSource.UserInput || available.y >= 0f) return androidx.compose.ui.geometry.Offset.Zero
+                    // the list keeps still while the sheet goes up
+                    return if (raise()) available.copy(x = 0f) else androidx.compose.ui.geometry.Offset.Zero
+                }
+            }
+        }
         val span = sheetSpan(detent, maxHeight, safeTop, footButtons(), height)
         val inset = if (detent == Detent.Full) 0.dp else PocketSize.SheetInset
-        val shape = RoundedCornerShape(PocketSize.SheetCorner)
+        val shape = SmoothCornerShape(PocketSize.SheetCorner)
         Column(
             Modifier.offset(y = span.top).padding(horizontal = inset).fillMaxWidth().height(span.foot - span.top)
-                .clip(shape).background(fill).pointerInput(Unit) { detectTapGestures { } }.padding(bottom = span.rowsAbove),
+                .clip(shape).background(fill).pointerInput(Unit) { detectTapGestures { } }.padding(bottom = span.rowsAbove)
+                .then(if (scrollRaisesSheet(detent, detents, -1f)) Modifier.nestedScroll(raising) else Modifier),
         ) {
             Grabber(detent, detents, onDetent, onClose)
             content()
         }
     }
 }
+
+/** Whether a list pushed [dy] (up: below 0) takes a sheet at [detent] up to its full height first: one that has a full height and isn't there. */
+fun scrollRaisesSheet(detent: Detent, detents: List<Detent>, dy: Float): Boolean = dy < 0f && detent != Detent.Full && Detent.Full in detents
 
 /**
  * The bar of buttons a phone keeps at its foot (back, home, recent), which takes touches: what
@@ -142,12 +157,12 @@ private fun Grabber(detent: Detent, detents: List<Detent>, onDetent: (Detent) ->
 
 /** A sheet's header: its bold title at the left, round buttons at the right. */
 @Composable
-fun SheetHeader(title: String, onTitle: (() -> Unit)? = null, buttons: @Composable RowScope.() -> Unit = {}) {
+fun SheetHeader(title: String, onTitle: (() -> Unit)? = null, titleX: Dp = PocketSize.SheetTitleX, titleSize: Dp = PocketSize.SheetTitleSize, buttons: @Composable RowScope.() -> Unit = {}) {
     val c = LocalPocketColors.current
-    Row(Modifier.fillMaxWidth().padding(start = PocketSize.SheetTitleX, end = 16.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(start = titleX, end = 16.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
             title, Modifier.weight(1f).then(if (onTitle != null) Modifier.clickable(onClick = onTitle) else Modifier),
-            color = c.title, fontSize = PocketSize.SheetTitleSize.value.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            color = c.title, fontSize = titleSize.value.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         Row(horizontalArrangement = Arrangement.spacedBy(7.dp), content = buttons)
     }
@@ -169,7 +184,19 @@ fun RoundButton(icon: ImageVector, description: String, size: Dp = PocketSize.Sh
 @Composable
 fun RowGroup(content: @Composable ColumnScope.() -> Unit) {
     val c = LocalPocketColors.current
-    Column(Modifier.padding(horizontal = PocketSize.RowInset).padding(bottom = PocketSize.GroupGap).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(c.row), content = content)
+    Column(Modifier.padding(horizontal = PocketSize.RowInset).padding(bottom = PocketSize.GroupGap).fillMaxWidth().clip(SmoothCornerShape(12.dp)).background(c.row), content = content)
+}
+
+/** A section's header over its [RowGroup] (Share Image, Share Layers): bold, a row tall. */
+@Composable
+fun SectionHeader(name: String) {
+    val c = LocalPocketColors.current
+    Box(
+        Modifier.fillMaxWidth().height(PocketSize.RowHeight).padding(start = PocketSize.RowInset + PocketSize.SectionHeaderX, bottom = PocketSize.SectionHeaderLift),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(name, color = c.title, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
 }
 
 /** A row of a [RowGroup]: its name, and what it shows at the right. */
@@ -198,11 +225,11 @@ fun PocketSwitch(on: Boolean, onChange: (Boolean) -> Unit) {
     }
 }
 
-/** A segmented control: a grey track, the chosen one a blue capsule with white words. */
+/** A segmented control: a grey track ([track], else a row's grey), the chosen one a blue capsule with white words. */
 @Composable
-fun Segmented(options: List<String>, chosen: Int, width: Dp, height: Dp, onChoose: (Int) -> Unit) {
+fun Segmented(options: List<String>, chosen: Int, width: Dp, height: Dp, track: Color? = null, onChoose: (Int) -> Unit) {
     val c = LocalPocketColors.current
-    Row(Modifier.size(width, height).clip(CircleShape).background(c.row).padding(2.dp)) {
+    Row(Modifier.size(width, height).clip(CircleShape).background(track ?: c.row).padding(2.dp)) {
         options.forEachIndexed { i, o ->
             Box(
                 Modifier.weight(1f).fillMaxSize().clip(CircleShape).background(if (i == chosen) c.accent else Color.Transparent).clickable { onChoose(i) },
@@ -218,7 +245,7 @@ fun Segmented(options: List<String>, chosen: Int, width: Dp, height: Dp, onChoos
 @Composable
 fun ValuePill(text: String) {
     val c = LocalPocketColors.current
-    Box(Modifier.clip(RoundedCornerShape(8.dp)).background(c.pill).padding(horizontal = 8.dp, vertical = 3.dp)) {
+    Box(Modifier.clip(SmoothCornerShape(8.dp)).background(c.pill).padding(horizontal = 8.dp, vertical = 3.dp)) {
         Text(text, color = c.secondaryText, fontSize = 13.sp, maxLines = 1)
     }
 }

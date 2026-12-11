@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -45,6 +44,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.core.GuideInfo
 import io.github.artcraftandroid.procraft.core.GuideType
+import io.github.artcraftandroid.procraft.core.GuideUnit
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
 import io.github.artcraftandroid.procraft.core.SymmetryType
 import io.github.artcraftandroid.procraft.ui.PcIcons
 
@@ -103,6 +106,71 @@ object GuideSize {
     val TickEnd = 20.dp
     val BackX = 15.3.dp
 }
+
+/** A tap on a guide handle: a perspective guide's point (its place) or the others' centre (null), at window pixel ([x], [y]). */
+data class GuideNode(val point: Int?, val x: Float, val y: Float)
+
+/** A key of the grid size's keypad. */
+sealed class GuideKey {
+    data class Digit(val d: Int) : GuideKey()
+    object Back : GuideKey()
+    data class Measure(val unit: GuideUnit) : GuideKey()
+    object Done : GuideKey()
+}
+
+/**
+ * The popover over a tapped handle, as measured: a bubble of 36-tall rows (Reset 67 wide; a
+ * point's Delete and Select 72), its arrow 9 tall on an 18 base, its tip on the handle's top (1
+ * over a grid handle's middle, 3.5 over a point's); words 15.5, centred.
+ */
+object GuidePopSize {
+    val Row = 36.dp
+    val ResetWidth = 67.dp
+    val PointWidth = 72.dp
+    val Arrow = 9.dp
+    val ArrowBase = 18.dp
+    val Corner = 10.dp
+    val TipOverHandle = 1.dp
+    val TipOverPoint = 3.5.dp
+    val Margin = 8.dp
+}
+
+/** The popover's top left for a handle at ([x], [y]) with [rows] rows [width] wide, kept on a [screenWidth]-wide screen. */
+fun guidePopOrigin(x: Dp, y: Dp, rows: Int, width: Dp, screenWidth: Dp, point: Boolean): Pair<Dp, Dp> {
+    val p = GuidePopSize
+    val tip = y - if (point) p.TipOverPoint else p.TipOverHandle
+    val left = (x - width / 2).coerceIn(p.Margin, (screenWidth - p.Margin - width).coerceAtLeast(p.Margin))
+    return left to tip - p.Arrow - p.Row * rows
+}
+
+/**
+ * The grid size's keypad, as measured: a panel 334.5 tall at the screen's foot; keys 58 × 69, 3
+ * apart, from 44 in and 7.5 down: the units (MM, CM, IN, PX) down the first column, 7 8 9 / 4 5 6 /
+ * 1 2 3 and a 180-wide 0, then Backspace over a 213-tall Done; corners 8. A wider phone keeps it
+ * as measured, in the middle.
+ */
+object GuideKeypadSize {
+    val Panel = 334.5.dp
+    val KeysTop = 7.5.dp
+    val Margin = 44.dp
+    val Key = 58.dp
+    val KeyHeight = 69.dp
+    val Gap = 3.dp
+    val Corner = 8.dp
+    val Zero = 180.dp
+    val DoneHeight = 213.dp
+    /** The card stands this far under the safe area's top while the keypad is up (its full height). */
+    val CardTop = 5.8.dp
+}
+
+/** A keypad key's left for column [col] (0-4), from the 390-pt panel's left. */
+fun keypadX(col: Int): Dp = GuideKeypadSize.Margin + (GuideKeypadSize.Key + GuideKeypadSize.Gap) * col
+
+/** A keypad key's top for row [row] (0-3), from the panel's top. */
+fun keypadY(row: Int): Dp = GuideKeypadSize.KeysTop + (GuideKeypadSize.KeyHeight + GuideKeypadSize.Gap) * row
+
+/** The units down the keypad's first column, as they read. */
+val GUIDE_UNITS = listOf(GuideUnit.MILLIMETERS to "MM", GuideUnit.CENTIMETERS to "CM", GuideUnit.INCHES to "IN", GuideUnit.PIXELS to "PX")
 
 /** The kinds, in the track's order: 2D grid, isometric, perspective, symmetry. */
 val GUIDE_KINDS = listOf(GuideType.GRID, GuideType.ISOMETRIC, GuideType.PERSPECTIVE, GuideType.SYMMETRY)
@@ -190,14 +258,111 @@ fun BoxWithConstraintsScope.GuideEditor(vm: PocketViewModel) {
                 SymmetryTypes(vm, g, k, f)
             }
         }
-        vm.guideTall -> {
-            val f = cardFrame(maxWidth, maxHeight - footButtons(), CardSize.GuideHeight)
+        vm.guideTall || vm.guideKeypad -> {
+            // with the keypad up the card stands at its full height
+            val safeTop = androidx.compose.foundation.layout.WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+            val tall = if (vm.guideKeypad) maxHeight - footButtons() - CardSize.Bottom - safeTop - GuideKeypadSize.CardTop else CardSize.GuideHeight
+            val f = cardFrame(maxWidth, maxHeight - footButtons(), tall)
             ToolCard(k, f, { vm.guideTall = it }, { CardHeader("Drawing Guide", k, f) { vm.closeGuideEditor(it) } }) {
                 GuideKinds(vm, g, k, f)
                 GuideRows(vm, g, k, f)
             }
         }
         else -> CardBar("Drawing Guide", k, cardBarFrame(maxWidth, maxHeight - footButtons()), { vm.guideTall = it }) { vm.closeGuideEditor(it) }
+    }
+    if (vm.guideKeypad) GuideKeypad(vm, g)
+    GuideNodePopover(vm, g)
+}
+
+fun PocketViewModel.resetGuidePlace() {
+    changeGuide { it.resetGuidePlace() }
+    guideNode = null
+}
+
+fun PocketViewModel.deleteVanishingPoint(i: Int) {
+    changeGuide { it.removeVanishingPoint(i.toUInt()) }
+    guideNode = null
+}
+
+/** Where a tapped handle is (window pixels): the point tapped, or the nearer of the centre and the turn handle. */
+fun guideNodeAt(g: GuideInfo, n: GuideNode): Offset? {
+    n.point?.let { i -> return if (g.vanishing.size >= i * 2 + 2) Offset(g.vanishing[i * 2], g.vanishing[i * 2 + 1]) else null }
+    val centre = if (g.centre.size >= 2) Offset(g.centre[0], g.centre[1]) else null
+    val turn = if (g.handle.size >= 2) Offset(g.handle[0], g.handle[1]) else null
+    val at = Offset(n.x, n.y)
+    return listOfNotNull(centre, turn).minByOrNull { (it - at).getDistance() }
+}
+
+/** The popover over a tapped handle (Reset; a point's Delete and Select); a tap anywhere else closes it. */
+@Composable
+private fun BoxWithConstraintsScope.GuideNodePopover(vm: PocketViewModel, g: GuideInfo) {
+    val n = vm.guideNode ?: return
+    val c = LocalPocketColors.current
+    val density = LocalDensity.current.density
+    val at = guideNodeAt(g, n) ?: return
+    val point = n.point
+    val items: List<Pair<String, () -> Unit>> = if (point != null) listOf("Delete" to { vm.deleteVanishingPoint(point) }, "Select" to { vm.guideNode = null }) else listOf("Reset" to { vm.resetGuidePlace() })
+    val p = GuidePopSize
+    val w = if (point != null) p.PointWidth else p.ResetWidth
+    val hx = (at.x / density).dp
+    val (left, top) = guidePopOrigin(hx, (at.y / density).dp, items.size, w, maxWidth, point != null)
+    val fill = if (c.light) Color(0xFFF0F0F0) else Color(0xFF2C2C2E)
+    Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { vm.guideNode = null } })
+    Canvas(Modifier.offset(left, top).size(w, p.Row * items.size + p.Arrow)) {
+        val body = p.Row.toPx() * items.size
+        val ax = ((hx - left).toPx()).coerceIn(p.Corner.toPx() + p.ArrowBase.toPx() / 2f, size.width - p.Corner.toPx() - p.ArrowBase.toPx() / 2f)
+        val path = androidx.compose.ui.graphics.Path().apply {
+            addRoundRect(androidx.compose.ui.geometry.RoundRect(0f, 0f, size.width, body, CornerRadius(p.Corner.toPx())))
+            moveTo(ax - p.ArrowBase.toPx() / 2f, body - 0.5f)
+            lineTo(ax, size.height)
+            lineTo(ax + p.ArrowBase.toPx() / 2f, body - 0.5f)
+            close()
+        }
+        drawPath(path, Color.Black.copy(alpha = 0.08f), style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
+        drawPath(path, fill)
+    }
+    Column(Modifier.offset(left, top).width(w)) {
+        items.forEach { (label, act) ->
+            Box(Modifier.fillMaxWidth().height(p.Row).clickable(onClick = act), contentAlignment = Alignment.Center) {
+                Text(label, color = if (c.light) Color.Black else c.rowText, fontSize = 15.5.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
+/** The grid size's keypad at the screen's foot: the units, the digits, Backspace and Done. */
+@Composable
+private fun BoxWithConstraintsScope.GuideKeypad(vm: PocketViewModel, g: GuideInfo) {
+    val c = LocalPocketColors.current
+    val s = GuideKeypadSize
+    val light = c.light
+    val panel = if (light) Color(0xFFD4D7DE) else Color(0xFF2B2B2B)
+    val grey = if (light) Color(0xFFABB1BB) else Color(0xFF3A3A3A)
+    val chosen = if (light) Color(0xFF818B96) else Color(0xFF6A6A6A)
+    val digit = if (light) Color(0xFFFEFEFE) else Color(0xFF4A4A4A)
+    val ink = if (light) Color(0xFF3C3C3C) else Color(0xFFE5E5E5)
+    val top = maxHeight - footButtons() - s.Panel
+    val x0 = ((maxWidth - PocketSize.ReferenceWidth) / 2).coerceAtLeast(0.dp)
+    Box(Modifier.offset(y = top).fillMaxWidth().height(maxHeight - top).background(panel).pointerInput(Unit) { detectTapGestures { } }) {
+        @Composable
+        fun key(col: Int, row: Int, width: Dp, height: Dp, fill: Color, onTap: () -> Unit, content: @Composable () -> Unit) {
+            Box(
+                Modifier.offset(x0 + keypadX(col), keypadY(row)).size(width, height).clip(SmoothCornerShape(s.Corner)).background(fill).clickable(onClick = onTap),
+                contentAlignment = Alignment.Center,
+            ) { content() }
+        }
+        GUIDE_UNITS.forEachIndexed { r, (unit, label) ->
+            val on = g.unit == unit
+            key(0, r, s.Key, s.KeyHeight, if (on) chosen else grey, { vm.guideKey(GuideKey.Measure(unit)) }) {
+                Text(label, color = if (on) Color(0xFFE5E5E5) else ink, fontSize = 17.sp, maxLines = 1)
+            }
+        }
+        listOf(7, 8, 9, 4, 5, 6, 1, 2, 3).forEachIndexed { i, d ->
+            key(1 + i % 3, i / 3, s.Key, s.KeyHeight, digit, { vm.guideKey(GuideKey.Digit(d)) }) { Text("$d", color = ink, fontSize = 24.sp, maxLines = 1) }
+        }
+        key(1, 3, s.Zero, s.KeyHeight, digit, { vm.guideKey(GuideKey.Digit(0)) }) { Text("0", color = ink, fontSize = 24.sp, maxLines = 1) }
+        key(4, 0, s.Key, s.KeyHeight, grey, { vm.guideKey(GuideKey.Back) }) { Icon(PcIcons.HexBackspace, "Backspace", Modifier.size(26.dp), tint = ink) }
+        key(4, 1, s.Key, s.DoneHeight, grey, { vm.guideKey(GuideKey.Done) }) { Text("Done", color = ink, fontSize = 16.sp, maxLines = 1) }
     }
 }
 
@@ -242,7 +407,7 @@ private fun GuideRows(vm: PocketViewModel, g: GuideInfo, k: CardColors, f: CardF
     val width = f.width - GuideSize.RowsInset * 2
     Column(
         Modifier.offset(GuideSize.RowsInset, GuideSize.RowsTop).width(width).height(guideRowsHeight(f))
-            .clip(RoundedCornerShape(GuideSize.RowsCorner)).background(k.guideGroup).verticalScroll(rememberScrollState()),
+            .clip(SmoothCornerShape(GuideSize.RowsCorner)).background(k.guideGroup).verticalScroll(rememberScrollState()),
     ) {
         rows.forEachIndexed { i, row ->
             Box(Modifier.fillMaxWidth().height(GuideSize.RowPitch)) {
@@ -251,7 +416,7 @@ private fun GuideRows(vm: PocketViewModel, g: GuideInfo, k: CardColors, f: CardF
                     GuideRow.Colour -> HueBar(g) { vm.changeGuide { s -> s.setGuideLook(g.opacity, g.thickness, g.size, it) } }
                     GuideRow.Opacity -> GuideSlider("Opacity", g.opacity, percentText(g.opacity), k) { vm.changeGuide { s -> s.setGuideLook(it, g.thickness, g.size, g.hue) } }
                     GuideRow.Thickness -> GuideSlider("Thickness", g.thickness, percentText(g.thickness), k) { vm.changeGuide { s -> s.setGuideLook(g.opacity, it, g.size, g.hue) } }
-                    GuideRow.GridSize -> GuideSlider("Grid size", g.sizeSlider, g.sizeLabel, k, pill = true) { vm.changeGuide { s -> s.setGuideSizeSlider(it) } }
+                    GuideRow.GridSize -> GuideSlider("Grid size", g.sizeSlider, g.sizeLabel, k, pill = true, picked = vm.guideKeypad && vm.guideKeypadFresh, onPill = { vm.openGuideKeypad() }) { vm.changeGuide { s -> s.setGuideSizeSlider(it) } }
                     GuideRow.Rotational -> GuideSwitch("Rotational Symmetry", g.rotational, k) { vm.changeGuide { s -> s.setGuideSymmetry(g.symmetry, it) } }
                     GuideRow.Assisted -> GuideSwitch("Assisted Drawing", g.assisted, k) { vm.changeGuide { s -> s.setGuideAssisted(it) } }
                     GuideRow.TypeOfSymmetry -> SymmetryTypeRow(g.symmetry, k) { vm.symmetryTypeOpen = true }
@@ -299,18 +464,19 @@ private fun BoxScope.HueBar(g: GuideInfo, onChange: (Float) -> Unit) {
 
 /** A slider row: its name at the left, its value (in a pill for the grid's size) at the right, the track under them. */
 @Composable
-private fun BoxScope.GuideSlider(name: String, value: Float, text: String, k: CardColors, pill: Boolean = false, onChange: (Float) -> Unit) {
+private fun BoxScope.GuideSlider(name: String, value: Float, text: String, k: CardColors, pill: Boolean = false, picked: Boolean = false, onPill: () -> Unit = {}, onChange: (Float) -> Unit) {
     val accent = LocalPocketColors.current.accent
     val change by rememberUpdatedState(onChange)
     Box(Modifier.matchParentSize().slide(GuideSize.TrackStart, GuideSize.TrackEnd) { change(it) })
     Text(name, Modifier.offset(GuideSize.LabelX, GuideSize.LabelMid - 12.dp), color = k.label, fontSize = 17.sp, maxLines = 1)
     if (pill) {
         Box(
-            Modifier.align(Alignment.TopEnd).offset(x = -GuideSize.PillEnd, y = GuideSize.PillTop).height(GuideSize.PillHeight).clip(CircleShape).background(k.pill)
-                .padding(horizontal = GuideSize.PillPad),
+            Modifier.align(Alignment.TopEnd).offset(x = -GuideSize.PillEnd, y = GuideSize.PillTop).height(GuideSize.PillHeight).clip(CircleShape).background(if (picked) accent else k.pill)
+                .clickable(onClick = onPill).padding(horizontal = GuideSize.PillPad),
             contentAlignment = Alignment.Center,
         ) {
-            Text(text, color = k.ink, fontSize = 16.sp, maxLines = 1)
+            // tapped, the value is picked (blue) until the first key replaces it
+            Text(text, color = if (picked) Color.White else k.ink, fontSize = 16.sp, maxLines = 1)
         }
     } else {
         Text(text, Modifier.align(Alignment.TopEnd).offset(x = -GuideSize.ValueEnd, y = GuideSize.LabelMid - 12.dp), color = k.ink, fontSize = 16.sp, maxLines = 1)
@@ -369,7 +535,7 @@ private fun BoxScope.SymmetryTypeHeader(k: CardColors, onBack: () -> Unit) {
 private fun SymmetryTypes(vm: PocketViewModel, g: GuideInfo, k: CardColors, f: CardFrame) {
     val c = LocalPocketColors.current
     Column(
-        Modifier.offset(GuideSize.RowsInset, GuideSize.TypeRowsTop).width(f.width - GuideSize.RowsInset * 2).clip(RoundedCornerShape(GuideSize.RowsCorner)).background(k.guideGroup),
+        Modifier.offset(GuideSize.RowsInset, GuideSize.TypeRowsTop).width(f.width - GuideSize.RowsInset * 2).clip(SmoothCornerShape(GuideSize.RowsCorner)).background(k.guideGroup),
     ) {
         SYMMETRY_TYPES.forEachIndexed { i, (t, name) ->
             if (i > 0) Box(Modifier.padding(start = GuideSize.LineInset).fillMaxWidth().height(GuideSize.Line).background(k.line))

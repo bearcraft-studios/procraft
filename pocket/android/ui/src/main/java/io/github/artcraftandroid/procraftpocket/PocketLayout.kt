@@ -18,10 +18,34 @@ object PocketSize {
     val ClusterButton = 44.dp
     val ClusterPitch = 50.dp
     val ActiveDisc = 32.dp
+
+    /** The second row's wells: 31.7 across, in their buttons' middle (light #FAFAFA on #F8F8F8, dark #1A1A1A on #282828). */
+    val ClusterWell = 31.7.dp
     val ColourWell = 30.dp
     val ColourRing = 32.dp
     val ColourRingWidth = 1.dp
-    val GlyphSize = 26.dp
+
+    /**
+     * The cluster's glyphs (ours, in 44-unit frames), each drawn in a box sized so its ink is as measured: the
+     * first row's brush 27.3 × 24, smudge 24 × 26, eraser 26.7 × 22.7 and layers 24 across; the second row's
+     * wrench 16, wand 14.3 × 16.7, selection 16 × 15.3, transform 15 × 15.3; the gallery's chevron 11.3 × 18.7.
+     * The eraser is Pocket's own ([PocketGlyphs.Erase]), drawn with that ink in its 44-unit frame.
+     */
+    val BrushGlyph = 43.6.dp
+    val SmudgeGlyph = 45.dp
+    val EraseGlyph = 44.dp
+    val LayersGlyph = 44.dp
+    val ActionsGlyph = 34.dp
+    val AdjustmentsGlyph = 36.dp
+    val SelectionGlyph = 34.5.dp
+    val TransformGlyph = 43.dp
+    val ChevronGlyph = 30.dp
+
+    /** The chevron drawn this far right of its button's middle (its ink's middle 1.7 left of it; its own 0.6 left in its box). */
+    val ChevronNudge = (-1.1).dp
+
+    /** A first-row glyph in its lit disc is drawn smaller, as measured (the brush 17.3 × 15.3, layers 15.3); the panels' keep their size. */
+    const val LitGlyphScale = 0.64f
     val MoreDot = 6.3.dp
     val MoreDotPitch = 10.dp
 
@@ -40,7 +64,9 @@ object PocketSize {
     // the gallery
     val GalleryMargin = 16.dp
     val GalleryGap = 4.dp
-    val GalleryTitleX = 34.dp
+    /** The wordmark's box, in from the screen's left, and its top under the status bar: its ink at 34 and 34.7 under it, as measured. */
+    val GalleryTitleX = 31.5.dp
+    val GalleryTitleTop = 29.dp
     val GalleryTitleSize = 25.dp
     val GalleryThumbBox = 108.dp
     val GalleryThumbBoxLandscape = 151.dp
@@ -57,14 +83,35 @@ object PocketSize {
     val SheetCorner = 32.dp
     val GrabberWidth = 36.dp
     val GrabberBar = 4.dp
+    /** A sheet's title, in from the sheet's left; the colour sheet's stands 27 from the screen's (its ink at 28.3). */
     val SheetTitleX = 27.dp
-    val SheetTitleSize = 26.dp
+
+    /** Layers' and Actions' titles, in from the sheet's left (their ink at 38.7 and 39.3 on the screen). */
+    val SheetTitleInset = 30.dp
+
+    /** The brush library's title (a full sheet), in from the screen's left (its ink at 21.7). */
+    val LibraryTitleX = 21.dp
+
+    /** Brush Libraries' (half sheet) and Adjustments' titles, in from the sheet's left (their ink at 28.7 and 31.7 on the screen). */
+    val LibrariesTitleX = 19.2.dp
+    val AdjustmentsTitleX = 23.2.dp
+
+    /** New canvas's title, in from the sheet's left, and its size: larger than the others (ink 137.7 × 17.3 at 32.7). */
+    val NewCanvasTitleX = 23.dp
+    val NewCanvasTitleSize = 25.5.dp
+
+    /** Titles' size: 23, by their ink (Colors 67.7 × 16.3, Actions 80 × 16.7, Layers 68.3 wide). */
+    val SheetTitleSize = 23.dp
     val SheetRoundButton = 43.dp
     val RowHeight = 44.dp
     val RowPitch = 45.dp
     val RowWidth = 358.dp
     val RowInset = 16.dp
     val GroupGap = 8.dp
+
+    /** A section's header (Share Image): in from its card's left, and lifted off the row's middle. */
+    val SectionHeaderX = 12.dp
+    val SectionHeaderLift = 8.dp
     val PresetRowHeight = 43.dp
 
     // brushes
@@ -101,6 +148,19 @@ object PocketSize {
     val ColourTab = 68.dp
     val ColourTabPitch = 67.dp
     val ColourTabsX = 27.dp
+
+    /** A colour tab's grey (the chosen one) 67 × 60, centred in its 68-tall cell, the cell's foot 32 above the sheet's. */
+    val ColourTabFillWidth = 67.dp
+    val ColourTabFillHeight = 60.dp
+    val ColourTabsFoot = 32.dp
+
+    /** Its glyph's middle 22.3 under the grey's top, the name's baseline 47.3 under it, 12 tall. */
+    val ColourTabGlyphCentre = 22.3.dp
+    val ColourTabLabelBaseline = 47.3.dp
+    val ColourTabLabelSize = 12f
+
+    /** The disc stands 6 in from the colour sheet's sides (361.7 across on a 390-wide phone). */
+    val DiscSideInset = 6.dp
     val DiscRing = 56.7.dp
     val DiscGap = 19.3.dp
     val DiscHandle = 44.dp
@@ -242,6 +302,28 @@ fun clusterSlots(expanded: Boolean): List<ClusterSlot> {
     val bottom = listOf(ClusterButton.Gallery, ClusterButton.Actions, ClusterButton.Adjustments, ClusterButton.Selection, ClusterButton.Transform)
     return top.mapIndexed { i, b -> ClusterSlot(b, 2.dp + s.ClusterPitch * i, 1.3.dp, s.ClusterButton) } +
         bottom.mapIndexed { i, b -> ClusterSlot(b, s.ClusterPitch * i, 48.3.dp, s.ClusterButton) }
+}
+
+/**
+ * The box [shown]'s glyph is drawn in, [lit] or not: each glyph's own (its ink as measured), a tool's or
+ * Layers' made smaller in its lit disc.
+ */
+fun clusterGlyphBox(shown: ClusterButton, lit: Boolean): Dp {
+    val s = PocketSize
+    val box = when (shown) {
+        ClusterButton.Paint -> s.BrushGlyph
+        ClusterButton.Smudge -> s.SmudgeGlyph
+        ClusterButton.Erase -> s.EraseGlyph
+        ClusterButton.Layers -> s.LayersGlyph
+        ClusterButton.Gallery -> s.ChevronGlyph
+        ClusterButton.Actions -> s.ActionsGlyph
+        ClusterButton.Adjustments -> s.AdjustmentsGlyph
+        ClusterButton.Selection -> s.SelectionGlyph
+        ClusterButton.Transform -> s.TransformGlyph
+        ClusterButton.Colour, ClusterButton.More -> s.ClusterButton
+    }
+    val firstRow = shown.ordinal <= ClusterButton.Layers.ordinal
+    return if (lit && firstRow) box * s.LitGlyphScale else box
 }
 
 /** The cluster's size: one row of two buttons collapsed, two rows of five expanded. */

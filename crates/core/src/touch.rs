@@ -48,6 +48,9 @@ const TAP_REACH: f32 = 6.0;
 const FINGERS_TAP_SLOP: f32 = 15.0;
 /// A touch on the canvas with a panel open moved this far (points) is a drag, not a tap.
 const PANEL_SLOP: f32 = 10.0;
+/// How long the clone source is held on, still, to lock it (or let it go), where the app asks
+/// for that ([`CanvasSession::set_clone_hold_lock`]).
+const CLONE_LOCK_HOLD_MS: f64 = 1300.0;
 
 /// How soon the host is asked to tick again while a stroke's end left to the frames is still to be
 /// told to the app (see [`CanvasSession::lift_told`]; ms): a frame takes it within a refresh.
@@ -709,8 +712,10 @@ pub(crate) struct Touches {
     liquify_rest_ms: f64,
     liquify_held: f32,
     liquify_due: Option<f64>,
-    /// Where on the clone source it was taken (window pixels from its centre).
+    /// Where on the clone source it was taken (window pixels from its centre), and when, held
+    /// still, it locks (or lets go).
     puck_grab: (f32, f32),
+    puck_hold_due: Option<f64>,
     /// What the touch does to perspective blur's puck, and whether it has started.
     puck_drag: Option<PuckDrag>,
     puck_dragging: bool,
@@ -873,6 +878,7 @@ impl Default for Touches {
             liquify_held: 0.0,
             liquify_due: None,
             puck_grab: (0.0, 0.0),
+            puck_hold_due: None,
             puck_drag: None,
             puck_dragging: false,
             select_threshold: 0.5,
@@ -977,10 +983,18 @@ impl Touches {
     /// pen waited on for its pressure, a pen button's press let go: at once), if any is on.
     fn due(&self) -> Option<f64> {
         let press = self.pen_press_due.map(|_| 0.0);
-        [self.hold_due, self.quickshape_due, self.rapid_due, self.liquify_due, self.pen_wait_due, press]
-            .into_iter()
-            .flatten()
-            .reduce(f64::min)
+        [
+            self.hold_due,
+            self.quickshape_due,
+            self.rapid_due,
+            self.liquify_due,
+            self.pen_wait_due,
+            self.puck_hold_due,
+            press,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min)
     }
 
     /// Whether pointer `id` lays the stroke under way: the pen or finger painting it, or the touch
@@ -2187,6 +2201,10 @@ impl CanvasSession {
                 }
             }
             Mode::Puck if id == t.stroke_pointer => {
+                // moved off where it was taken, it is dragged, not held
+                if dist(at, t.down_at) > PANEL_SLOP * t.scale {
+                    t.puck_hold_due = None;
+                }
                 let (gx, gy) = t.puck_grab;
                 drop(t);
                 self.adjustment_clone_move(at.0 - gx, at.1 - gy);
@@ -2535,6 +2553,17 @@ impl CanvasSession {
             self.held_goes_on(t, false, &mut out);
             t = self.touches();
         }
+        // the clone source held still locks (or lets go)
+        if t.puck_hold_due.is_some_and(|due| due <= now_ms) {
+            t.puck_hold_due = None;
+            if t.mode == Mode::Puck {
+                drop(t);
+                if self.clone_lock_held() {
+                    out.push(TouchCommand::AdjustChanged);
+                }
+                t = self.touches();
+            }
+        }
         // liquify held still works on as the time passes, and what it set going goes on
         if t.liquify_due.is_some_and(|due| due <= now_ms) {
             t.liquify_due = None;
@@ -2800,8 +2829,9 @@ impl CanvasSession {
             if let Some(puck) = self.clone_puck_at()
                 && dist(puck, at) <= (CLONE_PUCK_RADIUS + CLONE_PUCK_SLOP) * t.handle_scale
             {
-                // the clone source is dragged
+                // the clone source is dragged (held still, where the app asks, it locks)
                 t.puck_grab = (at.0 - puck.0, at.1 - puck.1);
+                t.puck_hold_due = self.shared.lock().clone_hold_lock.then_some(now + CLONE_LOCK_HOLD_MS);
                 t.mode = Mode::Puck;
                 return;
             }

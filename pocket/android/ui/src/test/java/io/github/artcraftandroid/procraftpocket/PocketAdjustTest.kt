@@ -142,7 +142,7 @@ class PocketAdjustTest {
 
     @Test
     fun theGradientLibrarySitsAsMeasured() {
-        // the card 16-374 x 657-822; Add 274 and Done 322 (40 across) from 671; the strip 28-362 x 726-807
+        // the card 16-374 x 657-822; Add 274 and Done 322 (40 across) from 671; the strip 28-362 x 726-809
         val top = h - AdjustSize.LibraryBottom - AdjustSize.LibraryHeight
         near("library top", 657f, top, 0.5f)
         near("library right", 374f, AdjustSize.LibraryInset + AdjustSize.LibraryWidth, 0.5f)
@@ -152,12 +152,12 @@ class PocketAdjustTest {
         near("strip x", 28f, AdjustSize.LibraryInset + AdjustSize.StripX, 0.5f)
         near("strip right", 362f, AdjustSize.LibraryInset + AdjustSize.StripX + AdjustSize.StripWidth, 0.5f)
         near("strip top", 726f, top + AdjustSize.StripTop, 0.5f)
-        near("strip foot", 807f, top + AdjustSize.StripTop + AdjustSize.StripHeight, 0.5f)
-        // the chosen card centred, 132-258 x 729-801.5; the others 63 tall from 739
+        near("strip foot", 809f, top + AdjustSize.StripTop + AdjustSize.StripHeight, 0.5f)
+        // the chosen card centred, 132-258 x 730-802.3; the others 62 tall from 740.3
         val chosenX = AdjustSize.LibraryInset + AdjustSize.StripX + (AdjustSize.StripWidth - AdjustSize.Chosen.width.dp) / 2
         near("chosen x", 132f, chosenX, 0.5f)
-        near("chosen top", 729f, top + AdjustSize.StripTop + AdjustSize.GradientFoot - AdjustSize.Chosen.height.dp, 0.5f)
-        near("other top", 739f, top + AdjustSize.StripTop + AdjustSize.GradientFoot - AdjustSize.Other.height.dp, 0.6f)
+        near("chosen top", 730f, top + AdjustSize.StripTop + AdjustSize.GradientFoot - AdjustSize.Chosen.height.dp, 0.5f)
+        near("other top", 740.3f, top + AdjustSize.StripTop + AdjustSize.GradientFoot - AdjustSize.Other.height.dp, 0.6f)
     }
 
     @Test
@@ -218,5 +218,12 @@ class PocketAdjustTest {
         assertNull("no view yet", canvasMiddle(emptyList(), 10, 10))
         near("puck", 45f, AdjustSize.Puck, 0.5f)
         assertEquals(listOf("Perspective", "Displace"), adjustKinds(Adjustment.CHROMATIC_ABERRATION))
+    }
+
+    @Test
+    fun clonesHintIsGreyTheOthersBlue() {
+        assertTrue(adjustSubtitleGrey(adjustSubtitle(Adjustment.CLONE)))
+        assertFalse(adjustSubtitleGrey(adjustSubtitle(Adjustment.GAUSSIAN_BLUR)))
+        assertFalse(adjustSubtitleGrey(adjustSubtitle(Adjustment.LIQUIFY)))
     }
 }

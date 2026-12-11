@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.paddingFromBaseline
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -522,7 +521,7 @@ fun BoxWithConstraintsScope.ReferenceWindow(vm: PocketViewModel) {
     val at = w.at ?: referenceFirstPlace(roomH, w.tall)
     val (x, y) = at.x.dp to at.y.dp
     val s = ReferenceSize
-    val shape = RoundedCornerShape(s.Corner)
+    val shape = SmoothCornerShape(s.Corner)
     val topBar = referenceTopBar(w.mode)
     val barsShown by animateFloatAsState(if (w.barsHidden) 0f else 1f, tween(BARS_SLIDE_MS), label = "reference bars")
     val picture = if (w.mode == ReferenceMode.Image) w.image else w.canvas

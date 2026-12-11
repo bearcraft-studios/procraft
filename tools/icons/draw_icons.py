@@ -10,6 +10,7 @@ Needs shapely. Run from anywhere:
 """
 
 import math
+import sys
 import os
 import re
 
@@ -23,6 +24,9 @@ SLOTS = os.path.join(ROOT, 'assets', 'icons', 'slots.tsv')
 ICONS = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'java', 'io', 'github',
                      'artcraftandroid', 'procraft', 'ui', 'Icons.kt')
 PLUGINS = os.path.join(ROOT, 'plugins')
+POCKET_MASTERS = os.path.join(ROOT, 'pocket', 'assets', 'icons')
+POCKET_GLYPHS = os.path.join(ROOT, 'pocket', 'android', 'ui', 'src', 'main', 'java', 'io', 'github',
+                             'artcraftandroid', 'procraftpocket', 'PocketGlyphs.kt')
 
 GAP = 1.2  # a knockout's width
 SQ2 = math.sqrt(0.5)
@@ -1824,6 +1828,28 @@ PLUGIN_ICONS = {
 }
 
 
+def worn_eraser():
+    """ProCraft Pocket's Erase: a block eraser on a slope up to the right, its bare tip at the lower
+    left parted from the rest by a knockout, and the tip worn flat where it meets the paper. The
+    slope (41.5 degrees) makes its ink 26.7 by 22.7, as the phone's slot measures."""
+    length, width, tip, worn = 20.0, 8.6, 6.4, 2.0
+    block = soft(box(0, -width / 2, length, width / 2), 1.0)
+    cut = LineString([(tip, -width), (tip, width)]).buffer(GAP / 2, cap_style='flat')
+    shape = rotate(block.difference(cut), -41.5, origin=(0, 0))
+    x0, y0, x1, y1 = shape.bounds
+    shape = shape.difference(box(x0 - 1, y1 - worn, x1 + 1, y1 + 1))
+    x0, y0, x1, y1 = shape.bounds
+    return translate(soft(shape, 0.3), 12 - (x0 + x1) / 2, 12 - (y0 + y1) / 2)
+
+
+# ProCraft Pocket's own glyphs: name -> (Kotlin name, drawing, frame, its ink box in the frame (x0, y0,
+# x1, y1), what it is). Each goes in PocketGlyphs, its master in pocket/assets/icons/.
+POCKET_ICONS = {
+    'erase': ('Erase', worn_eraser, 44, (8.65, 10.65, 35.35, 33.35),
+              "the cluster's Erase: a block eraser on a slope, its tip worn flat (ink 26.7 x 22.7)"),
+}
+
+
 def fmt(v):
     s = f'{v:.2f}'.rstrip('0').rstrip('.')
     return '0' if s in ('-0', '') else s
@@ -1905,5 +1931,52 @@ def plugin_icons():
     print(f'{len(PLUGIN_ICONS)} plugin icons drawn')
 
 
+def pocket_icons():
+    """ProCraft Pocket's own glyphs: a master each in pocket/assets/icons/<name>.svg, and PocketGlyphs.kt
+    with each one's path data fitted to its ink box."""
+    os.makedirs(POCKET_MASTERS, exist_ok=True)
+    vals = []
+    for name, (kotlin, draw, frame, (x0, y0, x1, y1), what) in POCKET_ICONS.items():
+        shape = draw().simplify(0.02)
+        with open(os.path.join(POCKET_MASTERS, f'{name}.svg'), 'w', encoding='utf-8', newline='\n') as f:
+            f.write('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">\n'
+                    f'  <!-- ProCraft Pocket {name} glyph: original, drawn by tools/icons/draw_icons.py. '
+                    'MIT OR Apache-2.0. -->\n'
+                    f'  <path fill="currentColor" fill-rule="evenodd" d="{path_data(shape)}"/>\n</svg>\n')
+        bx0, by0, bx1, by1 = shape.bounds
+        s = min((x1 - x0) / (bx1 - bx0), (y1 - y0) / (by1 - by0))
+        ox = (x0 + x1) / 2 - s * (bx0 + bx1) / 2
+        oy = (y0 + y1) / 2 - s * (by0 + by1) / 2
+        d = path_data(shape, lambda x, y: (ox + s * x, oy + s * y))
+        vals.append(f'    /** {what[0].upper()}{what[1:]}. */\n'
+                    f'    val {kotlin} by lazy {{ glyph("{name}", {fmt(frame)}f, "{d}") }}\n')
+    with open(POCKET_GLYPHS, 'w', encoding='utf-8', newline='\n') as f:
+        f.write('package io.github.artcraftandroid.procraftpocket\n\n'
+                'import androidx.compose.ui.graphics.Color\n'
+                'import androidx.compose.ui.graphics.PathFillType\n'
+                'import androidx.compose.ui.graphics.SolidColor\n'
+                'import androidx.compose.ui.graphics.vector.ImageVector\n'
+                'import androidx.compose.ui.graphics.vector.addPathNodes\n'
+                'import androidx.compose.ui.unit.dp\n\n'
+                '/**\n'
+                " * ProCraft Pocket's own glyphs (docs/icons/STYLE_GUIDE.md), drawn by tools/icons/draw_icons.py (its\n"
+                ' * masters in pocket/assets/icons/): each in its frame, filled, its knockouts cut out (even-odd).\n'
+                ' * Made by that script: draw again rather than edit here.\n'
+                ' */\n'
+                'object PocketGlyphs {\n'
+                + '\n'.join(vals) +
+                '\n    private fun glyph(name: String, frame: Float, d: String): ImageVector =\n'
+                '        ImageVector.Builder(name = name, defaultWidth = frame.dp, defaultHeight = frame.dp, viewportWidth = frame, viewportHeight = frame)\n'
+                '            .addPath(pathData = addPathNodes(d), pathFillType = PathFillType.EvenOdd, fill = SolidColor(Color.White))\n'
+                '            .build()\n'
+                '}\n')
+    print(f'{len(POCKET_ICONS)} Pocket glyphs drawn')
+
+
 if __name__ == '__main__':
-    main()
+    # --pocket: Pocket's glyphs alone, the app's and the plugins' left as they are
+    if '--pocket' in sys.argv:
+        pocket_icons()
+    else:
+        main()
+        pocket_icons()

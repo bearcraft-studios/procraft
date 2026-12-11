@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -137,7 +136,7 @@ fun BrushScalingMenu(vm: PocketViewModel) {
     val c = LocalPocketColors.current
     val s = PocketSize
     BoxWithConstraints(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { vm.brushScalingOpen = false } }) {
-        val shape = RoundedCornerShape(s.MenuCorner)
+        val shape = SmoothCornerShape(s.MenuCorner)
         Column(
             Modifier.offset(maxWidth - s.MenuRight - s.MenuWidth, s.BrushScalingMenuTop).width(s.MenuWidth).shadow(14.dp, shape).clip(shape)
                 .background(c.popup).padding(vertical = s.MenuInset, horizontal = s.MenuInset),

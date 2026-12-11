@@ -424,13 +424,15 @@ pub use studio::{
 pub use text::{TextAlignment, TextDraw, TextDrawn, TextInfo, TextRunInfo, TextSide};
 pub use text_draw::{
     TextPicture, TextStyleFace, TextTypeface, add_system_text_fonts, add_text_font, add_text_font_file,
-    draw_chosen_text, draw_text, import_text_font, set_text_family_alias, set_text_font_folder, text_box, text_caret,
-    text_families, text_index_from_utf16, text_index_to_utf16, text_style_faces, text_styles, text_typefaces,
+    draw_chosen_text, draw_chosen_text_phone, draw_text, import_text_font, set_text_family_alias, set_text_font_folder,
+    text_box, text_caret, text_families, text_index_from_utf16, text_index_to_utf16, text_style_faces, text_styles,
+    text_typefaces,
 };
 pub use text_runs::TextStyleChange;
 pub use timelapse::{
     SegmentPlan, TIME_LAPSE_FPS, TIME_LAPSE_INTRO_FRAMES, TimeLapse, TimeLapseSettings, time_lapse_bits_per_pixel,
-    time_lapse_intro, time_lapse_picks, time_lapse_setting_names, time_lapse_side,
+    time_lapse_intro, time_lapse_picks, time_lapse_setting_names, time_lapse_side, time_lapse_video_size,
+    time_lapse_wipe, time_lapse_wipe_blank,
 };
 pub use touch::{
     COMPANION_ZOOM_DISTANCE, CompanionMode, Fill, GestureAction, HoverCursor, LOUPE_LIFT, PenHover, PenPreferred,
@@ -537,12 +539,15 @@ pub enum PointerKind {
 /// Where `brush`'s sliders start for `tool`: where its file left them, else at the size its preview
 /// shows it, full opacity.
 pub(crate) fn starting_sliders_of(brush: &Brush, tool: ToolKind) -> Sliders {
+    // the Pressure slider where its file keeps one (the phone's), else full
+    let pressure =
+        brush.pressures.get(brushes::notch_tool(tool)).copied().flatten().unwrap_or(DEFAULT_SLIDERS.pressure);
     if let Some(&Some([size, opacity])) = brush.sliders.get(brushes::notch_tool(tool)) {
-        return Sliders { size, opacity };
+        return Sliders { size, opacity, pressure };
     }
     let curve = procraft_engine::brush::SIZE_CURVE;
     let size = brush.setting("preview_size").clamp(0.0, 1.0).powf(1.0 / curve);
-    Sliders { size, ..DEFAULT_SLIDERS }
+    Sliders { size, pressure, ..DEFAULT_SLIDERS }
 }
 
 impl From<Pointer> for PointerKind {
@@ -634,6 +639,9 @@ pub enum MobileError {
 struct Sliders {
     size: f32,
     opacity: f32,
+    /// The pressure a finger paints with where the side bar has a Pressure slider (the phone's),
+    /// 0..1.
+    pressure: f32,
 }
 
 /// What a stroke paints with besides its brush: its colours, and whether its layer's alpha is locked.
@@ -645,7 +653,7 @@ struct StrokePaint {
 }
 
 /// A brush's sliders before they are first moved.
-const DEFAULT_SLIDERS: Sliders = Sliders { size: 0.3, opacity: 1.0 };
+const DEFAULT_SLIDERS: Sliders = Sliders { size: 0.3, opacity: 1.0, pressure: 1.0 };
 
 /// How long the view takes to settle into place, and how much it gives on the way.
 const VIEW_SETTLE_SECONDS: f32 = 0.5;
@@ -921,6 +929,13 @@ pub(crate) struct State {
     pub(crate) predicting: bool,
     /// The open stroke's pressure as plugins give it.
     pub(crate) pressing: pressure::Pressing,
+    /// A finger paints with the side bar's Pressure (the phone's), not full.
+    pub(crate) finger_pressure: bool,
+    /// QuickShape offers the phone's kinds for a snapped stroke ([`quickshape::phone_choices`]).
+    pub(crate) phone_shapes: bool,
+    /// Clone's source held on, still, locks it (the phone's, which shows the lock); off, a hold
+    /// does nothing ([`CanvasSession::set_clone_hold_lock`]).
+    pub(crate) clone_hold_lock: bool,
     /// The open stroke filling what it encloses, as a plugin said it does.
     pub(crate) filling: Option<Box<lasso_fill::Filling>>,
     /// The open stroke's brush engine, as it is told the colours under the dabs it asks about.
@@ -1657,6 +1672,13 @@ impl State {
                 (self.sliders.get(&(tool, set, index)), brush.sliders.get_mut(brushes::notch_tool(tool)))
             {
                 *kept = Some([s.size, s.opacity]);
+            }
+            // Pressure kept where it was moved off full, or the file had one
+            if let (Some(s), Some(kept)) =
+                (self.sliders.get(&(tool, set, index)), brush.pressures.get_mut(brushes::notch_tool(tool)))
+                && (kept.is_some() || s.pressure < 1.0)
+            {
+                *kept = Some(s.pressure);
             }
         }
         brush
@@ -3290,6 +3312,9 @@ impl CanvasSession {
             ahead_of: Vec::new(),
             predicting: false,
             pressing: pressure::Pressing::default(),
+            finger_pressure: false,
+            phone_shapes: false,
+            clone_hold_lock: false,
             filling: None,
             engine_asking: plugin_brushes::Asking::default(),
             grain_store: grain_store::GrainStore::default(),
@@ -4634,6 +4659,25 @@ impl CanvasSession {
         if slider.is_finite() {
             self.shared.lock().sliders_mut().opacity = slider.clamp(0.0, 1.0);
         }
+    }
+
+    /// The current tool's Pressure slider, 0..1: what a finger paints with when
+    /// [`CanvasSession::set_finger_pressure`] is on (full until it is moved).
+    pub fn brush_pressure(&self) -> f32 {
+        self.shared.lock().shown_sliders().pressure
+    }
+
+    /// Sets the current tool's Pressure slider, 0..1.
+    pub fn set_brush_pressure(&self, slider: f32) {
+        if slider.is_finite() {
+            self.shared.lock().sliders_mut().pressure = slider.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Whether a finger paints with its tool's Pressure slider (the phone's side bar) rather than
+    /// full: each of its samples pressed so, through the brush's pressure settings as a pen's are.
+    pub fn set_finger_pressure(&self, on: bool) {
+        self.shared.lock().finger_pressure = on;
     }
 
     /// The paint colour, sRGB 0..1. While text is edited, a colour chosen is also what is typed

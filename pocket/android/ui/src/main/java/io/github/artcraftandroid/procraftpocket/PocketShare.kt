@@ -21,7 +21,11 @@ fun freshShareFolder(context: Context, name: String): File =
 fun shareMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
     "png" -> "image/png"
     "jpg", "jpeg" -> "image/jpeg"
+    "gif" -> "image/gif"
+    "tif", "tiff" -> "image/tiff"
+    "psd" -> "image/vnd.adobe.photoshop"
     "pdf" -> "application/pdf"
+    "mp4" -> "video/mp4"
     else -> "application/octet-stream"
 }
 

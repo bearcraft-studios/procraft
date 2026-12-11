@@ -2585,6 +2585,7 @@ pub(crate) fn brush_from(file: &BrushFile) -> Brush {
     }
     b.notches = file.notches.clone();
     b.sliders = file.sliders;
+    b.pressures = file.pressures;
     // (a second's grain goes on stamp by stamp, by the grain's own tile, but from the file's
     // image at its own size, as the first's does)
     b.secondary = file.secondary.as_deref().map(|second| Box::new(brush_from(second)));

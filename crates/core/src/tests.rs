@@ -3609,6 +3609,46 @@ fn smudge_end(kind: PointerKind, taper: Option<([f32; 4], bool)>, tool: ToolKind
     Some((200..280).step_by(2).map(column).collect())
 }
 
+/// How many rows of column 160 a finger's stroke along y = 160 inks, its brush's size following
+/// the pressure fully: with the phone's side-bar Pressure ([`CanvasSession::set_finger_pressure`])
+/// on or off, the slider at `slider`.
+fn finger_stroke_rows(on: bool, slider: f32) -> Option<usize> {
+    let s = session(320, 320)?;
+    s.set_color(0.0, 0.0, 0.0);
+    s.set_brush_size(0.3);
+    s.studio_begin();
+    s.set_studio_setting("pressure_size".to_owned(), 1.0);
+    s.studio_end(true);
+    s.set_finger_pressure(on);
+    s.set_brush_pressure(slider);
+    s.stroke_begin(PointerKind::Finger, vec![sample(60.0, 160.0, 0.0)]);
+    s.stroke_add((1..40).map(|i| sample(60.0 + i as f32 * 5.0, 160.0, i as f64 * 15.0)).collect());
+    s.stroke_end(vec![sample(260.0, 160.0, 600.0)]);
+    let px = picture(&s);
+    Some((0..320).filter(|&y| px[(y * 320 + 160) * 4] < 128).count())
+}
+
+/// The phone's side-bar Pressure: a finger paints as pressed at the slider's value (a brush whose
+/// size follows the pressure draws thinner at 25% than at 100%), at 100% as with the setting off
+/// (full, as a finger always pressed); the slider is the tool's, starting full.
+#[test]
+fn a_finger_paints_with_the_side_bars_pressure_where_the_phone_has_one() {
+    let Some(off) = finger_stroke_rows(false, 0.25) else { return };
+    let full = finger_stroke_rows(true, 1.0).unwrap_or_default();
+    let quarter = finger_stroke_rows(true, 0.25).unwrap_or_default();
+    eprintln!("rows: off {off}, on at 100% {full}, on at 25% {quarter}");
+    assert!(off > 4 && (full as i64 - off as i64).abs() <= 1, "{off} {full}");
+    assert!((quarter as f32) < off as f32 * 0.6 && quarter > 0, "{quarter} {off}");
+    let s = CanvasSession::new(64, 64);
+    assert_eq!(s.brush_pressure(), 1.0);
+    s.set_brush_pressure(0.4);
+    assert!((s.brush_pressure() - 0.4).abs() < 1e-6);
+    s.set_tool(ToolKind::Erase);
+    assert_eq!(s.brush_pressure(), 1.0, "each tool its own");
+    s.set_brush_pressure(f32::NAN);
+    assert_eq!(s.brush_pressure(), 1.0);
+}
+
 /// A smudge's tapers are its brush's, as paint's are: with the finger's newer end taper long (0.5,
 /// thinning by 0.6 and fading by 0.5) what it drags out thins and fades over its last 16 pixels as
 /// a paint stroke's end does there (within 2 pixels across at each column), where with none it
@@ -12351,6 +12391,50 @@ fn with_frame(still: [bool; 4], k: usize) -> [bool; 4] {
 /// The dots each place of [`four_frames`] shows, place after place.
 type PlacesDots = Vec<[bool; 4]>;
 
+#[test]
+fn a_gif_keeps_the_pixels_its_alpha_threshold_lets_through() {
+    use crate::animation::gif_alpha_cut;
+    // half at 0.5 (a GIF's own cut), any coverage at 0, only whole at 1
+    assert_eq!(gif_alpha_cut(0.5), 128);
+    assert_eq!(gif_alpha_cut(0.0), 1);
+    assert_eq!(gif_alpha_cut(1.0), 255);
+    assert_eq!(gif_alpha_cut(-3.0), 1);
+    assert_eq!(gif_alpha_cut(f32::NAN), 128);
+    let Some(s) = four_frames(false, false) else { return };
+    // each frame's dot 40% opaque on a transparent background
+    for id in s.animation_frames() {
+        assert!(s.set_layer_opacity(id, 0.4, true));
+    }
+    let dir = std::env::temp_dir().join(format!("procraft-gif-cut-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    // whether each frame's dot is kept whole (else left clear), as the GIF reads back
+    let kept = |name: &str| {
+        let mut dots = Vec::new();
+        procraft_engine::gif::frames(&std::fs::read(dir.join(name)).unwrap(), |rgba, _| {
+            let (x, y) = FRAME_DOTS[dots.len() % 4];
+            dots.push(rgba[((y * 120 + x) * 4 + 3) as usize] == 255);
+            true
+        });
+        dots
+    };
+    for per_frame in [true, false] {
+        s.export_gif_threshold(path("low.gif"), 0, 15.0, false, per_frame, true, 0.25).unwrap();
+        assert_eq!(kept("low.gif"), vec![true; 4], "40% passes a 25% threshold");
+        s.export_gif_threshold(path("high.gif"), 0, 15.0, false, per_frame, true, 0.75).unwrap();
+        assert_eq!(kept("high.gif"), vec![false; 4], "40% doesn't pass a 75% threshold");
+    }
+    // at half, the file the plain export writes, byte for byte
+    s.export_gif_threshold(path("half.gif"), 0, 15.0, true, false, true, 0.5).unwrap();
+    s.export_gif(path("plain.gif"), 0, 15.0, true, false, true).unwrap();
+    assert_eq!(std::fs::read(dir.join("half.gif")).unwrap(), std::fs::read(dir.join("plain.gif")).unwrap());
+    // with the background in, the threshold changes nothing: every pixel is whole
+    s.export_gif_threshold(path("back.gif"), 0, 15.0, false, false, false, 0.75).unwrap();
+    s.export_gif(path("back-plain.gif"), 0, 15.0, false, false, false).unwrap();
+    assert_eq!(std::fs::read(dir.join("back.gif")).unwrap(), std::fs::read(dir.join("back-plain.gif")).unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Plays `s` through on the canvas (as the apps do), and writes it as a GIF and an animated PNG:
 /// the dots each place shows, from the canvas, the frames, the GIF and the PNG's frame count.
 fn played_dots(s: &CanvasSession, name: &str) -> (PlacesDots, PlacesDots, PlacesDots, u32) {
@@ -17721,6 +17805,144 @@ fn the_clone_source_starts_in_the_middle_is_dragged_and_follows_the_brush() {
     assert_eq!(s.adjustment_shown().clone_puck, None);
 }
 
+/// A brush whose file keeps the phone's Pressure slider starts it there for each tool (full where
+/// it keeps none), and a Pressure moved goes out with the brush shared.
+#[test]
+fn a_brushs_own_pressure_starts_its_slider_and_goes_out_with_it() {
+    let mut brush = procraft_engine::brush::Brush::round_pen();
+    assert_eq!(crate::starting_sliders_of(&brush, ToolKind::Paint).pressure, 1.0);
+    brush.pressures = [Some(0.75), None, Some(0.5)];
+    let starts =
+        [ToolKind::Paint, ToolKind::Smudge, ToolKind::Erase].map(|t| crate::starting_sliders_of(&brush, t).pressure);
+    assert_eq!(starts, [0.75, 1.0, 0.5]);
+    let Some(s) = session(64, 64) else { return };
+    let mut st = s.shared.lock();
+    let (set, index) = (0, 0);
+    let plain = st.library[set].brushes[index].clone();
+    // not moved: none kept (full); moved, kept for that tool
+    assert_eq!(st.with_sliders(&plain, set, index).pressures, plain.pressures);
+    st.sliders.insert((ToolKind::Paint, set, index), crate::Sliders { pressure: 0.4, ..crate::DEFAULT_SLIDERS });
+    assert_eq!(st.with_sliders(&plain, set, index).pressures[0], Some(0.4));
+}
+
+/// Clone's source held on, still, for 1.3 s locks where the app asks for it (the phone's), and
+/// only there: by default (the tablet's, which shows no lock) a hold of any length leaves it free,
+/// the source staying where it was.
+#[test]
+fn the_clone_source_held_on_locks_only_where_the_app_asks_for_it() {
+    use crate::adjust_menu::Adjustment;
+    let Some(s) = session(200, 200) else { return };
+    let locked = || s.adjustment_shown().clone_locked;
+    let puck = || s.adjustment_shown().clone_puck.unwrap_or_default();
+    s.stroke_begin(PointerKind::Finger, vec![sample(60.0, 100.0, 0.0)]);
+    s.stroke_end(vec![]);
+    assert!(s.adjustment_start(Adjustment::Clone));
+    let at = puck();
+    // the default: held on for 1.3 s, 2 s, 5 s, still free, and not moved
+    s.touch_down(1, PointerKind::Finger, vec![sample(102.0, 100.0, 1000.0)]);
+    for tick in [2300.0, 3000.0, 6000.0] {
+        s.touch_tick(tick);
+        assert!(!locked(), "locked at {tick} ms by default");
+    }
+    s.touch_up(1, vec![sample(102.0, 100.0, 6100.0)]);
+    assert!(!locked());
+    assert_eq!(puck(), at);
+    // asked for: a second free, 1.3 s locked
+    s.set_clone_hold_lock(true);
+    s.touch_down(1, PointerKind::Finger, vec![sample(102.0, 100.0, 7000.0)]);
+    s.touch_tick(8000.0);
+    assert!(!locked());
+    s.touch_tick(8300.0);
+    assert!(locked());
+    s.touch_up(1, vec![sample(102.0, 100.0, 8400.0)]);
+    assert!(locked());
+    // turned off again, a hold no longer lets it go
+    s.set_clone_hold_lock(false);
+    s.touch_down(1, PointerKind::Finger, vec![sample(102.0, 100.0, 9000.0)]);
+    s.touch_tick(11000.0);
+    s.touch_up(1, vec![sample(102.0, 100.0, 11100.0)]);
+    assert!(locked());
+    assert!(!s.adjustment_clone_lock(false));
+    assert!(!locked());
+}
+
+/// Clone's source held on, still, for 1.3 s locks (held again, it lets go) where the app asks for
+/// it: locked, each stroke copies from where it was locked, the source staying put; free, a stroke
+/// keeps the last distance. A drag doesn't lock it, and a locked source dragged stays locked where put.
+#[test]
+fn the_clone_source_held_on_locks_so_each_stroke_copies_from_there() {
+    use crate::adjust_menu::Adjustment;
+    let Some(s) = session(200, 200) else { return };
+    s.set_clone_hold_lock(true);
+    let near = |x: f32, y: f32| {
+        let p = s.adjustment_shown().clone_puck.unwrap_or_default();
+        assert!(p.len() == 2 && (p[0] - x).abs() < 0.01 && (p[1] - y).abs() < 0.01, "{p:?} not ({x}, {y})");
+    };
+    let locked = || s.adjustment_shown().clone_locked;
+    // where the stroke under way copies from at its start (canvas pixels)
+    let source = |x: f32, y: f32| {
+        let o = s.shared.lock().clone_source;
+        assert!(o.is_some_and(|o| (o.x - x).abs() < 0.01 && (o.y - y).abs() < 0.01), "{o:?} not ({x}, {y})");
+    };
+    // a stroke: down, checked as it starts, along, and up
+    let stroke = |from: (f32, f32), to: (f32, f32), at: f64, starts: &dyn Fn()| {
+        s.touch_down(1, PointerKind::Finger, vec![sample(from.0, from.1, at)]);
+        starts();
+        s.touch_move(1, vec![sample((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0, at + 20.0)]);
+        s.touch_move(1, vec![sample(to.0, to.1, at + 40.0)]);
+        s.touch_up(1, vec![sample(to.0, to.1, at + 50.0)]);
+    };
+    s.stroke_begin(PointerKind::Finger, vec![sample(60.0, 100.0, 0.0)]);
+    s.stroke_end(vec![]);
+    assert!(s.adjustment_start(Adjustment::Clone));
+    near(100.0, 100.0);
+    assert!(!locked());
+    // held a second: still free; 1.3 s: locked, where it was
+    s.touch_down(1, PointerKind::Finger, vec![sample(102.0, 100.0, 1000.0)]);
+    s.touch_tick(2000.0);
+    assert!(!locked());
+    s.touch_tick(2300.0);
+    assert!(locked());
+    s.touch_up(1, vec![sample(102.0, 100.0, 2400.0)]);
+    near(100.0, 100.0);
+    // a stroke copies from the lock, the source staying put
+    stroke((180.0, 180.0), (140.0, 190.0), 3000.0, &|| source(100.0, 100.0));
+    near(100.0, 100.0);
+    // the next, wherever it starts, from the lock again
+    stroke((20.0, 190.0), (60.0, 180.0), 4000.0, &|| source(100.0, 100.0));
+    near(100.0, 100.0);
+    // held again: free, a stroke copying from where the source is and it following the brush
+    s.touch_down(1, PointerKind::Finger, vec![sample(100.0, 100.0, 5000.0)]);
+    s.touch_tick(6400.0);
+    s.touch_up(1, vec![sample(100.0, 100.0, 6500.0)]);
+    assert!(!locked());
+    stroke((180.0, 180.0), (140.0, 190.0), 7000.0, &|| source(100.0, 100.0));
+    near(60.0, 110.0);
+    // and the next keeps that distance
+    stroke((190.0, 120.0), (150.0, 140.0), 7500.0, &|| ());
+    near(70.0, 60.0);
+    s.undo();
+    near(60.0, 110.0);
+    // a drag, held as long, doesn't lock it
+    s.touch_down(1, PointerKind::Finger, vec![sample(60.0, 110.0, 8000.0)]);
+    s.touch_move(1, vec![sample(120.0, 80.0, 8100.0)]);
+    s.touch_tick(9500.0);
+    s.touch_up(1, vec![sample(120.0, 80.0, 9600.0)]);
+    assert!(!locked());
+    near(120.0, 80.0);
+    // locked, then dragged: locked where it is put
+    assert!(s.adjustment_clone_lock(true));
+    s.touch_down(1, PointerKind::Finger, vec![sample(120.0, 80.0, 10000.0)]);
+    s.touch_move(1, vec![sample(60.0, 60.0, 10100.0)]);
+    s.touch_up(1, vec![sample(60.0, 60.0, 10200.0)]);
+    assert!(locked());
+    stroke((160.0, 160.0), (120.0, 170.0), 11000.0, &|| source(60.0, 60.0));
+    near(60.0, 60.0);
+    // closing Clone lets it go
+    assert!(s.adjustment_end(true));
+    assert!(!locked());
+}
+
 /// Text as the tests draw it: Inter, black, at the canvas's top left.
 fn text_info(text: &str) -> crate::TextInfo {
     crate::TextInfo {
@@ -17819,6 +18041,43 @@ fn text_drawn_into_its_layer_a_part_at_a_time_is_as_drawn_whole() {
 }
 
 #[test]
+fn text_of_many_lines_at_the_widest_leading_keeps_a_box_its_lines_allow_and_draws_within_the_canvas() {
+    use procraft_engine::document::{TEXT_OFFSET_MOST_PX, text_offset_most};
+    crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+    let lines = 400usize;
+    let words: String = (0..lines).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    // a 1-point size (1.83 pixels at 132 dpi) with leading asked far past the most: kept to it
+    let size = 132.0f32 / 72.0;
+    let info = crate::TextInfo { size, leading: 1e6, x: 10.0, y: 10.0, ..text_info(&words) };
+    let started = std::time::Instant::now();
+    let b = crate::text_box(info.clone());
+    let kept_leading = text_offset_most(size) * size;
+    assert!((kept_leading - TEXT_OFFSET_MOST_PX).abs() < 0.01);
+    // each line's pitch is the leading and a line's height: the box no taller than that allows
+    let line = size * 2.0;
+    let most = lines as f32 * (kept_leading + line);
+    let least = (lines - 1) as f32 * kept_leading;
+    assert!(b[3].is_finite() && b[3] >= least && b[3] <= most, "box {b:?}: {least}..{most}");
+    // drawn on a canvas, nothing past it is made: only its own pixels come back
+    let Some(s) = session(64, 64) else { return };
+    let id = s.text_begin(None, info.clone()).unwrap();
+    assert!(s.set_text(info.clone()).is_some());
+    assert!(s.draw_text_into_layer());
+    s.text_end(true);
+    let kept = s.layer_text(id).unwrap();
+    assert!((kept.leading * kept.size - TEXT_OFFSET_MOST_PX).abs() < 0.05, "{kept:?}");
+    // all of it chosen: a picture no bigger than the most, or none
+    if let Some(p) = crate::draw_chosen_text(info.clone(), 0, words.chars().count() as u32, 0xFF00_76FD) {
+        assert!(u64::from(p.width) * u64::from(p.height) <= 4096 * 4096);
+    }
+    // raised and spaced at their widest too, still measured
+    let wide = crate::TextInfo { kerning: -1e9, tracking: 1e9, baseline: f32::MAX, ..info };
+    let b = crate::text_box(wide);
+    assert!(b.iter().all(|v| v.is_finite()) && b[2] >= 0.0 && b[3] >= 0.0, "{b:?}");
+    assert!(started.elapsed().as_secs() < 20, "laid out in {:?}", started.elapsed());
+}
+
+#[test]
 fn every_letter_drawn_falls_within_where_the_text_reaches() {
     crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
     crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Bold.ttf").to_vec());
@@ -17840,6 +18099,21 @@ lines gj"
             ..base.clone()
         });
         cases.push(crate::TextInfo { baseline: v, ..base.clone() });
+    }
+    // the phone's wider spacing (to ±500%) and offsets (to ±500 pixels): ink still within reach
+    for v in [-5.0f32, 3.0, 5.0] {
+        cases.push(crate::TextInfo { kerning: v, size: 20.0, x: 300.0, ..base.clone() });
+        cases.push(crate::TextInfo { tracking: v, size: 20.0, x: 300.0, text: "Wavy gj".to_owned(), ..base.clone() });
+        cases.push(crate::TextInfo {
+            leading: v,
+            size: 30.0,
+            y: 340.0,
+            text: "Two
+lines gj"
+                .to_owned(),
+            ..base.clone()
+        });
+        cases.push(crate::TextInfo { baseline: v, size: 30.0, y: 340.0, ..base.clone() });
     }
     cases.push(crate::TextInfo { underline: true, outline: true, ..base.clone() });
     cases.push(crate::TextInfo { vertical: true, text: "Tall gj".to_owned(), ..base.clone() });
@@ -18099,6 +18373,83 @@ there"
     // across both lines: as tall as two
     let both = crate::draw_chosen_text(plain, 0, 11, 0xFF0076FD).expect("both lines");
     assert!(both.height as f32 > (first[2] - first[1]) * 1.5, "{} {first:?}", both.height);
+}
+
+/// How wide the ring round a chosen "O" shows between its left stem and its counter (the narrowest,
+/// in pixels), and the stem there, drawn by `draw` at `size` canvas px.
+fn chosen_ring_inside(
+    draw: fn(crate::TextInfo, u32, u32, u32) -> Option<crate::TextPicture>,
+    size: f32,
+) -> (usize, usize) {
+    let regular = include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf");
+    crate::add_text_font(regular.to_vec());
+    let info = crate::TextInfo { size, ..text_info("O") };
+    let p = draw(info, 0, 1, 0xFF00_76FD).expect("the O chosen");
+    let (w, h) = (p.width as usize, p.height as usize);
+    // a pixel: 0 empty, 1 ring (blue showing), 2 letter (black over it)
+    let kind = |x: usize, y: usize| {
+        let q = &p.rgba[(y * w + x) * 4..(y * w + x) * 4 + 4];
+        if q[3] < 128 {
+            0
+        } else if q[2] >= 128 {
+            1
+        } else {
+            2
+        }
+    };
+    // the narrowest ring between the left stem and the counter (level with the O's middle), and
+    // the stem there
+    let mut best: Option<(usize, usize)> = None;
+    for y in 0..h {
+        let row: Vec<u8> = (0..w).map(|x| kind(x, y)).collect();
+        let Some(stem_at) = row.iter().position(|&k| k == 2) else { continue };
+        let stem = row[stem_at..].iter().take_while(|&&k| k == 2).count();
+        let after = stem_at + stem;
+        let ring = row[after..].iter().take_while(|&&k| k == 1).count();
+        // the counter's empty middle after it, and a stem again on the right
+        let empty = row[after + ring..].iter().take_while(|&&k| k == 0).count();
+        if ring == 0 || empty < 2 || !row[after + ring + empty..].contains(&2) {
+            continue;
+        }
+        if best.is_none_or(|(r, _)| ring < r) {
+            best = Some((ring, stem));
+        }
+    }
+    best.expect("a row across the counter")
+}
+
+/// The phone app's ring round chosen letters as measured: 0.05 em outside the letter (50 px round a
+/// 1000 px "O"), and never under about 6.5 canvas px (a 44 px "O", 24 pt at 132 dpi, rings ~6.5 px,
+/// not 2): measured inside the O's counter, beside its left stem.
+#[test]
+fn the_phones_chosen_letters_are_ringed_a_twentieth_of_their_size_and_at_least_six_and_a_half_pixels() {
+    let (big, stem) = chosen_ring_inside(crate::draw_chosen_text_phone, 1000.0);
+    assert!((big as f32 - 50.0).abs() <= 2.0, "{big} px round a 1000 px O (stem {stem})");
+    let (small, _) = chosen_ring_inside(crate::draw_chosen_text_phone, 44.4);
+    assert!((small as f32 - 6.5).abs() <= 1.0, "{small} px round a 44 px O");
+    let (mid, _) = chosen_ring_inside(crate::draw_chosen_text_phone, 172.5);
+    assert!((mid as f32 - 8.6).abs() <= 1.0, "{mid} px round a 172 px O");
+}
+
+/// The tablet keeps its own ring, apart from the phone's: a stroke 0.08 of the text's size (at
+/// least a pixel), so 0.04 em shows outside the letter (40 px round a 1000 px "O", about 2 round a
+/// 44 px one).
+#[test]
+fn the_tablets_chosen_letters_keep_a_ring_stroked_at_eight_hundredths_of_their_size() {
+    use crate::text_draw::{ChosenRing, chosen_ring_stroke};
+    // each app's rule, exactly
+    assert_eq!(chosen_ring_stroke(1000.0, ChosenRing::Tablet), 80.0);
+    assert_eq!(chosen_ring_stroke(44.0, ChosenRing::Tablet), 3.52);
+    assert_eq!(chosen_ring_stroke(5.0, ChosenRing::Tablet), 1.0);
+    assert_eq!(chosen_ring_stroke(1000.0, ChosenRing::Phone), 100.0);
+    assert_eq!(chosen_ring_stroke(172.5, ChosenRing::Phone), 17.25);
+    assert_eq!(chosen_ring_stroke(44.0, ChosenRing::Phone), 13.0);
+    assert_eq!(chosen_ring_stroke(5.0, ChosenRing::Phone), 13.0);
+    // and as drawn: the tablet's call rings as before, not as the phone's
+    let (big, stem) = chosen_ring_inside(crate::draw_chosen_text, 1000.0);
+    assert!((big as f32 - 40.0).abs() <= 2.0, "{big} px round a 1000 px O (stem {stem})");
+    let (small, _) = chosen_ring_inside(crate::draw_chosen_text, 44.4);
+    assert!((small as f32 - 1.8).abs() <= 1.0, "{small} px round a 44 px O");
 }
 
 #[test]

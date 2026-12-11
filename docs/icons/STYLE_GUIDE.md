@@ -263,3 +263,13 @@ Hard Light a spotlight, Vivid Light a bolt, Linear Light a torch, Pin Light a th
 four squares; Subtract a minus, Divide a division sign; Hue the colour wheel, Saturation a drop
 filled halfway, Color three overlapping circles, Luminosity a disc half solid on the slant; Behind
 a solid sheet behind an outline; Height an arrow standing on a base, Linear Height a ramp.
+
+## ProCraft Pocket
+
+Pocket's own glyphs, where the phone's slot measures a shape the app's icon doesn't fill
+(`POCKET_ICONS` in `tools/icons/draw_icons.py`, masters in `pocket/assets/icons/`, drawn into
+`PocketGlyphs`):
+
+| Control | Idea |
+|---|---|
+| Erase (the canvas cluster) | a block eraser on a slope up to the right, its bare tip parted off by a knockout and worn flat where it meets the paper |

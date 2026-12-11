@@ -264,6 +264,10 @@ impl State {
         if !(self.adjusting && self.pencil && self.cloning) {
             return;
         }
+        // a locked source goes back to where it was locked
+        if let Some(lock) = self.adjust.puck_lock() {
+            self.adjust.lock_back(lock);
+        }
         let (current, shown) = (self.doc.current(), self.shown_filter());
         if let Some(canvas) = self.canvas.as_mut() {
             canvas.name_next_step(crate::FILTER_STROKE);

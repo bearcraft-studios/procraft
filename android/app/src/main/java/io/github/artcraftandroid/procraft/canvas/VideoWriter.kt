@@ -57,12 +57,13 @@ object VideoWriter {
      * thousandth, each frame's time exact), as an MP4 at [out] encoded with [mime]. [frame] fills a
      * frame's ARGB pixels (rows top to bottom) and says whether it has one. Each encoder that takes
      * the size is tried in the system's order (a tablet's own may refuse a size its software one
-     * takes); false if none makes it.
+     * takes); false if none makes it. With [bt709] its colours are BT.709's and the file says so
+     * (primaries, transfer and matrix, video range); else BT.601's, untagged.
      */
     fun write(
         out: File, width: Int, height: Int, fps: Float, count: Int, mime: String = MediaFormat.MIMETYPE_VIDEO_AVC,
-        bitsPerPixel: Int = BITS_PER_PIXEL, frame: (Int, IntArray) -> Boolean,
-    ): Boolean = make(out, width, height, fps, count, mime, bitsPerPixel, check = false, frame = frame) != Made.NONE
+        bitsPerPixel: Int = BITS_PER_PIXEL, bt709: Boolean = false, frame: (Int, IntArray) -> Boolean,
+    ): Boolean = make(out, width, height, fps, count, mime, bitsPerPixel, check = false, bt709 = bt709, frame = frame) != Made.NONE
 
     /** What [make] made: nothing, a video read back right, or one that couldn't be (or wasn't asked to be). */
     enum class Made { NONE, CHECKED, UNCHECKED }
@@ -75,14 +76,14 @@ object VideoWriter {
      */
     fun make(
         out: File, width: Int, height: Int, fps: Float, count: Int, mime: String = MediaFormat.MIMETYPE_VIDEO_AVC,
-        bitsPerPixel: Int = BITS_PER_PIXEL, check: Boolean, only: String? = null, frame: (Int, IntArray) -> Boolean,
+        bitsPerPixel: Int = BITS_PER_PIXEL, check: Boolean, only: String? = null, bt709: Boolean = false, frame: (Int, IntArray) -> Boolean,
     ): Made {
         var first: File? = null
         val takers = encoders(mime, width, height).filter { only == null || it.name == only }
         if (takers.isEmpty()) AppLog.w("ProCraft", "no $mime encoder here takes a ${width}x$height video (${sizesTaken(mime)})")
         for (info in takers) {
             val looks = if (check) ArrayList<ByteArray>(count) else null
-            if (!writeWith(info, out, width, height, fps, count, mime, bitsPerPixel, frame, looks)) {
+            if (!writeWith(info, out, width, height, fps, count, mime, bitsPerPixel, frame, looks, bt709)) {
                 out.delete()
                 continue
             }
@@ -129,7 +130,7 @@ object VideoWriter {
      */
     private fun writeWith(
         info: MediaCodecInfo, out: File, width: Int, height: Int, fps: Float, count: Int, mime: String, bitsPerPixel: Int,
-        frame: (Int, IntArray) -> Boolean, looks: MutableList<ByteArray>?,
+        frame: (Int, IntArray) -> Boolean, looks: MutableList<ByteArray>?, bt709: Boolean = false,
     ): Boolean {
         val listed = runCatching { info.getCapabilitiesForType(mime).colorFormats }.getOrNull() ?: IntArray(0)
         val input = Yuv.inputFormat(listed) ?: Yuv.FLEXIBLE
@@ -140,6 +141,11 @@ object VideoWriter {
             // the frames' times say how long each shows
             setInteger(MediaFormat.KEY_FRAME_RATE, fps.roundToInt().coerceAtLeast(1))
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if (bt709) {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            }
         }
         // each way it can fail said in the log, with the encoder, the size and the step it got to
         val what = "${info.name}'s ${width}x$height $mime video"
@@ -229,7 +235,7 @@ object VideoWriter {
                     val laid = if (f.containsKey(MediaFormat.KEY_COLOR_FORMAT)) f.getInteger(MediaFormat.KEY_COLOR_FORMAT) else input
                     Yuv.planesIn(buffer, laid, width, height, int(MediaFormat.KEY_STRIDE), int(MediaFormat.KEY_SLICE_HEIGHT))
                 } ?: return false.also { AppLog.w("ProCraft", "$what: it lays its input out as this can't write ($input)") }
-                Yuv.write(pixels, width, height, picture)
+                Yuv.write(pixels, width, height, picture, bt709)
                 codec.queueInputBuffer(index, 0, size, frameTime(n, fps), 0)
                 n++
                 drain(false)

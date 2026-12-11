@@ -991,6 +991,8 @@ fn unreadable_said(count: usize, folder: &Path) -> String {
 #[derive(uniffi::Object)]
 pub struct ArtworkStore {
     root: PathBuf,
+    /// A stack emptied stays, as the phone app keeps it ("0 artworks"); otherwise it goes.
+    keep_empty: bool,
 }
 
 /// The gallery's folder an artwork saved in `dir` is in: the folder it is in, or that folder's if
@@ -1004,7 +1006,11 @@ impl ArtworkStore {
     /// The artworks kept in `root`, read as they are (nothing swept up: for reading and adding to
     /// a gallery the app has open already).
     pub(crate) fn reading(root: PathBuf) -> ArtworkStore {
-        ArtworkStore { root }
+        ArtworkStore { root, keep_empty: false }
+    }
+
+    fn opened(root: String, keep_empty: bool) -> Arc<ArtworkStore> {
+        Arc::new(ArtworkStore { keep_empty, ..Self::opened_at(PathBuf::from(root), SystemTime::now()) })
     }
 
     /// The artworks kept in `root` (see [`ArtworkStore::open`]), opened at `now`: a test's own time.
@@ -1012,7 +1018,7 @@ impl ArtworkStore {
         let _ = fs::create_dir_all(&root);
         sweep_imports(&root, now);
         sweep_unsaved(&root, now);
-        ArtworkStore { root }
+        ArtworkStore { root, keep_empty: false }
     }
 
     fn at(&self, folder: Option<String>) -> PathBuf {
@@ -1036,7 +1042,7 @@ impl ArtworkStore {
                 GalleryEntry::Stack { .. } => None,
             })
             .collect();
-        if artworks.is_empty() {
+        if artworks.is_empty() && !self.keep_empty {
             // an empty stack goes away; not one holding an artwork being made (its folder would come
             // back without the stack's name file, hidden) or one that can't be read (recovery's)
             let _keeping = keeping();
@@ -1167,7 +1173,14 @@ impl ArtworkStore {
     /// that is no artwork is taken away: imports cut short, and new canvases never saved.
     #[uniffi::constructor]
     pub fn open(root: String) -> Arc<ArtworkStore> {
-        Arc::new(Self::opened_at(PathBuf::from(root), SystemTime::now()))
+        Self::opened(root, false)
+    }
+
+    /// As `open`, but a stack emptied (its artworks deleted or moved out) stays in the gallery,
+    /// showing none, until it is deleted itself: the phone app's gallery.
+    #[uniffi::constructor]
+    pub fn open_keeping_empty_stacks(root: String) -> Arc<ArtworkStore> {
+        Self::opened(root, true)
     }
 
     /// The artworks kept in `root`, read as they are: nothing swept up, as [`ArtworkStore::open`]
@@ -1183,7 +1196,7 @@ impl ArtworkStore {
     }
 
     /// What is in `folder` (a stack's, or none for the gallery) in its order; empty stacks go
-    /// away.
+    /// away (unless the store keeps them: `open_keeping_empty_stacks`).
     pub fn list(&self, folder: Option<String>) -> Vec<GalleryEntry> {
         self.entries(&self.at(folder))
     }
@@ -1777,6 +1790,40 @@ mod tests {
             .collect();
         entries.sort();
         entries
+    }
+
+    #[test]
+    fn a_phone_gallery_keeps_a_stack_emptied_and_takes_artworks_into_it_again() {
+        let root = std::env::temp_dir().join(format!("procraft-keep-{}-{}", std::process::id(), fresh_name()));
+        let store = ArtworkStore::open_keeping_empty_stacks(root.to_string_lossy().into_owned());
+        let stack = store.stack(vec![artwork(&store, "A", None), artwork(&store, "B", None)]);
+        artwork(&store, "C", None);
+        for e in store.list(Some(stack.clone())) {
+            store.delete(e.dir().to_owned());
+        }
+        // still there, showing none; its own list empty
+        let mut names = shown(&store, None);
+        names.sort();
+        assert_eq!(names, ["C", "Stack[]"]);
+        assert!(store.list(Some(stack.clone())).is_empty());
+        assert!(Path::new(&stack).join(STACK_FILE).is_file());
+        // a new artwork made in it goes in, and one moved in from the gallery
+        artwork(&store, "D", Some(stack.clone()));
+        let c =
+            store.list(None).into_iter().find(|e| matches!(e, GalleryEntry::Artwork { .. })).unwrap().dir().to_owned();
+        store.move_entry(c, 0, Some(stack.clone()));
+        assert_eq!(shown(&store, None), ["Stack[C,D]"]);
+        // deleted itself, it goes
+        store.delete(stack);
+        assert!(store.list(None).is_empty());
+        // the tablet's gallery (open) takes an emptied stack away, as before
+        let tablet = ArtworkStore::open(root.join("tablet").to_string_lossy().into_owned());
+        let gone = tablet.stack(vec![artwork(&tablet, "E", None)]);
+        let inside = tablet.list(Some(gone.clone()))[0].dir().to_owned();
+        tablet.delete(inside);
+        assert!(tablet.list(None).is_empty());
+        assert!(!Path::new(&gone).exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

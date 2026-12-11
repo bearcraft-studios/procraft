@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -195,7 +194,7 @@ fun CardBar(title: String, k: CardColors, f: CardFrame, onTall: (Boolean) -> Uni
  */
 @Composable
 fun ToolCard(k: CardColors, f: CardFrame, onTall: (Boolean) -> Unit, header: @Composable BoxScope.() -> Unit, content: @Composable BoxScope.() -> Unit) {
-    val shape = RoundedCornerShape(CardSize.Corner)
+    val shape = SmoothCornerShape(CardSize.Corner)
     Box(Modifier.offset(f.x, f.y).size(f.width, f.height).shadow(12.dp, shape).clip(shape).background(k.card).pointerInput(Unit) { detectTapGestures { } }) {
         Grab(k, f.width, CardSize.HeadTop, CardSize.GrabberWidth, CardSize.GrabberHeight, Modifier.cardGrab(onTall))
         Box(Modifier.offset(y = CardSize.HeadTop).fillMaxWidth().height(CardSize.HeadButton), content = header)

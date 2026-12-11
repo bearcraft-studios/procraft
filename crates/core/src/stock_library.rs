@@ -43,6 +43,9 @@ pub(crate) struct StockBrush {
     pub(crate) metallic: Option<StandIn>,
     pub(crate) roughness: Option<StandIn>,
     pub(crate) sliders: [Option<[f32; 2]>; 3],
+    /// Where its Pressure slider starts for painting, smudging and erasing, where the phone's
+    /// files set one (see [`procraft_engine::brush::Brush::pressures`]).
+    pub(crate) pressures: [Option<f32>; 3],
     pub(crate) second: Option<&'static StockBrush>,
 }
 
@@ -80,6 +83,7 @@ impl StockBrush {
             metallic: look(self.metallic),
             roughness: look(self.roughness),
             sliders: self.sliders,
+            pressures: self.pressures,
             notches: Notches::default(),
             thumbnail: None,
             author_picture: None,
@@ -150,6 +154,27 @@ mod tests {
             brushes.dedup();
             assert_eq!(brushes.len(), set.brushes.len(), "{}", set.name);
         }
+    }
+
+    /// The phone's files of two Gouache brushes start their Pressure slider at three quarters for
+    /// painting, smudging and erasing; no other stock brush sets one (it starts full).
+    #[test]
+    fn the_phones_two_gouache_brushes_start_their_pressure_at_three_quarters_and_no_others_set_one() {
+        let sets = shipped();
+        let gouache = sets[LEGACY_SETS..].iter().find(|s| s.name == "Gouache").unwrap();
+        for name in ["Bittern", "Lorelei"] {
+            let brush = gouache.brushes.iter().find(|b| b.name == name).unwrap();
+            assert_eq!(brush.pressures, [Some(0.75); 3], "{name}");
+            for tool in [crate::ToolKind::Paint, crate::ToolKind::Smudge, crate::ToolKind::Erase] {
+                assert_eq!(crate::starting_sliders_of(brush, tool).pressure, 0.75, "{name} {tool:?}");
+            }
+        }
+        let pressed = sets[LEGACY_SETS..]
+            .iter()
+            .flat_map(|s| &s.brushes)
+            .filter(|b| b.pressures.iter().any(Option::is_some))
+            .count();
+        assert_eq!(pressed, 2);
     }
 
     #[test]
@@ -388,9 +413,10 @@ mod tests {
         let curves: Vec<String> =
             file.pressure_curves.iter().map(|(k, p)| format!("(C::{k:?}, {})", points(p))).collect();
         let slider = |s: &Option<[f32; 2]>| s.map_or("None".to_owned(), |[a, b]| format!("Some([{a:?}, {b:?}])"));
+        let pressure = |p: &Option<f32>| p.map_or("None".to_owned(), |p| format!("Some({p:?})"));
         let [shape, grain, metallic, roughness] = looks;
         format!(
-            "B {{ name: {:?},\n    settings: &[{}], unset: &[{}],\n    max_size: {:?}, min_size: {}, shape_angle: {:?},\n    pressure_curve: {}, size_curve: {}, opacity_curve: {},\n    curves: &[{}],\n    shape: {}, grain: {},\n    metallic: {}, roughness: {},\n    sliders: [{}], second: {} }}",
+            "B {{ name: {:?},\n    settings: &[{}], unset: &[{}],\n    max_size: {:?}, min_size: {}, shape_angle: {:?},\n    pressure_curve: {}, size_curve: {}, opacity_curve: {},\n    curves: &[{}],\n    shape: {}, grain: {},\n    metallic: {}, roughness: {},\n    sliders: [{}], pressures: [{}], second: {} }}",
             file.name,
             settings.join(", "),
             unset.join(", "),
@@ -406,6 +432,7 @@ mod tests {
             look(metallic),
             look(roughness),
             file.sliders.iter().map(slider).collect::<Vec<_>>().join(", "),
+            file.pressures.iter().map(pressure).collect::<Vec<_>>().join(", "),
             second.map_or("None".to_owned(), |s| format!("Some(&{s})")),
         )
     }
@@ -414,13 +441,15 @@ mod tests {
     /// library, one in it for each set, holding its brush files) and a table of what to call them
     /// (`STOCK_NAMES`, tab-separated: kind, library, set, the brush's name in its file and ours, a
     /// row for each library, set and brush in the order they go in). Each brush is its own variant
-    /// (see [`variant`]), its images our stand-ins. `cargo test -p procraft-core --lib
-    /// write_stock_brushes -- --ignored`.
+    /// (see [`variant`]), its images our stand-ins. With `STOCK_PHONE_SETS` (the phone's folder of
+    /// the same sets), each brush takes where its Pressure slider starts from the phone's file of it,
+    /// and nothing else. `cargo test -p procraft-core --lib write_stock_brushes -- --ignored`.
     #[test]
     #[ignore]
     fn write_stock_brushes() {
         let (Ok(from), Ok(table)) = (std::env::var("STOCK_SETS"), std::env::var("STOCK_NAMES")) else { return };
         let from = std::path::PathBuf::from(from);
+        let phone = std::env::var("STOCK_PHONE_SETS").ok().map(std::path::PathBuf::from);
         let table = std::fs::read_to_string(table).unwrap();
         // each set's name and its brushes: the brush, its stand-ins, and its second's
         type Looks = [Option<StandIn>; 4];
@@ -433,6 +462,8 @@ mod tests {
         // a brush file read, and the images it carries by their names
         type Read = (BrushFile, Vec<(String, Vec<u8>)>);
         let mut folder: Option<(std::path::PathBuf, Vec<Read>)> = None;
+        // the phone's files of the set, by the name their files give them
+        let mut phone_folder: Vec<BrushFile> = Vec::new();
         for row in table.lines().skip(1) {
             let cols: Vec<&str> = row.split('\t').collect();
             let [kind, library, set, original, ours] = cols[..] else { panic!("row {row:?}") };
@@ -456,6 +487,14 @@ mod tests {
                         files.push((procraft_engine::brushfile::read(&bytes).unwrap(), carried));
                     }
                     folder = Some((dir, files));
+                    phone_folder = phone.as_ref().map_or_else(Vec::new, |phone| {
+                        std::fs::read_dir(phone.join(library).join(set))
+                            .unwrap()
+                            .map(|entry| entry.unwrap().path())
+                            .filter(|path| path.extension().is_some_and(|e| e == "brush"))
+                            .map(|path| procraft_engine::brushfile::read(&std::fs::read(path).unwrap()).unwrap())
+                            .collect()
+                    });
                     sets.push((ours.to_owned(), Vec::new()));
                 }
                 "brush" => {
@@ -466,6 +505,14 @@ mod tests {
                     // the stand-ins first, as its file has them (an unknown grain goes by the
                     // file's own preview), then its variant
                     let mut brush = file.clone();
+                    if let Some(on_phone) = phone_folder.iter().find(|f| f.name == original) {
+                        brush.pressures = on_phone.pressures;
+                        if let (Some(second), Some(phone_second)) =
+                            (brush.secondary.as_deref_mut(), on_phone.secondary.as_deref())
+                        {
+                            second.pressures = phone_second.pressures;
+                        }
+                    }
                     let looks = stand_ins(&mut brush, carried);
                     let second_looks = brush.secondary.as_deref_mut().map(|second| stand_ins(second, carried));
                     let moved = variant(brush.clone(), ours, ours);

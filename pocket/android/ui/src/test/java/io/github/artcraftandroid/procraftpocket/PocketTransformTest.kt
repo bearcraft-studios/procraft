@@ -101,4 +101,99 @@ class PocketTransformTest {
         assertNull(boxNodes(TransformKind.FREEFORM, box(corners), listOf(1f, 0f, 0f, 1f), warpCorners))
         assertNull(boxNodes(TransformKind.FREEFORM, box(listOf(0f, 0f, 100f, 0f)), still, warpCorners))
     }
+
+    @Test
+    fun warpsAdvancedMeshTakesSnappingsPlaceAndTethersItsPointsAsMeasured() {
+        // pulled up, the six buttons; a warp has the Advanced Mesh where the others have Snapping
+        assertEquals(listOf("Snapping", "Flip Horizontal", "Flip Vertical", "Rotate 45°", "Fit to Canvas", "Reset"), transformToolNames(false))
+        assertEquals("Advanced Mesh", transformToolNames(true)[0])
+        assertEquals(transformToolNames(false).drop(1), transformToolNames(true).drop(1))
+        // the tethers: 1 wide, a 1-long dot every 3 (canvas-chrome, Warp: "1 pt dots every 3 pt")
+        assertEquals(1f, MeshTetherSize.Width.value, 0f)
+        assertEquals(1f, MeshTetherSize.Dot.value, 0f)
+        assertEquals(3f, MeshTetherSize.Every.value, 0f)
+        // along the four rows (3 each) and down the two sides (3 each), each pair once
+        assertEquals(18, MESH_TETHERS.size)
+        assertEquals(18, MESH_TETHERS.map { (a, b) -> minOf(a, b) to maxOf(a, b) }.toSet().size)
+        val rows = MESH_TETHERS.filter { (a, b) -> a / 4 == b / 4 }
+        assertEquals(12, rows.size)
+        assertTrue(rows.all { (a, b) -> b == a + 1 })
+        val sides = MESH_TETHERS - rows.toSet()
+        assertTrue(sides.all { (a, b) -> b == a + 4 && a % 4 in listOf(0, 3) })
+        // the inner points are tethered along their rows only: each has its two row neighbours
+        for (inner in listOf(5, 6, 9, 10)) assertEquals("$inner", 2, MESH_TETHERS.count { inner in it.toList() })
+        // through the view: the first runs from the top left a third of the way along the top
+        val zoomed = listOf(2f, 0f, 0f, 2f, 10f, 20f)
+        val tethers = meshTethers(mesh, zoomed)
+        assertEquals(18, tethers.size)
+        near("first from", Offset(10f, 20f), tethers[0].first)
+        near("first to", Offset(10f + 200f / 3f, 20f), tethers[0].second)
+        // the right side's last runs down to the bottom right
+        near("right side's foot", Offset(210f, 120f), tethers.last().second)
+        // none without the 16 points or a view
+        assertTrue(meshTethers(mesh.take(30), zoomed).isEmpty())
+        assertTrue(meshTethers(mesh, listOf(1f, 0f)).isEmpty())
+    }
+
+    @Test
+    fun snappingsPageReadsAndSetsAsMeasured() {
+        // at first: distance 3 (shown "3", its thumb near the left), velocity Max at the right
+        assertEquals("3", snapDistanceText(SNAP_DISTANCE_FIRST))
+        assertEquals("Max", snapVelocityText(SNAP_VELOCITY_MOST))
+        assertEquals("4", snapVelocityText(4f))
+        assertEquals(SNAP_DISTANCE_FIRST, snapDistanceAt(snapDistanceFraction(SNAP_DISTANCE_FIRST)), 0f)
+        assertEquals(1f, snapDistanceAt(-1f), 0f)
+        assertEquals(50f, snapDistanceAt(2f), 0f)
+        assertEquals(SNAP_VELOCITY_MOST, snapVelocityAt(1f), 0f)
+        // on the 390-pt phone: the sheet 8 in, its group 15.3 in, the track from 15.4 in to 17.4 from the group's right
+        val k = TransformPageSize
+        val group = 390f - 16f - k.GroupInset.value * 2
+        val trackLeft = 8f + k.GroupInset.value + k.TrackStart.value
+        val track = group - k.TrackStart.value - k.TrackEnd.value
+        val thumbLeft = { v: Float -> trackLeft + (track - k.ThumbWide.value) * v }
+        // Distance's thumb from 48.7 (ours on a 1-to-50 scale 2 to the right), Velocity's at Max ending at 349.3
+        assertEquals(48.7f, thumbLeft(snapDistanceFraction(SNAP_DISTANCE_FIRST)), 2.5f)
+        assertEquals(349.3f, thumbLeft(1f) + k.ThumbWide.value, 0.3f)
+        // the groups' rows where measured: Magnetics 549, Snapping 591, Distance 667, Velocity 730 (sheet top 448)
+        assertEquals(549f, 448f + k.SwitchesTop.value, 0.5f)
+        assertEquals(591f, 448f + k.SwitchesTop.value + k.Row.value, 1f)
+        assertEquals(667f, 448f + k.SlidersTop.value, 0.5f)
+        assertEquals(730f, 448f + k.SlidersTop.value + k.SliderRow.value, 1f)
+        // the groups 85 and 127 tall
+        assertEquals(85f, k.Row.value * 2, 0.5f)
+        assertEquals(127f, k.SliderRow.value * 2, 0.5f)
+        assertEquals(836f, 448f + k.SnappingTall.value, 0.5f)
+    }
+
+    @Test
+    fun interpolationsPageListsTheThreeBilinearFirstChosen() {
+        assertEquals(listOf("Nearest neighbor", "Bilinear", "Bicubic"), INTERPOLATIONS.map { it.second })
+        assertEquals("Interpolation: Bilinear", interpolationRowText(io.github.artcraftandroid.procraft.core.Interpolation.BILINEAR))
+        assertEquals("Interpolation: Nearest neighbor", interpolationRowText(io.github.artcraftandroid.procraft.core.Interpolation.NEAREST))
+        // rows at 662, 704 and 746 under a sheet whose top is 588
+        val k = TransformPageSize
+        for ((i, y) in listOf(662f, 704f, 746f).withIndex()) assertEquals(y, 588f + k.InterpolationsTop.value + k.Row.value * i, 1f)
+        assertEquals(836f, 588f + k.InterpolationTall.value, 0.5f)
+        // a page's sheet is the tools' sheet at its own height; Snapping's button now opens its page
+        assertEquals(listOf("Tools", "Snapping", "Interpolation"), TransformPage.entries.map { it.name })
+        assertEquals("Snapping", transformToolNames(false)[0])
+    }
+
+    @Test
+    fun thePagesLinesStandAtTheirRowsMeetings() {
+        // they were drawn in a box of no height, so none showed: now drawn over the group where the rows meet
+        val k = TransformPageSize
+        assertEquals(listOf(k.Row), pageLineTops(listOf(k.Row, k.Row)))
+        assertEquals(listOf(k.SliderRow), pageLineTops(listOf(k.SliderRow, k.SliderRow)))
+        assertEquals(listOf(k.Row, k.Row * 2), pageLineTops(INTERPOLATIONS.map { k.Row }))
+        assertEquals(emptyList<Any>(), pageLineTops(listOf(k.Row)))
+        assertEquals(1f, k.Line.value, 0f)
+        // shot 53: the lines from 38.7 to 351 across the group's 23.3 to 366.3 (15.4 in from each side)
+        assertEquals(15.4f, k.LineInset.value, 0.1f)
+        // shot 53b: none beside the chosen row (Bilinear, the middle one, has neither)
+        val three = INTERPOLATIONS.map { k.Row }
+        assertEquals(emptyList<Any>(), pageLineTops(three, 1))
+        assertEquals(listOf(k.Row * 2), pageLineTops(three, 0))
+        assertEquals(listOf(k.Row), pageLineTops(three, 2))
+    }
 }

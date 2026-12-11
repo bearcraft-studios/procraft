@@ -17,14 +17,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.paddingFromBaseline
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -38,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -88,14 +90,55 @@ enum class HarmonyMode(val label: String, val degrees: List<Float>) {
 fun harmonyHues(h: Float, mode: HarmonyMode): List<Float> = listOf(h) + mode.degrees.map { ((h + it / 360f) % 1f + 1f) % 1f }
 
 /** The colour panel's tabs, in order. */
-enum class ColourTab(val label: String, val sheetHeight: Dp) {
-    // each tab's sheet stands as tall as measured (its grabber at 311, 292, 307, 324 and 392 of 844)
-    Disc("Disc", 533.dp),
-    Classic("Classic", 552.dp),
-    Harmony("Harmony", 537.dp),
-    Value("Value", 520.dp),
-    Palettes("Palettes", 452.dp),
+enum class ColourTab(val label: String, val sheetHeight: Dp, val expandedHeight: Dp) {
+    // each tab's sheet stands as tall as measured (its grabber at 311, 292, 307, 324 and 392 of 844);
+    // pulled up, the pickers' tabs show History over their tabs (grabber at 239, 220, 239, 252)
+    Disc("Disc", 533.dp, 605.dp),
+    Classic("Classic", 552.dp, 624.dp),
+    Harmony("Harmony", 537.dp, 605.dp),
+    Value("Value", 520.dp, 592.dp),
+    Palettes("Palettes", 452.dp, 452.dp),
 }
+
+/**
+ * Colours › History, as measured (the sheet 8 in): "History" (13 semibold) 20.3 in, centred on
+ * Clear (82.3 × 21.7, 15.3 in from the sheet's right, corners 6); 6 under it the row of ten slots,
+ * 8 in, 358 × 35 (wider on a wider phone), corners 12, its foot 4 above the tabs.
+ */
+object HistorySize {
+    val LabelX = 20.3.dp
+    val ClearWidth = 82.3.dp
+    val ClearHeight = 21.7.dp
+    val ClearEnd = 15.3.dp
+    val ClearCorner = 6.dp
+    val ClearToRow = 6.dp
+    val RowX = 8.dp
+    val RowWidth = 358.dp
+    val RowHeight = 35.dp
+    val RowCorner = 12.dp
+    val RowToTabs = 4.dp
+    val Line = 0.5.dp
+    /** A held slot lifts to 39.3 × 39, centred on it, corners 6. */
+    val LiftWidth = 39.3.dp
+    val LiftHeight = 39.dp
+    val LiftCorner = 6.dp
+}
+
+/** How many colours History shows. */
+const val HISTORY_SLOTS = 10
+
+/** History's ten slots, newest at the left: the colours kept, then empty ones (null). */
+fun historySlots(colours: List<Int>): List<Int?> = List(HISTORY_SLOTS) { colours.getOrNull(it)?.and(0xFFFFFF) }
+
+/** The slot a touch [x] from the row's left falls in, on a [width]-wide row. */
+fun historySlotAt(x: Float, width: Float): Int = if (width <= 0f) 0 else (x / (width / HISTORY_SLOTS)).toInt().coerceIn(0, HISTORY_SLOTS - 1)
+
+/** The disc's ring and gap as shares of its width (56.7 and 19.3 of the 361-pt disc; 54.6 and 18.3 of the onion sheet's 346.5). */
+const val DISC_RING_SHARE = 56.7f / 361f
+const val DISC_GAP_SHARE = 19.3f / 361f
+
+/** The swatch a picker's touches set where the colour isn't the brush's (the onion skins', a gradient stop's): null, the brush's. */
+val LocalSwatchPick = androidx.compose.runtime.staticCompositionLocalOf<((Int) -> Unit)?> { null }
 
 /** 0xRRGGBB as a colour. */
 fun rgbColour(rgb: Int): Color = Color(0xFF000000 or (rgb.toLong() and 0xFFFFFF))
@@ -132,16 +175,33 @@ fun ColoursSheet(vm: PocketViewModel, session: CanvasSession) {
         session.setColor(((out shr 16) and 0xFF) / 255f, ((out shr 8) and 0xFF) / 255f, (out and 0xFF) / 255f)
         vm.changed()
     }
-    PocketSheet(Detent.Half, {}, { vm.open(null) }, fill = c.coloursSheet, height = tab.sheetHeight, cardWidth = PocketSize.ColourCardWidth) {
+    // pulled up (kept while it is open, not the next time), the pickers show History over the tabs
+    var expanded by remember { mutableStateOf(false) }
+    val tall = expanded && tab != ColourTab.Palettes && !turned()
+    PocketSheet(
+        if (tall) Detent.Half else Detent.Small, { expanded = it == Detent.Half }, { vm.open(null) }, fill = c.coloursSheet,
+        detents = if (tab == ColourTab.Palettes) listOf(Detent.Small) else listOf(Detent.Small, Detent.Half),
+        height = if (tall) tab.expandedHeight else tab.sheetHeight, cardWidth = PocketSize.ColourCardWidth,
+    ) {
         if (tab == ColourTab.Palettes) PalettesPage(vm, Modifier.weight(1f)) else ColourPickers(vm, session, tab, rgb, hue, hsv, ::pick)
+        if (tall) HistoryBlock(vm, tab.expandedHeight - tab.sheetHeight)
         ColourTabs(tab) { tab = it }
     }
+}
+
+/** How far the chosen colour tab's grey stands under its cell's top: centred, 4 (68 less 60, halved). */
+fun colourTabFillTop(): Dp = (PocketSize.ColourTab - PocketSize.ColourTabFillHeight) / 2
+
+/** The grey's top and foot over the sheet's foot (36 and 96 above it as measured: 740-800 over 836). */
+fun colourTabFillSpan(): Pair<Dp, Dp> {
+    val foot = PocketSize.ColourTabsFoot + colourTabFillTop()
+    return foot + PocketSize.ColourTabFillHeight to foot
 }
 
 /** The Colors header (the colour in use and the secondary: a tap swaps them) over the tab's picker. */
 @Composable
 private fun ColumnScope.ColourPickers(vm: PocketViewModel, session: CanvasSession, tab: ColourTab, rgb: Int, hue: Float, hsv: FloatArray, pick: (Float, Float, Float) -> Unit) {
-    SheetHeader("Colors") {
+    SheetHeader("Colors", titleX = PocketSize.SheetTitleX - PocketSize.SheetInset) {
         Swatch(rgbColour(rgb)) {}
         Swatch(rgbColour(vm.secondary)) {
             val was = rgb
@@ -153,7 +213,7 @@ private fun ColumnScope.ColourPickers(vm: PocketViewModel, session: CanvasSessio
         }
     }
     // Value's cards stand 16 in from the screen's sides, the pickers 16 in from the sheet's
-    Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = if (tab == ColourTab.Value) PocketSize.RowInset - PocketSize.SheetInset else 16.dp), contentAlignment = Alignment.TopCenter) {
+    Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = pickerSideInset(tab)), contentAlignment = Alignment.TopCenter) {
         when (tab) {
             ColourTab.Disc -> DiscPicker(hue, hsv[1], hsv[2], pick)
             ColourTab.Classic -> ClassicPicker(hue, hsv[1], hsv[2], pick)
@@ -164,10 +224,17 @@ private fun ColumnScope.ColourPickers(vm: PocketViewModel, session: CanvasSessio
     }
 }
 
+/** How far a picker stands in from the colour sheet's sides: Value's cards as the rows, the disc 6 (as measured), the others 16. */
+fun pickerSideInset(tab: ColourTab): Dp = when (tab) {
+    ColourTab.Value -> PocketSize.RowInset - PocketSize.SheetInset
+    ColourTab.Disc -> PocketSize.DiscSideInset
+    else -> 16.dp
+}
+
 @Composable
 private fun Swatch(colour: Color, onTap: () -> Unit) {
     val c = LocalPocketColors.current
-    val shape = RoundedCornerShape(PocketSize.SwatchCorner)
+    val shape = SmoothCornerShape(PocketSize.SwatchCorner)
     Box(Modifier.size(PocketSize.SwatchWidth, PocketSize.SwatchHeight).clip(shape).background(colour).border(1.dp, c.glyphDim, shape).clickable(onClick = onTap))
 }
 
@@ -180,7 +247,7 @@ private fun ColourTabs(tab: ColourTab, onTab: (ColourTab) -> Unit) {
         Row(Modifier.padding(start = 10.dp, bottom = 12.dp)) {
             ColourTab.entries.forEachIndexed { i, t ->
                 Box(
-                    Modifier.size(PocketSize.ColourTabLandscapeWidth, PocketSize.ColourTabLandscapeHeight).clip(RoundedCornerShape(12.dp))
+                    Modifier.size(PocketSize.ColourTabLandscapeWidth, PocketSize.ColourTabLandscapeHeight).clip(SmoothCornerShape(12.dp))
                         .background(if (t == tab) c.tabSelected else Color.Transparent).clickable { onTab(t) },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -192,14 +259,125 @@ private fun ColourTabs(tab: ColourTab, onTab: (ColourTab) -> Unit) {
     }
     // spread across a wider phone, their margins kept
     val pitch = spread(PocketSize.ColourTabPitch, ColourTab.entries.size, LocalWidthExtra.current)
-    Row(Modifier.padding(start = PocketSize.ColourTabsX - PocketSize.SheetInset, bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(pitch - PocketSize.ColourTab)) {
+    // each a 68-pt cell 32 above the sheet's foot, the chosen one's grey 67 × 60 in its middle
+    val fillTop = colourTabFillTop()
+    Row(Modifier.padding(start = PocketSize.ColourTabsX - PocketSize.SheetInset, bottom = PocketSize.ColourTabsFoot), horizontalArrangement = Arrangement.spacedBy(pitch - PocketSize.ColourTab)) {
         ColourTab.entries.forEachIndexed { i, t ->
-            Column(
-                Modifier.size(PocketSize.ColourTab).clip(RoundedCornerShape(14.dp)).background(if (t == tab) c.tabSelected else Color.Transparent).clickable { onTab(t) },
-                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
-            ) {
-                Icon(icons[i], t.label, Modifier.size(32.dp), tint = if (t == tab) c.accent else c.glyph)
-                Text(t.label, color = c.rowText, fontSize = 11.sp)
+            Box(Modifier.size(PocketSize.ColourTab).clickable { onTab(t) }) {
+                Box(
+                    Modifier.align(Alignment.Center).size(PocketSize.ColourTabFillWidth, PocketSize.ColourTabFillHeight).clip(SmoothCornerShape(14.dp))
+                        .background(if (t == tab) c.tabSelected else Color.Transparent),
+                )
+                Icon(icons[i], t.label, Modifier.align(Alignment.TopCenter).offset(y = fillTop + PocketSize.ColourTabGlyphCentre - 16.dp).size(32.dp), tint = if (t == tab) c.accent else c.glyph)
+                Text(
+                    t.label, Modifier.align(Alignment.TopCenter).paddingFromBaseline(top = fillTop + PocketSize.ColourTabLabelBaseline),
+                    color = c.rowText, fontSize = PocketSize.ColourTabLabelSize.sp, maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/** History: its name and Clear over the row of the last ten colours, in a block [height] tall over the tabs. */
+@Composable
+private fun HistoryBlock(vm: PocketViewModel, height: Dp) {
+    val c = LocalPocketColors.current
+    val s = HistorySize
+    Box(Modifier.fillMaxWidth().height(height)) {
+        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(bottom = s.RowToTabs)) {
+            Box(Modifier.fillMaxWidth().height(s.ClearHeight)) {
+                Text("History", Modifier.align(Alignment.CenterStart).padding(start = s.LabelX), color = if (c.light) Color(0xFF222222) else c.rowText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Box(
+                    Modifier.align(Alignment.CenterEnd).padding(end = s.ClearEnd).size(s.ClearWidth, s.ClearHeight).clip(SmoothCornerShape(s.ClearCorner))
+                        .background(if (c.light) Color(0xFFEAEAEA) else c.row).clickable { vm.clearHistory() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("Clear", color = if (c.light) Color(0xFF2B2B2B) else c.rowText, fontSize = 12.sp, maxLines = 1)
+                }
+            }
+            Box(Modifier.height(s.ClearToRow))
+            HistoryRow(vm.history, if (c.light) Color(0xFFDDDDDD) else c.row, c.coloursSheet) { vm.useColour(it) }
+        }
+    }
+}
+
+/**
+ * The row: ten slots, filled ones touching, empty ones grey with a hairline of the sheet between;
+ * a tap paints with a colour (the order stays), a hold lifts it until let go (nothing changes).
+ */
+@Composable
+private fun HistoryRow(colours: List<Int>, empty: Color, sheet: Color, onTap: (Int) -> Unit) {
+    val s = HistorySize
+    val slots = historySlots(colours)
+    val tap by rememberUpdatedState(onTap)
+    var lifted by remember { mutableStateOf<Int?>(null) }
+    val width = stretched(s.RowWidth, LocalWidthExtra.current)
+    Box(Modifier.padding(start = s.RowX).size(width, s.RowHeight)) {
+        Canvas(
+            Modifier.matchParentSize().clip(SmoothCornerShape(s.RowCorner)).pointerInput(slots) {
+                detectTapGestures(
+                    onPress = { tryAwaitRelease(); lifted = null },
+                    onLongPress = { p -> lifted = historySlotAt(p.x, size.width.toFloat()).takeIf { slots[it] != null } },
+                    onTap = { p -> slots[historySlotAt(p.x, size.width.toFloat())]?.let(tap) },
+                )
+            },
+        ) {
+            val pitch = size.width / HISTORY_SLOTS
+            drawRect(empty)
+            slots.forEachIndexed { i, rgb -> if (rgb != null) drawRect(rgbColour(rgb), Offset(i * pitch, 0f), Size(pitch + 0.5f, size.height)) }
+            val line = s.Line.toPx()
+            for (i in 1 until HISTORY_SLOTS) if (slots[i - 1] == null && slots[i] == null) drawRect(sheet, Offset(i * pitch - line / 2f, 0f), Size(line, size.height))
+        }
+        lifted?.let { i ->
+            val rgb = slots.getOrNull(i) ?: return@let
+            val pitch = width / HISTORY_SLOTS
+            val shape = SmoothCornerShape(s.LiftCorner)
+            Box(
+                Modifier.offset(pitch * i + (pitch - s.LiftWidth) / 2, (s.RowHeight - s.LiftHeight) / 2).size(s.LiftWidth, s.LiftHeight)
+                    .shadow(8.dp, shape).clip(shape).background(rgbColour(rgb)),
+            )
+        }
+    }
+}
+
+/**
+ * The five pickers working on a colour of their own ([rgb], 0xRRGGBB), not the brush's: the onion
+ * skins' and a gradient stop's. [onPick] hears each colour picked; Palettes' swatches pick too.
+ */
+@Composable
+fun OwnColourPickers(vm: PocketViewModel, rgb: Int, tab: ColourTab, modifier: Modifier, onPick: (Int) -> Unit) {
+    val hsv = remember(rgb) { rgbToHsv(rgb) }
+    var keptHue by remember { mutableFloatStateOf(hsv[0]) }
+    val hue = if (hsv[1] > 0f && hsv[2] > 0f) hsv[0] else keptHue
+    val picked by rememberUpdatedState(onPick)
+    val pick = { h: Float, s: Float, v: Float ->
+        keptHue = h
+        picked(colourModelRgb(ColourModel.HSB, h, s, v).toInt() and 0xFFFFFF)
+    }
+    Box(modifier, contentAlignment = Alignment.TopCenter) {
+        when (tab) {
+            ColourTab.Disc -> DiscPicker(hue, hsv[1], hsv[2], pick)
+            ColourTab.Classic -> ClassicPicker(hue, hsv[1], hsv[2], pick)
+            ColourTab.Harmony -> HarmonyPicker(hue, hsv[1], hsv[2], pick)
+            ColourTab.Value -> ValuePicker(rgb, hue, hsv[1], hsv[2], pick)
+            ColourTab.Palettes -> androidx.compose.runtime.CompositionLocalProvider(LocalSwatchPick provides { picked(it) }) { PalettesPage(vm, Modifier.fillMaxSize()) }
+        }
+    }
+}
+
+/**
+ * The tabs as icons alone (the onion skins' sheet, a stop's popover): [cell]-wide boxes [pitch]
+ * apart, the chosen one's icon blue on a [capsule]-sized rounded capsule of [fill].
+ */
+@Composable
+fun IconTabs(tab: ColourTab, cell: Dp, cellHeight: Dp, pitch: Dp, capsule: Dp, capsuleHeight: Dp, fill: Color, glyph: Color, onTab: (ColourTab) -> Unit) {
+    val c = LocalPocketColors.current
+    val icons = listOf(PcIcons.ModeDisc, PcIcons.ModeClassic, PcIcons.ModeHarmony, PcIcons.ModeValue, PcIcons.ModePalettes)
+    Box(Modifier.width(pitch * (ColourTab.entries.size - 1) + cell).height(cellHeight)) {
+        ColourTab.entries.forEachIndexed { i, t ->
+            Box(Modifier.offset(x = pitch * i).size(cell, cellHeight).clickable { onTab(t) }, contentAlignment = Alignment.Center) {
+                if (t == tab) Box(Modifier.size(capsule, capsuleHeight).clip(SmoothCornerShape(14.dp)).background(fill))
+                Icon(icons[i], t.label, Modifier.size(30.dp), tint = if (t == tab) c.accent else glyph)
             }
         }
     }
@@ -215,8 +393,9 @@ private fun DiscPicker(h: Float, s: Float, v: Float, pick: (Float, Float, Float)
     BoxWithConstraints(Modifier.aspectRatio(1f)) {
         val density = LocalDensity.current
         val outer = with(density) { maxWidth.toPx() } / 2f
-        val ring = with(density) { PocketSize.DiscRing.toPx() }
-        val inner = outer - ring - with(density) { PocketSize.DiscGap.toPx() }
+        // the ring and gap keep their shares of the disc (the onion sheet's and a stop's are smaller)
+        val ring = outer * 2f * DISC_RING_SHARE
+        val inner = outer - ring - outer * 2f * DISC_GAP_SHARE
         val side = (inner * 2f).toInt().coerceAtLeast(1)
         val disc = remember(h, side) { rgbaPicture(colourModelDiscPicture(ColourModel.HSB, h, s, v, side.toUInt()), side) }
         val at = colourModelDiscPoint(ColourModel.HSB, h, s, v)
@@ -270,7 +449,7 @@ private fun ClassicPicker(h: Float, s: Float, v: Float, pick: (Float, Float, Flo
     val onPick by rememberUpdatedState(pick)
     // 340 across as measured, wider on a wider phone, less where the sheet is too short for that
     BoxWithConstraints { Column(Modifier.width(pickerSide(stretched(ClassicSide, LocalWidthExtra.current), maxWidth, maxHeight - ClassicUnder)), horizontalAlignment = Alignment.CenterHorizontally) {
-        BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp))) {
+        BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(1f).clip(SmoothCornerShape(8.dp))) {
             // the core draws the square at most so many pixels across: drawn stretched to the square
             val side = colourModelSquareSide(with(LocalDensity.current) { maxWidth.roundToPx() }.coerceAtLeast(1).toUInt()).toInt()
             val square = remember(h, side) { rgbaPicture(colourModelSquarePicture(ColourModel.HSB, h, side.toUInt()), side) }
@@ -334,7 +513,7 @@ private fun HarmonyPicker(h: Float, s: Float, v: Float, pick: (Float, Float, Flo
         Text(mode.label, Modifier.clickable { choosing = !choosing }, color = c.accent, fontSize = 15.sp)
         if (choosing) {
             // the modes, the chosen one ticked; a tap picks and closes
-            Column(Modifier.padding(top = 6.dp).width(240.dp).clip(RoundedCornerShape(12.dp)).background(c.row)) {
+            Column(Modifier.padding(top = 6.dp).width(240.dp).clip(SmoothCornerShape(12.dp)).background(c.row)) {
                 for (m in HarmonyMode.entries) {
                     Row(
                         Modifier.fillMaxWidth().height(40.dp).clickable { mode = m; choosing = false }.padding(horizontal = 14.dp),
@@ -458,13 +637,13 @@ private fun ValuePicker(rgb: Int, h: Float, s: Float, v: Float, pick: (Float, Fl
         }
         Spacer(Modifier.height(ValueSize.CardGap))
         Box(
-            Modifier.fillMaxWidth().height(ValueSize.HexHeight).clip(RoundedCornerShape(12.dp)).background(c.row)
+            Modifier.fillMaxWidth().height(ValueSize.HexHeight).clip(SmoothCornerShape(12.dp)).background(c.row)
                 .clickable { typing = if (typing == null) "" else null },
         ) {
             Text("Hexadecimal", Modifier.align(Alignment.CenterStart).padding(start = ValueSize.NameX), color = c.rowText, fontSize = 15.sp, maxLines = 1)
             Box(
                 Modifier.align(Alignment.CenterEnd).padding(end = ValueSize.PillEnd).size(ValueSize.PillWidth, ValueSize.PillHeight)
-                    .clip(RoundedCornerShape(5.dp)).background(c.pill),
+                    .clip(SmoothCornerShape(5.dp)).background(c.pill),
                 contentAlignment = Alignment.Center,
             ) {
                 Text("#" + (typing?.padEnd(6, '·') ?: "%06X".format(rgb)), color = c.rowText, fontSize = 12.sp, maxLines = 1)
@@ -489,7 +668,7 @@ private fun ValuePicker(rgb: Int, h: Float, s: Float, v: Float, pick: (Float, Fl
 @Composable
 private fun ValueCard(lines: @Composable () -> Unit) {
     val c = LocalPocketColors.current
-    Box(Modifier.fillMaxWidth().height(ValueSize.CardHeight).clip(RoundedCornerShape(12.dp)).background(c.row)) { lines() }
+    Box(Modifier.fillMaxWidth().height(ValueSize.CardHeight).clip(SmoothCornerShape(12.dp)).background(c.row)) { lines() }
 }
 
 /**
@@ -538,7 +717,7 @@ private fun HexKeypad(onKey: (Char?) -> Unit) {
         }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Key("0", 158.dp) { onKey('0') }
-            Box(Modifier.size(77.dp, 50.dp).clip(RoundedCornerShape(10.dp)).background(c.row).clickable { onKey(null) }, contentAlignment = Alignment.Center) {
+            Box(Modifier.size(77.dp, 50.dp).clip(SmoothCornerShape(10.dp)).background(c.row).clickable { onKey(null) }, contentAlignment = Alignment.Center) {
                 Icon(PcIcons.HexBackspace, "Backspace", Modifier.size(28.dp), tint = c.glyph)
             }
         }
@@ -548,7 +727,7 @@ private fun HexKeypad(onKey: (Char?) -> Unit) {
 @Composable
 private fun Key(label: String, width: Dp, onTap: () -> Unit) {
     val c = LocalPocketColors.current
-    Box(Modifier.size(width, 50.dp).clip(RoundedCornerShape(10.dp)).background(c.row).clickable(onClick = onTap), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(width, 50.dp).clip(SmoothCornerShape(10.dp)).background(c.row).clickable(onClick = onTap), contentAlignment = Alignment.Center) {
         Text(label, color = c.title, fontSize = 22.sp, fontWeight = FontWeight.Medium)
     }
 }

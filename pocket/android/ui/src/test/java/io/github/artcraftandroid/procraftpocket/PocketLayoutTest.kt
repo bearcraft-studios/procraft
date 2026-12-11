@@ -1,10 +1,15 @@
 package io.github.artcraftandroid.procraftpocket
 
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathNode
+import androidx.compose.ui.graphics.vector.VectorGroup
+import androidx.compose.ui.graphics.vector.VectorPath
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.artcraftandroid.procraft.core.ToolKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -211,5 +216,69 @@ class PocketLayoutTest {
         assertEquals("Max", percentText(1f))
         assertEquals("8%", percentText(0.08f))
         assertEquals("60%", percentText(0.6f))
+    }
+
+    /** A glyph's ink drawn in a [box]: its paths' points (a stroke's reaching half its width further) over its viewport. */
+    private fun ink(v: ImageVector, box: Dp): FloatArray {
+        val b = floatArrayOf(Float.MAX_VALUE, -Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE)
+        fun walk(g: VectorGroup) {
+            for (n in g) {
+                if (n is VectorGroup) walk(n)
+                if (n !is VectorPath) continue
+                val half = if (n.stroke != null) n.strokeLineWidth / 2 else 0f
+                var x = 0f
+                var y = 0f
+                for (p in n.pathData) {
+                    when (p) {
+                        is PathNode.MoveTo -> { x = p.x; y = p.y }
+                        is PathNode.LineTo -> { x = p.x; y = p.y }
+                        is PathNode.RelativeMoveTo -> { x += p.dx; y += p.dy }
+                        is PathNode.RelativeLineTo -> { x += p.dx; y += p.dy }
+                        is PathNode.Close -> {}
+                        else -> error("${v.name}: only straight lines are read")
+                    }
+                    b[0] = minOf(b[0], x - half); b[1] = maxOf(b[1], x + half)
+                    b[2] = minOf(b[2], y - half); b[3] = maxOf(b[3], y + half)
+                }
+            }
+        }
+        walk(v.root)
+        val k = box.value / v.viewportWidth
+        // width, height, and the ink's middle from the box's
+        return floatArrayOf((b[1] - b[0]) * k, (b[3] - b[2]) * k, ((b[0] + b[1]) / 2 - v.viewportWidth / 2) * k)
+    }
+
+    @Test
+    fun theClustersGlyphsInkAsMeasured() {
+        // the reference's ink (pt), unlit, then a tool's or Layers' in its lit disc; at the old single 26-pt box they were about half
+        val want = listOf(
+            Triple(ClusterButton.Paint, false, 27.3f to 24f), Triple(ClusterButton.Paint, true, 17.3f to 15.3f),
+            Triple(ClusterButton.Smudge, false, 24f to 26f), Triple(ClusterButton.Smudge, true, 15.3f to 16.7f),
+            Triple(ClusterButton.Erase, false, 26.7f to 22.7f), Triple(ClusterButton.Erase, true, 17.3f to 14.7f),
+            Triple(ClusterButton.Layers, false, 24f to 24f), Triple(ClusterButton.Layers, true, 15.3f to 15.3f),
+            Triple(ClusterButton.Gallery, false, 11.3f to 18.7f),
+            Triple(ClusterButton.Actions, false, 16f to 16f), Triple(ClusterButton.Actions, true, 16f to 16f),
+            Triple(ClusterButton.Adjustments, false, 14.3f to 16.7f), Triple(ClusterButton.Adjustments, true, 14f to 16.3f),
+            Triple(ClusterButton.Selection, false, 16f to 15.3f), Triple(ClusterButton.Selection, true, 16f to 14.7f),
+            Triple(ClusterButton.Transform, false, 15f to 15.3f), Triple(ClusterButton.Transform, true, 14.7f to 15f),
+        )
+        for ((b, lit, wh) in want) {
+            val (w, h) = ink(glyphOf(b), clusterGlyphBox(b, lit))
+            val what = "${b.name}${if (lit) " lit" else ""}"
+            // its ink's area as measured
+            assertEquals("$what ink", kotlin.math.sqrt(wh.first * wh.second), kotlin.math.sqrt(w * h), 0.45f)
+            // and each side, our brush a little squarer than the reference's
+            assertEquals("$what wide", wh.first, w, 1f)
+            assertEquals("$what tall", wh.second, h, 1f)
+        }
+        // the eraser is Pocket's own, as wide and tall as measured (the tablet's was 24.6 square)
+        assertSame(PocketGlyphs.Erase, glyphOf(ClusterButton.Erase))
+        val eraser = ink(glyphOf(ClusterButton.Erase), clusterGlyphBox(ClusterButton.Erase, false))
+        assertEquals("eraser wide", 26.7f, eraser[0], 0.1f)
+        assertEquals("eraser tall", 22.7f, eraser[1], 0.1f)
+        assertEquals("eraser's middle", 0f, eraser[2], 0.1f)
+        // the chevron's ink 1.7 left of its button's middle
+        val chevron = ink(glyphOf(ClusterButton.Gallery), clusterGlyphBox(ClusterButton.Gallery, false))
+        assertEquals("chevron's middle", -1.7f, chevron[2] + PocketSize.ChevronNudge.value, 0.2f)
     }
 }

@@ -64,6 +64,13 @@ impl ColourHistory {
         self.kept().clone()
     }
 
+    /// A colour chosen where choosing counts as using it (a phone's onion skin or gradient stop
+    /// colours): it goes to the front as a painted one does, kept once, the oldest of more than
+    /// [`HISTORY_SIZE`] going.
+    pub fn used(&self, rgb: u32) {
+        self.painted(rgb);
+    }
+
     pub fn clear(&self) {
         let mut kept = self.kept();
         if !kept.is_empty() {
@@ -207,6 +214,29 @@ pub(crate) fn hex([r, g, b]: [f32; 3]) -> u32 {
 mod tests {
     use super::*;
     use crate::{CanvasSession, PenSample, ToolKind};
+
+    /// A colour used outside a stroke goes to the front like a painted one: newest first, a repeat
+    /// moved to the front with no second copy, ten kept (the oldest going), and Clear empties it.
+    #[test]
+    fn used_colours_go_to_the_front_and_ten_are_kept() {
+        let h = ColourHistory::new();
+        h.used(0xFE0706);
+        h.used(0x000000);
+        assert_eq!(h.colours(), vec![0x000000, 0xFE0706]);
+        // a repeat moves to the front, once
+        h.used(0xFE0706);
+        assert_eq!(h.colours(), vec![0xFE0706, 0x000000]);
+        // the alpha byte is dropped
+        h.used(0xFF00215F);
+        assert_eq!(h.colours().first(), Some(&0x00215F));
+        // eleven distinct colours: the oldest goes
+        for c in 1..=11u32 {
+            h.used(c);
+        }
+        assert_eq!(h.colours(), (1..=11u32).rev().take(HISTORY_SIZE).collect::<Vec<u32>>());
+        h.clear();
+        assert!(h.colours().is_empty());
+    }
 
     /// The colour button's hold: the colour and the previous one trade places, so a second hold
     /// comes back; the previous colour is the one before the last chosen with the eyedropper or

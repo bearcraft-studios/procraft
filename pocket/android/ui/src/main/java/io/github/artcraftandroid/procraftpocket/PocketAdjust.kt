@@ -24,7 +24,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Icon
@@ -49,10 +48,15 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.foundation.border
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -147,23 +151,92 @@ object AdjustSize {
     val LibraryAddX = 258.dp
     val LibraryDoneX = 306.dp
 
-    // its strip of gradients: 12 in, 69 under the top, 334 × 81; the chosen card 126 × 72.3 (3 under
-    // the strip's top), the others 109 × 63, all ending 75.5 under it, 5 apart; names 15 at 11 in,
-    // the gradient a 14.3 band at the card's foot
+    // its strip of gradients: 12 in, 69 under the top, 334 × 83; the chosen card 126 × 72.3 (4 under
+    // the strip's top), the others 109 × 62, all ending 76.3 under it, 6 apart; names 17 semibold at
+    // 11 in, the gradient a band at the card's foot (14.3 on the chosen one, 12.3 on the others)
     val StripX = 12.dp
     val StripTop = 69.dp
     val StripWidth = 334.dp
-    val StripHeight = 81.dp
+    val StripHeight = 83.dp
     val Chosen = Size(126f, 72.3f)
-    val Other = Size(109f, 63f)
-    val GradientFoot = 75.5.dp
-    val GradientGap = 5.dp
+    val Other = Size(109f, 62f)
+    val GradientFoot = 76.3.dp
+    val GradientGap = 6.dp
     val GradientNameX = 11.dp
     val GradientBand = 14.3.dp
+    val OtherBand = 12.3.dp
+    val LibraryEdge = 0.3.dp
+
+    // the editor, in the same card: an inner card 12.3 in, 68 down, 333.4 × 82, corners 14: the name
+    // (15) in a field 38 tall 13.7 in, the gradient a bar 44 tall under it; stops 42 across, a 1.8
+    // black ring round their colour, their middles 1 + 21 in from the bar's ends at its ends
+    val EditorX = 12.3.dp
+    val EditorTop = 68.dp
+    val EditorWidth = 333.4.dp
+    val EditorCorner = 14.dp
+    val NameHeight = 38.dp
+    val NameX = 13.7.dp
+    val Bar = 44.dp
+    val Stop = 42.dp
+    val StopRing = 1.8.dp
+    val StopInset = 1.dp
+
+    // a stop's colours: a popover at the screen's left, 260 × 340, its top 262 over the library's,
+    // corners 22; "Colors" (bold 22) 19 in on a baseline 25 down; the disc 239 across, 10.3 in, 47.7
+    // down; the tabs icons alone, 52 × 52 from the left, 293 down
+    val PopWidth = 260.dp
+    val PopHeight = 340.dp
+    val PopAbove = 262.dp
+    val PopCorner = 22.dp
+    val PopTitleX = 19.dp
+    val PopTitleBaseline = 25.dp
+    val PopDiscX = 10.3.dp
+    val PopDiscTop = 47.7.dp
+    val PopDisc = 239.dp
+    val PopTabsTop = 293.dp
+    val PopTab = 52.dp
 
     // the pucks on the canvas: 45 across, a dot 6 in the middle
     val Puck = 45.dp
     val PuckDot = 6.dp
+
+    /** Clone's source: a clear ring 60 across (to its stroke's middle), its stroke 1.3 with a soft edge. */
+    val ClonePuck = 60.dp
+    val CloneStroke = 1.3.dp
+}
+
+/** Whether a shown pixel is light (its luma at least half): Clone's ring is black over it, white over a dark one. */
+private fun lightPixel(r: Int, g: Int, b: Int): Boolean = 0.2126f * r + 0.7152f * g + 0.0722f * b >= 0.5f * 255f
+
+/** How much Clone's ring's soft edge covers. */
+const val CLONE_SOFT_ALPHA = 0.25f
+
+/** The side of the window read round Clone's ring of [radius] with a soft edge [soft] wide (pixels): the ring and a pixel more. */
+fun cloneRingSide(radius: Float, soft: Float): Int = kotlin.math.ceil(2f * (radius + soft / 2f) + 4f).toInt()
+
+/**
+ * Clone's ring over [window], the [side] × [side] RGBA pixels shown round its middle (rows top to
+ * bottom): pixel by pixel black over a light pixel and white over a dark one, as the phone's is,
+ * so a ring half over a dark stroke stays seen over the light around it. [radius] to its stroke's
+ * middle, the stroke [stroke] wide with a soft edge [soft] wide (pixels). ARGB, clear off the ring.
+ */
+fun cloneRingPixels(window: ByteArray, side: Int, radius: Float, stroke: Float, soft: Float): IntArray {
+    val out = IntArray(side * side)
+    val mid = side / 2f
+    for (y in 0 until side) {
+        for (x in 0 until side) {
+            val d = kotlin.math.abs(hypot(x + 0.5f - mid, y + 0.5f - mid) - radius)
+            val line = (stroke / 2f + 0.5f - d).coerceIn(0f, 1f)
+            val edge = (soft / 2f + 0.5f - d).coerceIn(0f, 1f) * CLONE_SOFT_ALPHA
+            val a = line + (1f - line) * edge
+            if (a <= 0f) continue
+            val i = (y * side + x) * 4
+            val light = i + 2 >= window.size ||
+                lightPixel(window[i].toInt() and 255, window[i + 1].toInt() and 255, window[i + 2].toInt() and 255)
+            out[y * side + x] = ((a * 255f).roundToInt() shl 24) or (if (light) 0x000000 else 0xFFFFFF)
+        }
+    }
+    return out
 }
 
 /** Curves' histogram is read from the layer at most this many pixels a side. */
@@ -255,6 +328,9 @@ const val ADJUST_HINT = "Slide on the canvas to adjust"
 /** What Clone's bar says: where it copies from stays put once its puck is held. */
 const val CLONE_HINT = "Hold the puck to keep where it copies from"
 
+/** Whether a bar's [subtitle] is grey (Clone's, as measured), not blue as the others' are. */
+fun adjustSubtitleGrey(subtitle: String?): Boolean = subtitle == CLONE_HINT
+
 /** The card's kinds, in order. */
 fun adjustKinds(a: Adjustment, curveChannels: Int = 4): List<String> = when (a) {
     Adjustment.COLOR_BALANCE -> listOf("Shadows", "Midtones", "Highlights")
@@ -296,21 +372,44 @@ fun signedPercentText(v: Float): String {
     return if (p == 0) "None" else "$p%"
 }
 
-/** The adjustments' own colours: the light ones as measured, the dark ones the cards' own. */
+/**
+ * Gradient Map's library, editor and a stop's colours on the dark interface, as measured (g00,
+ * g01-g07): a near-black card with a lighter rim, grey words, darker round buttons, the row's track
+ * and the editor's name area #303030, the gradients on near-black cards.
+ */
+object GradientDark {
+    val Card = Color(0xFF1F1F1F)
+    /** ~1 pt: #525251-#606160 along the top, #6D6E6D down the left. */
+    val Rim = Color(0xFF5F5F5F)
+    val Title = Color(0xFFC0C0C0)
+    val Button = Color(0xFF1B1B1B)
+    val Glyph = Color(0xFFC4C4C4)
+    val Track = Color(0xFF303030)
+    val GradientCard = Color(0xFF141414)
+    val Name = Color(0xFFC0C0C0)
+    /** A stop's colours: the popover, its title, the tab bar along its foot, the chosen tab's capsule and the other tabs' glyphs. */
+    val Pop = Color(0xFF3C3C3C)
+    val PopTitle = Color(0xFFC4C4C4)
+    val PopTabs = Color(0xFF1F2122)
+    val PopTabChosen = Color(0xFF323232)
+    val PopGlyph = Color(0xFFC3C3C3)
+}
+
+/** The adjustments' own colours: the light ones as measured, the dark ones the cards' own (Gradient Map's measured, [GradientDark]). */
 data class AdjustColors(val kindsTrack: Color, val kindsText: Color, val barDone: Color, val cardDone: Color, val tick: Color, val button: Color, val graph: Color, val graphLine: Color, val curve: Color, val point: Color, val balanceThumb: Color, val library: Color, val libraryButton: Color, val strip: Color, val gradientCard: Color, val gradientName: Color)
 
 val AdjustLight = AdjustColors(
     kindsTrack = Color(0xFFE8E8EA), kindsText = Color(0xFF393939), barDone = Color(0xFFE7E9EA), cardDone = Color(0xFFEFEFEF), tick = Color(0xFF151718),
     button = Color(0xFFE4E4E4), graph = Color(0xFFE2E2E2), graphLine = Color(0xFFF8F8F8), curve = Color(0xFF000000), point = Color(0xFF116FE0),
-    balanceThumb = Color(0xFF888989), library = Color(0xFFF3F3F3), libraryButton = Color(0xFFFAFAFA), strip = Color(0xFFD6D8D9),
-    gradientCard = Color(0xFFF6F6F6), gradientName = Color(0xFF565756),
+    balanceThumb = Color(0xFF888989), library = Color(0xFFF7F7F7), libraryButton = Color(0xFFFAFAFA), strip = Color(0xFFE5E5E5),
+    gradientCard = Color(0xFFF9F9F9), gradientName = Color(0xFF565756),
 )
 
 val AdjustDark = AdjustColors(
     kindsTrack = Color(0xFF2A2A2A), kindsText = Color(0xFFD2D2D2), barDone = Color(0xFF3A3A3A), cardDone = Color(0xFF3A3A3A), tick = Color(0xFFD2D2D2),
     button = Color(0xFF2A2A2A), graph = Color(0xFF2A2A2A), graphLine = Color(0xFF3A3A3A), curve = Color(0xFFFFFFFF), point = Color(0xFF0076FD),
-    balanceThumb = Color(0xFF8E8E93), library = Color(0xF21F1F1F), libraryButton = Color(0xFF3A3A3A), strip = Color(0xFF2A2A2A),
-    gradientCard = Color(0xFF3A3A3A), gradientName = Color(0xFFC1C1C1),
+    balanceThumb = Color(0xFF8E8E93), library = GradientDark.Card, libraryButton = GradientDark.Button, strip = GradientDark.Track,
+    gradientCard = GradientDark.GradientCard, gradientName = GradientDark.Name,
 )
 
 @Composable
@@ -336,8 +435,34 @@ fun AdjustmentPanel(vm: PocketViewModel, session: CanvasSession, kind: Adjustmen
     } else {
         null
     }
+    // Clone's ring, drawn pixel by pixel over what is shown under it
+    val density = LocalDensity.current
+    val (ringRadius, ringStroke, ringSoft) = with(density) { Triple(AdjustSize.ClonePuck.toPx() / 2f, AdjustSize.CloneStroke.toPx(), AdjustSize.CloneStroke.toPx() * 2.3f) }
+    val ring = shown.clonePuck?.takeIf { it.size >= 2 }?.let { at ->
+        produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, at[0], at[1], vm.revision) {
+            value = withContext(Dispatchers.Default) {
+                runCatching {
+                    session.pick(at[0], at[1], cloneRingSide(ringRadius, ringSoft).toUInt())?.let { p ->
+                        val n = p.side.toInt()
+                        val argb = cloneRingPixels(p.pixels, n, ringRadius, ringStroke, ringSoft)
+                        android.graphics.Bitmap.createBitmap(argb, n, n, android.graphics.Bitmap.Config.ARGB_8888).asImageBitmap()
+                    }
+                }.getOrNull()
+            } ?: value
+        }.value
+    }
+    // Clone's source locked or let go (held on it) shows nothing: a tap of the haptics tells it
+    val haptics = LocalHapticFeedback.current
+    val locked = shown.cloneLocked
+    val lockSeen = remember { mutableStateOf(locked) }
+    LaunchedEffect(locked) {
+        if (locked != lockSeen.value) {
+            lockSeen.value = locked
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        Pucks(shown, chroma)
+        Pucks(shown, chroma, ring)
         val card = adjustCard(kind)
         // read here: the card's own box hides the screen's size from what it holds
         val screenHeight = maxHeight
@@ -371,7 +496,13 @@ private fun AdjustBar(title: String, subtitle: String?, k: CardColors, a: Adjust
             color = k.title, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1,
         )
         if (subtitle != null) {
-            Text(subtitle, Modifier.padding(start = CardSize.BarTitleX).paddingFromBaseline(top = AdjustSize.BarSubtitleBaseline), color = LocalPocketColors.current.accent, fontSize = 13.sp, maxLines = 1)
+            val c = LocalPocketColors.current
+            val tint = when {
+                !adjustSubtitleGrey(subtitle) -> c.accent
+                c.light -> Color(0xFF6E6E70)
+                else -> CardDark.label
+            }
+            Text(subtitle, Modifier.padding(start = CardSize.BarTitleX).paddingFromBaseline(top = AdjustSize.BarSubtitleBaseline), color = tint, fontSize = 13.sp, maxLines = 1)
         }
         Box(Modifier.offset(f.width - AdjustSize.BarDoneCentreEnd - AdjustSize.BarDone / 2, (f.height - AdjustSize.BarDone) / 2)) {
             DoneDisc(AdjustSize.BarDone, a.barDone, a.tick, done)
@@ -398,7 +529,7 @@ private fun DoneDisc(side: Dp, fill: Color, tick: Color, done: () -> Unit) {
 /** The card, its foot 8 above the screen's; its grabber when it goes back down to the bar. */
 @Composable
 private fun AdjustCardBox(f: CardFrame, k: CardColors, onTall: ((Boolean) -> Unit)?, content: @Composable BoxScope.() -> Unit) {
-    val shape = RoundedCornerShape(CardSize.Corner)
+    val shape = SmoothCornerShape(CardSize.Corner)
     Box(Modifier.offset(f.x, f.y).size(f.width, f.height).shadow(12.dp, shape).clip(shape).background(k.card.copy(alpha = 0.94f)).pointerInput(Unit) { detectTapGestures { } }) {
         if (onTall != null) {
             Box(Modifier.fillMaxWidth().height(CardSize.HeadTop).cardGrab(onTall), contentAlignment = Alignment.Center) {
@@ -440,7 +571,7 @@ private fun AdjustKinds(names: List<String>, chosen: Int, top: Dp, f: CardFrame,
 /** A card of rows, as the guide's: each [GuideSize.RowPitch] tall with a line between. */
 @Composable
 private fun RowsCard(top: Dp, f: CardFrame, k: CardColors, rows: List<Dp>, row: @Composable BoxScope.(Int) -> Unit) {
-    Column(Modifier.offset(GuideSize.RowsInset, top).width(f.width - GuideSize.RowsInset * 2).clip(RoundedCornerShape(GuideSize.RowsCorner)).background(k.guideGroup)) {
+    Column(Modifier.offset(GuideSize.RowsInset, top).width(f.width - GuideSize.RowsInset * 2).clip(SmoothCornerShape(GuideSize.RowsCorner)).background(k.guideGroup)) {
         rows.forEachIndexed { i, h ->
             Box(Modifier.fillMaxWidth().height(h)) {
                 if (i > 0) Box(Modifier.padding(horizontal = GuideSize.LineInset).fillMaxWidth().height(GuideSize.Line).background(k.line))
@@ -669,7 +800,7 @@ private fun BoxScope.LiquifyModes(session: CanvasSession, shown: AdjustShown, k:
         Text("Liquify Mode", Modifier.align(Alignment.Center), color = k.ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
     Column(
-        Modifier.offset(GuideSize.RowsInset, AdjustSize.ModesTop).width(f.width - GuideSize.RowsInset * 2).clip(RoundedCornerShape(GuideSize.RowsCorner)).background(k.guideGroup)
+        Modifier.offset(GuideSize.RowsInset, AdjustSize.ModesTop).width(f.width - GuideSize.RowsInset * 2).clip(SmoothCornerShape(GuideSize.RowsCorner)).background(k.guideGroup)
             .verticalScroll(rememberScrollState()),
     ) {
         LIQUIFY_WAYS.forEachIndexed { i, (way, name) ->
@@ -708,7 +839,7 @@ private fun CurvesGraph(vm: PocketViewModel, session: CanvasSession, shown: Adju
     val pts by rememberUpdatedState(points)
     val ch by rememberUpdatedState(channel)
     Box(
-        Modifier.offset(GuideSize.RowsInset, AdjustSize.GraphTop).size(width, AdjustSize.GraphHeight).clip(RoundedCornerShape(AdjustSize.GraphCorner)).background(a.graph)
+        Modifier.offset(GuideSize.RowsInset, AdjustSize.GraphTop).size(width, AdjustSize.GraphHeight).clip(SmoothCornerShape(AdjustSize.GraphCorner)).background(a.graph)
             .drawBehind {
                 val line = 1.dp.toPx()
                 for (q in 1..3) {
@@ -788,62 +919,237 @@ private fun CurvesGraph(vm: PocketViewModel, session: CanvasSession, shown: Adju
 }
 
 /**
+ * A gradient stop's ring for its colour [rgb]: black, but light (#E2E2E2) on a stop near black, so
+ * it shows (as measured: black on white, grey and navy #08215A stops, light on a black one).
+ */
+fun stopRing(rgb: Int): Color {
+    fun lin(v: Int): Double = (v / 255.0).let { if (it <= 0.04045) it / 12.92 else Math.pow((it + 0.055) / 1.055, 2.4) }
+    val y = 0.2126 * lin(rgb shr 16 and 0xFF) + 0.7152 * lin(rgb shr 8 and 0xFF) + 0.0722 * lin(rgb and 0xFF)
+    return if (y < 0.01) Color(0xFFE2E2E2) else Color.Black
+}
+
+/** Where a stop at [position] (0..1) is centred along a [width]-wide gradient bar. */
+fun stopCentre(position: Float, width: Dp = AdjustSize.EditorWidth): Dp {
+    val a = AdjustSize
+    return a.StopInset + a.Stop / 2 + (width - a.StopInset * 2 - a.Stop) * position.coerceIn(0f, 1f)
+}
+
+/** The position (0..1) a touch [x] along a [width]-wide gradient bar stands for. */
+fun stopPosition(x: Dp, width: Dp = AdjustSize.EditorWidth): Float {
+    val a = AdjustSize
+    val travel = width - a.StopInset * 2 - a.Stop
+    return if (travel <= 0.dp) 0f else ((x - a.StopInset - a.Stop / 2) / travel).coerceIn(0f, 1f)
+}
+
+/** The stop a touch [x] along a [width]-wide bar lands on (within a stop's half width), the nearest first; null for none. */
+fun stopAt(x: Dp, positions: List<Float>, width: Dp = AdjustSize.EditorWidth): Int? =
+    positions.indices.filter { (stopCentre(positions[it], width) - x).value.let { d -> kotlin.math.abs(d) <= AdjustSize.Stop.value / 2 } }
+        .minByOrNull { kotlin.math.abs((stopCentre(positions[it], width) - x).value) }
+
+/**
  * Gradient Map's library: its name, Add and Done, then the gradients in a strip, the chosen one
- * larger and in the middle; a tap maps by another, Add makes a new one after it and maps by that.
+ * larger and in the middle; a tap maps by another, Add makes a new one after it and maps by that,
+ * a tap on the chosen one opens its editor in the same card.
  */
 @Composable
 private fun GradientLibrary(vm: PocketViewModel, session: CanvasSession, shown: AdjustShown, a: AdjustColors, screenHeight: Dp, read: () -> Unit, done: () -> Unit) {
     var made by remember { mutableIntStateOf(0) }
+    var editing by remember { mutableStateOf(false) }
     val list = remember(made, vm.revision) { vm.gradients.list() }
     val chosen = shown.gradient.toInt().coerceIn(0, (list.size - 1).coerceAtLeast(0))
     val k = cardColors()
-    val shape = RoundedCornerShape(CardSize.Corner)
+    val light = LocalPocketColors.current.light
+    val glyph = if (light) k.ink else GradientDark.Glyph
+    val extra = LocalWidthExtra.current
+    val shape = SmoothCornerShape(CardSize.Corner)
+    val top = screenHeight - AdjustSize.LibraryBottom - AdjustSize.LibraryHeight
+    // the gradient changed: the layer is mapped by it again
+    fun remap() {
+        session.adjustmentGradient(chosen.toUInt())
+        made++
+        read()
+    }
+    var colouring by remember { mutableStateOf<Int?>(null) }
     Box(
-        Modifier.offset(AdjustSize.LibraryInset, screenHeight - AdjustSize.LibraryBottom - AdjustSize.LibraryHeight).size(stretched(AdjustSize.LibraryWidth, LocalWidthExtra.current), AdjustSize.LibraryHeight)
-            .shadow(12.dp, shape).clip(shape).background(a.library).pointerInput(Unit) { detectTapGestures { } },
+        Modifier.offset(AdjustSize.LibraryInset, top).size(stretched(AdjustSize.LibraryWidth, extra), AdjustSize.LibraryHeight)
+            .shadow(12.dp, shape).clip(shape).background(a.library)
+            .border(if (light) AdjustSize.LibraryEdge else 1.dp, if (light) Color(0xFFD9D9D9) else GradientDark.Rim, shape)
+            .pointerInput(Unit) { detectTapGestures { } },
     ) {
-        Text("Gradient Library", Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibraryTitleBaseline), color = k.ink, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text(if (editing) "Gradient Map" else "Gradient Library", Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibraryTitleBaseline), color = if (light) k.ink else GradientDark.Title, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1)
         Text(ADJUST_HINT, Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibrarySubtitleBaseline), color = LocalPocketColors.current.accent, fontSize = 14.sp, maxLines = 1)
-        Box(Modifier.offset(stretched(AdjustSize.LibraryAddX, LocalWidthExtra.current), AdjustSize.LibraryButtonTop)) {
-            Box(
-                Modifier.size(AdjustSize.LibraryButton).clip(CircleShape).background(a.libraryButton).clickable {
-                    val i = vm.gradients.addAfter(chosen.toUInt())
-                    session.adjustmentGradient(i)
-                    made++
-                    read()
-                },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(PcIcons.Add, "Add", Modifier.size(22.dp), tint = k.ink)
+        if (!editing) {
+            Box(Modifier.offset(stretched(AdjustSize.LibraryAddX, extra), AdjustSize.LibraryButtonTop)) {
+                Box(
+                    Modifier.size(AdjustSize.LibraryButton).clip(CircleShape).background(a.libraryButton).clickable {
+                        // made, mapped by and open in the editor at once (as measured)
+                        val i = vm.gradients.addAfter(chosen.toUInt())
+                        session.adjustmentGradient(i)
+                        made++
+                        editing = true
+                        read()
+                    },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(PcIcons.Add, "Add", Modifier.size(22.dp), tint = glyph)
+                }
             }
         }
-        Box(Modifier.offset(stretched(AdjustSize.LibraryDoneX, LocalWidthExtra.current), AdjustSize.LibraryButtonTop)) { DoneDisc(AdjustSize.LibraryButton, a.libraryButton, k.ink, done) }
-        val state = rememberLazyListState()
-        LaunchedEffect(chosen, list.size) { if (list.isNotEmpty()) state.animateScrollToItem(chosen) }
-        LazyRow(
-            Modifier.offset(AdjustSize.StripX, AdjustSize.StripTop).size(stretched(AdjustSize.StripWidth, LocalWidthExtra.current), AdjustSize.StripHeight).clip(RoundedCornerShape(16.dp)).background(a.strip),
-            state = state,
-            contentPadding = PaddingValues(horizontal = (stretched(AdjustSize.StripWidth, LocalWidthExtra.current) - AdjustSize.Chosen.width.dp) / 2),
-            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(AdjustSize.GradientGap),
-            verticalAlignment = Alignment.Top,
-        ) {
-            itemsIndexed(list) { i, g ->
-                val big = i == chosen
-                val s = if (big) AdjustSize.Chosen else AdjustSize.Other
-                Box(Modifier.width(s.width.dp).height(AdjustSize.GradientFoot)) {
-                    GradientCard(g, s, a, Modifier.align(Alignment.BottomStart)) { session.adjustmentGradient(i.toUInt()); read() }
+        // in the editor Done goes back to the library
+        Box(Modifier.offset(stretched(AdjustSize.LibraryDoneX, extra), AdjustSize.LibraryButtonTop)) {
+            DoneDisc(AdjustSize.LibraryButton, a.libraryButton, glyph) { if (editing) { editing = false; colouring = null } else done() }
+        }
+        val g = list.getOrNull(chosen)
+        if (editing && g != null) {
+            GradientEditor(vm, chosen, g, a, { remap() }) { colouring = it }
+        } else {
+            val state = rememberLazyListState()
+            LaunchedEffect(chosen, list.size) { if (list.isNotEmpty()) state.animateScrollToItem(chosen) }
+            LazyRow(
+                Modifier.offset(AdjustSize.StripX, AdjustSize.StripTop).size(stretched(AdjustSize.StripWidth, extra), AdjustSize.StripHeight).clip(SmoothCornerShape(16.dp)).background(a.strip),
+                state = state,
+                contentPadding = PaddingValues(horizontal = (stretched(AdjustSize.StripWidth, extra) - AdjustSize.Chosen.width.dp) / 2),
+                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(AdjustSize.GradientGap),
+                verticalAlignment = Alignment.Top,
+            ) {
+                itemsIndexed(list) { i, gi ->
+                    val big = i == chosen
+                    val s = if (big) AdjustSize.Chosen else AdjustSize.Other
+                    Box(Modifier.width(s.width.dp).height(AdjustSize.GradientFoot)) {
+                        GradientCard(gi, s, if (big) AdjustSize.GradientBand else AdjustSize.OtherBand, a, Modifier.align(Alignment.BottomStart)) {
+                            if (big) editing = true else { session.adjustmentGradient(i.toUInt()); read() }
+                        }
+                    }
                 }
+            }
+        }
+    }
+    val stop = colouring
+    if (editing && stop != null) {
+        val g = list.getOrNull(chosen)
+        val rgb = g?.stops?.getOrNull(stop)?.rgb?.toInt()
+        if (g == null || rgb == null) {
+            colouring = null
+        } else {
+            StopColours(vm, rgb, (top - AdjustSize.PopAbove).coerceAtLeast(0.dp), {
+                vm.gradients.setStopColour(chosen.toUInt(), stop.toUInt(), it.toUInt())
+                remap()
+            }) {
+                vm.usedColour(vm.gradients.list().getOrNull(chosen)?.stops?.getOrNull(stop)?.rgb?.toInt() ?: rgb)
+                colouring = null
             }
         }
     }
 }
 
-/** A gradient's card: its name, the gradient in a band along its foot. */
+/**
+ * The gradient editor in the library's card: the name (renamed as it's typed), the gradient as a
+ * bar with its stops. A tap on a stop opens its colours ([onColour]), elsewhere on the bar adds a
+ * stop there; a drag moves a stop; holding one offers to delete it (two are kept).
+ */
 @Composable
-private fun GradientCard(g: GradientInfo, s: Size, a: AdjustColors, modifier: Modifier, onTap: () -> Unit) {
-    Box(modifier.size(s.width.dp, s.height.dp).clip(RoundedCornerShape(12.dp)).background(a.gradientCard).clickable(onClick = onTap)) {
-        Text(g.name, Modifier.align(Alignment.CenterStart).padding(start = AdjustSize.GradientNameX, bottom = AdjustSize.GradientBand), color = a.gradientName, fontSize = 15.sp, maxLines = 1)
-        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(AdjustSize.GradientBand).background(gradientBrush(g)))
+private fun GradientEditor(vm: PocketViewModel, index: Int, g: GradientInfo, a: AdjustColors, changed: () -> Unit, onColour: (Int) -> Unit) {
+    val c = LocalPocketColors.current
+    val s = AdjustSize
+    val width = stretched(s.EditorWidth, LocalWidthExtra.current)
+    val density = LocalDensity.current
+    var name by remember(index) { mutableStateOf(g.name) }
+    val now by rememberUpdatedState(g)
+    val changedNow by rememberUpdatedState(changed)
+    val colour by rememberUpdatedState(onColour)
+    val barAt = remember { AnchorBox() }
+    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+    Column(Modifier.offset(s.EditorX, s.EditorTop).width(width).clip(SmoothCornerShape(s.EditorCorner))) {
+        Box(Modifier.fillMaxWidth().height(s.NameHeight).background(a.strip), contentAlignment = Alignment.CenterStart) {
+            androidx.compose.foundation.text.BasicTextField(
+                name, { t -> name = t.take(64); if (name.isNotBlank()) vm.gradients.rename(index.toUInt(), name.trim()) }, Modifier.padding(start = s.NameX, end = s.NameX).fillMaxWidth(),
+                textStyle = androidx.compose.ui.text.TextStyle(color = if (c.light) Color.Black else GradientDark.Name, fontSize = 15.sp), singleLine = true,
+                cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
+            )
+        }
+        Canvas(
+            Modifier.fillMaxWidth().height(s.Bar).anchored(barAt, density).pointerInput(index) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    val g0 = now
+                    val positions = g0.stops.map { it.position }
+                    val hit = stopAt(down.position.x.toDp(), positions, width)
+                    val slop = viewConfiguration.touchSlop
+                    var up = false
+                    // still for the long-press time: a hold; lifted first: a tap; else a drag
+                    val early = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                        while (true) {
+                            val ev = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
+                            if (ev == null || !ev.pressed) { up = true; break }
+                            if (kotlin.math.abs(ev.position.x - down.position.x) > slop) break
+                        }
+                    }
+                    if (early == null) {
+                        val bar = barAt.at
+                        if (hit != null && bar != null && g0.stops.size > 2) {
+                            val x = bar.left + stopCentre(positions[hit], width)
+                            vm.menu = glassMenu(listOf(listOf(MenuItem("Delete", PcIcons.MenuTrash, danger = true) {
+                                vm.gradients.deleteStop(index.toUInt(), hit.toUInt())
+                                changedNow()
+                            })), Anchor(x - s.Stop / 2, bar.top, x + s.Stop / 2, bar.bottom), screenHeight)
+                        }
+                        do { val e = awaitPointerEvent() } while (e.changes.any { it.pressed })
+                    } else if (up) {
+                        if (hit != null) colour(hit) else {
+                            vm.gradients.addStop(index.toUInt(), stopPosition(down.position.x.toDp(), width))
+                            changedNow()
+                        }
+                    } else if (hit != null) {
+                        while (true) {
+                            val ev = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            if (!ev.pressed) break
+                            vm.gradients.moveStop(index.toUInt(), hit.toUInt(), stopPosition(ev.position.x.toDp(), width))
+                            changedNow()
+                            ev.consume()
+                        }
+                    }
+                }
+            },
+        ) {
+            drawRect(gradientBrush(g))
+            val r = s.Stop.toPx() / 2f
+            for (st in g.stops) {
+                val at = Offset(stopCentre(st.position, width).toPx(), size.height / 2f)
+                drawCircle(Color(0xFF000000L or st.rgb.toLong()), r - s.StopRing.toPx() / 2f, at)
+                drawCircle(stopRing(st.rgb.toInt()), r - s.StopRing.toPx() / 2f, at, style = Stroke(s.StopRing.toPx()))
+            }
+        }
+    }
+}
+
+/** A stop's colours: the popover at the screen's left with the pickers; a tap outside closes it. */
+@Composable
+private fun StopColours(vm: PocketViewModel, rgb: Int, top: Dp, onPick: (Int) -> Unit, onClose: () -> Unit) {
+    val c = LocalPocketColors.current
+    val s = AdjustSize
+    var tab by remember { mutableStateOf(ColourTab.Disc) }
+    Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { onClose() } })
+    val shape = SmoothCornerShape(s.PopCorner)
+    Box(
+        Modifier.offset(0.dp, top).size(s.PopWidth, s.PopHeight).shadow(14.dp, shape).clip(shape).background(if (c.light) Color(0xFFECECEC) else GradientDark.Pop)
+            .pointerInput(Unit) { detectTapGestures { } },
+    ) {
+        Text("Colors", Modifier.padding(start = s.PopTitleX).paddingFromBaseline(top = s.PopTitleBaseline), color = if (c.light) Color.Black else GradientDark.PopTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        OwnColourPickers(vm, rgb, tab, Modifier.offset(s.PopDiscX, s.PopDiscTop).size(s.PopDisc, s.PopTabsTop - s.PopDiscTop - 4.dp), onPick)
+        // dark, the tabs stand on a bar of their own along the foot
+        if (!c.light) Box(Modifier.offset(y = s.PopTabsTop).fillMaxWidth().height(s.PopHeight - s.PopTabsTop).background(GradientDark.PopTabs))
+        Box(Modifier.offset(y = s.PopTabsTop)) {
+            IconTabs(tab, s.PopTab, s.PopTab, s.PopTab, 46.dp, 42.dp, if (c.light) Color(0xFFC8C8C8) else GradientDark.PopTabChosen, if (c.light) Color(0xFF3B3B3B) else GradientDark.PopGlyph) { tab = it }
+        }
+    }
+}
+
+/** A gradient's card: its name, the gradient in a [band] along its foot. */
+@Composable
+private fun GradientCard(g: GradientInfo, s: Size, band: Dp, a: AdjustColors, modifier: Modifier, onTap: () -> Unit) {
+    Box(modifier.size(s.width.dp, s.height.dp).clip(SmoothCornerShape(12.dp)).background(a.gradientCard).clickable(onClick = onTap)) {
+        Text(g.name, Modifier.align(Alignment.CenterStart).padding(start = AdjustSize.GradientNameX, bottom = band), color = a.gradientName, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(band).background(gradientBrush(g)))
     }
 }
 
@@ -862,7 +1168,7 @@ fun gradientBrush(g: GradientInfo): Brush {
  * Chromatic Aberration's middle ([chroma], window pixels).
  */
 @Composable
-private fun Pucks(shown: AdjustShown, chroma: Offset?) {
+private fun Pucks(shown: AdjustShown, chroma: Offset?, cloneRing: androidx.compose.ui.graphics.ImageBitmap?) {
     val perspective = shown.perspectivePuck?.takeIf { it.size == 4 }
     val clone = shown.clonePuck?.takeIf { it.size >= 2 }
     if (perspective == null && clone == null && chroma == null) return
@@ -879,7 +1185,17 @@ private fun Pucks(shown: AdjustShown, chroma: Offset?) {
             if (directional) drawLine(Color.White.copy(alpha = 0.8f), at, Offset(perspective[2], perspective[3]), 2.dp.toPx())
             puck(at)
         }
-        if (clone != null) puck(Offset(clone[0], clone[1]))
+        if (clone != null) {
+            // a clear ring, black or white pixel by pixel over what it is on (until that is read: black)
+            val at = Offset(clone[0], clone[1])
+            if (cloneRing != null) {
+                drawImage(cloneRing, Offset(at.x - cloneRing.width / 2f, at.y - cloneRing.height / 2f))
+            } else {
+                val r = AdjustSize.ClonePuck.toPx() / 2f
+                drawCircle(Color.Black.copy(alpha = CLONE_SOFT_ALPHA), r, at, style = Stroke(AdjustSize.CloneStroke.toPx() * 2.3f))
+                drawCircle(Color.Black, r, at, style = Stroke(AdjustSize.CloneStroke.toPx()))
+            }
+        }
         if (chroma != null) puck(chroma)
     }
 }

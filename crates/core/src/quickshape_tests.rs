@@ -2620,3 +2620,88 @@ fn a_long_held_line_dragged_about_is_made_again_in_parts_along_it_and_shows_the_
         assert!(parted_pixels * 2 < whole_pixels, "{parted_pixels} pixels made again in parts, {whole_pixels} whole");
     }
 }
+
+/// The phone's kinds per stroke drawn, as measured: a straight stroke a Line alone; an 80 x 50 oval
+/// an Ellipse alone, a near-round loop Ellipse | Circle; a closed box Rectangle | Quadrilateral |
+/// Square | Polyline (the rectangle shown); an open zigzag Polyline | Line; an arc an Arc alone,
+/// a half circle too (which the tablet takes as its ellipse). The tablet's (without it) keep the
+/// arc's line and the box's quadrilateral first.
+#[test]
+fn the_phone_offers_its_own_kinds_for_each_stroke_drawn() {
+    use procraft_engine::quickshape::{ShapeKind as K, recognise};
+    let pts = |f: &dyn Fn(f32) -> (f32, f32), n: usize| -> Vec<Vec2> {
+        (0..=n).map(|i| f(i as f32 / n as f32)).map(|(x, y)| Vec2::new(x, y)).collect()
+    };
+    let round = |rx: f32, ry: f32| pts(&|t| (200.0 + rx * (t * TAU).cos(), 200.0 + ry * (t * TAU).sin()), 120);
+    let edge = |a: (f32, f32), b: (f32, f32), n: usize| -> Vec<Vec2> {
+        (0..n).map(|i| i as f32 / n as f32).map(|t| Vec2::new(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)).collect()
+    };
+    let mut boxed = Vec::new();
+    for (a, b) in [
+        ((100.0, 100.0), (300.0, 100.0)),
+        ((300.0, 100.0), (300.0, 260.0)),
+        ((300.0, 260.0), (100.0, 260.0)),
+        ((100.0, 260.0), (100.0, 100.0)),
+    ] {
+        boxed.extend(edge(a, b, 30));
+    }
+    boxed.push(Vec2::new(100.0, 100.0));
+    let mut zigzag = Vec::new();
+    for (a, b) in [((100.0, 300.0), (160.0, 100.0)), ((160.0, 100.0), (220.0, 300.0)), ((220.0, 300.0), (280.0, 100.0))]
+    {
+        zigzag.extend(edge(a, b, 30));
+    }
+    zigzag.push(Vec2::new(280.0, 100.0));
+    let arc = |turns: f32| {
+        pts(
+            &|t| {
+                (
+                    200.0 - 120.0 * (t * turns * std::f32::consts::TAU).cos(),
+                    300.0 - 120.0 * (t * turns * std::f32::consts::TAU).sin(),
+                )
+            },
+            90,
+        )
+    };
+    let cases: [(&str, Vec<Vec2>, &[K]); 8] = [
+        ("line", edge((50.0, 50.0), (350.0, 120.0), 60), &[K::Line]),
+        ("oval", round(80.0, 50.0), &[K::Ellipse]),
+        ("near round", round(100.0, 96.0), &[K::Ellipse, K::Circle]),
+        ("box", boxed, &[K::Rectangle, K::Quadrilateral, K::Square, K::Polyline]),
+        ("zigzag", zigzag, &[K::Polyline, K::Line]),
+        ("arc", arc(0.4), &[K::Arc]),
+        ("half circle", arc(0.5), &[K::Arc]),
+        // past the phone's threshold (not measured there): the ellipse, a circle where round
+        ("two thirds round", arc(0.67), &[K::Ellipse, K::Circle]),
+    ];
+    for (name, stroke, want) in cases {
+        let found = recognise(&stroke);
+        let tablet: Vec<K> = found.iter().map(|s| s.kind).collect();
+        let phone: Vec<K> = crate::quickshape::phone_choices(found, &stroke).iter().map(|s| s.kind).collect();
+        assert_eq!(phone, want, "{name} (the tablet's {tablet:?})");
+        // the tablet keeps half a turn as its ellipse
+        if name == "half circle" {
+            assert_eq!(tablet.first(), Some(&K::Ellipse), "{name}");
+        }
+    }
+    // the half circle's arc goes from end to end of it, through its top
+    let half = arc(0.5);
+    let shown = crate::quickshape::phone_choices(recognise(&half), &half);
+    let n = &shown[0].nodes;
+    assert!(n[0].distance(Vec2::new(80.0, 300.0)) < 8.0, "{n:?}");
+    assert!(n[2].distance(Vec2::new(320.0, 300.0)) < 8.0, "{n:?}");
+    assert!(n[1].distance(Vec2::new(200.0, 180.0)) < 8.0, "{n:?}");
+    // the box shown as a rectangle round where it was drawn, its square as wide as it is tall
+    let mut boxed = Vec::new();
+    for (a, b) in [
+        ((100.0, 100.0), (300.0, 100.0)),
+        ((300.0, 100.0), (300.0, 260.0)),
+        ((300.0, 260.0), (100.0, 260.0)),
+        ((100.0, 260.0), (100.0, 100.0)),
+    ] {
+        boxed.extend(edge(a, b, 30));
+    }
+    let shown = crate::quickshape::phone_choices(recognise(&boxed), &boxed);
+    let xs: Vec<f32> = shown[0].nodes.iter().map(|p| p.x).collect();
+    assert!(xs.iter().all(|&x| (x - 100.0).abs() < 6.0 || (x - 300.0).abs() < 6.0), "{xs:?}");
+}

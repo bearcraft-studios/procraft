@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -430,7 +429,7 @@ fun CustomCanvasPage(vm: PocketViewModel) {
 /** A card of rows, its rounded corners [Corner][CustomSize.Corner]; its lines between rows show [behind]. */
 @Composable
 private fun Card(k: CustomColors, behind: Color = k.page, content: @Composable () -> Unit) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(CustomSize.Corner)).background(behind)) { content() }
+    Column(Modifier.fillMaxWidth().clip(SmoothCornerShape(CustomSize.Corner)).background(behind)) { content() }
 }
 
 @Composable
@@ -498,7 +497,7 @@ private fun Keypad(
 @Composable
 private fun Key(label: String, fill: Color, ink: Color, size: androidx.compose.ui.unit.TextUnit, x: Dp, y: Dp, width: Dp, height: Dp, onClick: () -> Unit) {
     Box(
-        Modifier.offset(x, y).size(width, height).shadow(1.dp, RoundedCornerShape(CustomSize.KeyCorner)).clip(RoundedCornerShape(CustomSize.KeyCorner))
+        Modifier.offset(x, y).size(width, height).shadow(1.dp, SmoothCornerShape(CustomSize.KeyCorner)).clip(SmoothCornerShape(CustomSize.KeyCorner))
             .background(fill).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {

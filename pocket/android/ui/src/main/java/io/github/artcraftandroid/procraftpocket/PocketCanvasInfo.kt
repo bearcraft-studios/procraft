@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -400,7 +399,7 @@ private fun infoFacts(session: CanvasSession, info: io.github.artcraftandroid.pr
 /** A card of rows: each a name at the left and its value at the right, a point of the page between. */
 @Composable
 private fun InfoRows(k: InfoColors, rows: List<Pair<String, String>>, tall: Dp = InfoSize.Row) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(InfoSize.Corner)).background(k.card)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothCornerShape(InfoSize.Corner)).background(k.card)) {
         rows.forEachIndexed { i, (label, value) ->
             if (i > 0) Box(Modifier.fillMaxWidth().height(InfoSize.Line).background(k.page))
             Row(Modifier.fillMaxWidth().height(tall).padding(horizontal = InfoSize.TextInset), verticalAlignment = Alignment.CenterVertically) {
@@ -414,7 +413,7 @@ private fun InfoRows(k: InfoColors, rows: List<Pair<String, String>>, tall: Dp =
 /** The profiles to change to, in a card; [picked] fills its row with the blue. */
 @Composable
 private fun ProfileList(k: InfoColors, c: PocketColors, names: List<String>, picked: String?, onPick: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(InfoSize.Corner)).background(k.card)) {
+    Column(Modifier.fillMaxWidth().clip(SmoothCornerShape(InfoSize.Corner)).background(k.card)) {
         names.forEachIndexed { i, name ->
             if (i > 0) Box(Modifier.fillMaxWidth().height(InfoSize.Line).background(k.page))
             val on = name == picked

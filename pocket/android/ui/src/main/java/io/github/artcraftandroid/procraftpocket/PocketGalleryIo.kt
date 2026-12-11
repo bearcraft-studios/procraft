@@ -123,6 +123,44 @@ fun writeArtwork(dir: String, format: String, out: File): Boolean = runCatching 
 /** The longest side a picture brought onto the canvas is read at, as the tablet reads one (it is fitted to the canvas). */
 const val INSERT_MOST_SIDE = 4096
 
+/** A video's frames come in at the animation's frame rate, or this one with no animation yet (the tablet's). */
+const val VIDEO_FPS = 15
+
+/** The most frames a video brings (the core's most for a GIF too). */
+const val VIDEO_MOST_FRAMES = 999
+
+private val VIDEO_ENDINGS = listOf(".mp4", ".m4v", ".mov", ".3gp", ".3g2", ".webm", ".mkv")
+
+/** Whether a file of MIME [type] called [name] is a video (its frames come in as frames). */
+fun isVideo(type: String?, name: String?): Boolean =
+    type?.trim()?.startsWith("video/", ignoreCase = true) == true ||
+        name?.trim()?.let { n -> VIDEO_ENDINGS.any { n.endsWith(it, ignoreCase = true) } } == true
+
+/**
+ * The times (microseconds) a video [ms] long gives frames at, [fps] a second from its start: at
+ * least one, at most [VIDEO_MOST_FRAMES].
+ */
+fun videoFrameTimes(ms: Long, fps: Int): List<Long> {
+    val rate = fps.coerceIn(1, 60)
+    val count = (ms.coerceAtLeast(0L) * rate / 1000L).coerceIn(1L, VIDEO_MOST_FRAMES.toLong()).toInt()
+    return List(count) { i -> i * 1_000_000L / rate }
+}
+
+/** A video frame's straight RGBA pixels, at most [most] on a side (frames are opaque: straight and premultiplied agree). */
+fun frameImage(frame: Bitmap, most: Int = INSERT_MOST_SIDE): ThumbnailImage {
+    val scale = minOf(1f, most / maxOf(frame.width, frame.height).toFloat())
+    val sized = if (scale < 1f) Bitmap.createScaledBitmap(frame, (frame.width * scale).toInt().coerceAtLeast(1), (frame.height * scale).toInt().coerceAtLeast(1), true) else frame
+    val argb = if (sized.config == Bitmap.Config.ARGB_8888) sized else sized.copy(Bitmap.Config.ARGB_8888, false)
+    try {
+        val bytes = ByteBuffer.allocate(argb.width * argb.height * 4)
+        argb.copyPixelsToBuffer(bytes)
+        return ThumbnailImage(argb.width.toUInt(), argb.height.toUInt(), bytes.array())
+    } finally {
+        if (argb !== frame) argb.recycle()
+        if (sized !== frame && sized !== argb) sized.recycle()
+    }
+}
+
 /** Whether a file of MIME [type] called [name] is a GIF (a moving one's frames come in as frames). */
 fun isGif(type: String?, name: String?): Boolean =
     type.equals("image/gif", ignoreCase = true) || name?.trim()?.endsWith(".gif", ignoreCase = true) == true

@@ -86,6 +86,70 @@ pub struct QuickShapeInfo {
     pub anchors: Vec<QuickShapeAnchor>,
 }
 
+/// The kinds the phone offers for a stroke whose shapes `found` were recognised (the first
+/// shown), as measured: a box drawn closed snaps to a rectangle, offering it, the quadrilateral of
+/// its corners, a square and a polyline; an arc offers only itself, and so does an open stroke
+/// going less than [`PHONE_ROUND_COVERS`] round the ellipse it fits (a half circle drawn is an
+/// arc there); an ellipse itself, with a circle where round. The rest as found (a line; a
+/// zigzag's polyline with a line).
+pub(crate) fn phone_choices(found: Vec<Shape>, drawn: &[Vec2]) -> Vec<Shape> {
+    let Some(first) = found.first() else { return found };
+    match first.kind {
+        ShapeKind::Quadrilateral => {
+            let rect = first.as_kind(ShapeKind::Rectangle, drawn);
+            let square = rect.as_kind(ShapeKind::Square, drawn);
+            let polyline = first.as_kind(ShapeKind::Polyline, drawn);
+            vec![rect, first.clone(), square, polyline]
+        }
+        ShapeKind::Arc => vec![first.clone()],
+        ShapeKind::Ellipse if turns_round(first, drawn) < PHONE_ROUND_COVERS => {
+            let arc = first.as_kind(ShapeKind::Arc, drawn);
+            vec![if arc.kind == ShapeKind::Arc { arc } else { first.clone() }]
+        }
+        // an ellipse never offers the corners of a box, only a circle where it is round enough
+        ShapeKind::Ellipse => {
+            let (_, a, b) = first.ellipse_frame();
+            let round = a.length().min(b.length()) / a.length().max(b.length()).max(1e-3);
+            let mut out = vec![first.clone()];
+            if round > ROUND_ENOUGH {
+                out.push(first.as_kind(ShapeKind::Circle, drawn));
+            }
+            out
+        }
+        _ => found,
+    }
+}
+
+/// How round an ellipse is (its short axis over its long) to offer a circle too, as the tablet's.
+const ROUND_ENOUGH: f32 = 0.75;
+
+/// How far round the ellipse it fits (a share of a whole turn) an open stroke goes on the phone
+/// before it is that ellipse rather than an arc of it: a half circle drawn there was an arc (the
+/// tablet takes half a turn as the ellipse). Where past half a turn the phone turns to the
+/// ellipse wasn't measured; this keeps a hand's half circle, which runs a little over, an arc.
+const PHONE_ROUND_COVERS: f32 = 0.6;
+
+/// How far `drawn` goes round the middle of `ellipse`, in whole turns (measured in the ellipse's
+/// own frame, so as evenly round a flat one as a round one).
+fn turns_round(ellipse: &Shape, drawn: &[Vec2]) -> f32 {
+    let (c, a, b) = ellipse.ellipse_frame();
+    let (aa, bb) = (a.dot(a), b.dot(b));
+    if aa <= 0.0 || bb <= 0.0 {
+        return 1.0;
+    }
+    let mut total = 0.0f32;
+    let mut last: Option<f32> = None;
+    for &p in drawn.iter().filter(|p| p.is_finite()) {
+        let d = p - c;
+        let angle = (d.dot(b) / bb).atan2(d.dot(a) / aa);
+        if let Some(was) = last {
+            total += (angle - was + PI).rem_euclid(TAU) - PI;
+        }
+        last = Some(angle);
+    }
+    total.abs() / TAU
+}
+
 /// A snapped stroke being shown and edited.
 pub(crate) struct ShapeEdit {
     shape: Shape,
@@ -1011,6 +1075,9 @@ impl State {
     /// What a stroke snapped to: the shapes it looks like, a curve first where a plugin offers one.
     fn recognised(&self, line: &[Vec2]) -> Vec<Shape> {
         let mut found = recognise(line);
+        if self.phone_shapes {
+            found = phone_choices(found, line);
+        }
         let best = found.first().map_or(-1, |s| shape_number(s.kind));
         if let Some(curve) = self.plugin_curve(line, best) {
             found.insert(0, curve);
@@ -1330,6 +1397,12 @@ impl CanvasSession {
     /// [`crate::Shared::read_seen`]).
     pub fn quickshape_info(&self) -> Option<QuickShapeInfo> {
         self.shared.read_seen(crate::State::shape_info, |seen| &mut seen.shape)
+    }
+
+    /// Whether a snapped stroke offers the phone's kinds ([`phone_choices`]) rather than the
+    /// tablet's.
+    pub fn set_quickshape_phone(&self, on: bool) {
+        self.shared.lock().phone_shapes = on;
     }
 
     /// Shows the snapped shape as `kind` instead.

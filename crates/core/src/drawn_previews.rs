@@ -205,6 +205,7 @@ fn looks(brush: &Brush) -> Brush {
         name: String::new(),
         notches: Default::default(),
         sliders: [None; 3],
+        pressures: [None; 3],
         thumbnail: None,
         author: None,
         reset_point: None,

@@ -19,6 +19,17 @@ use crate::{CanvasSession, MobileError};
 const GIF_BATCH_BYTES: usize = 256 << 20;
 /// How many pixels, from all the frames, a shared GIF palette is made from.
 const GIF_PALETTE_SAMPLES: usize = 1 << 18;
+/// The alpha from which a GIF keeps a pixel of its own accord: half opaque.
+const GIF_HALF_CUT: u8 = 128;
+
+/// The alpha (1..255) from which a GIF keeps a pixel at alpha threshold `threshold` (0..1): half
+/// opaque at 0.5, as a GIF keeps them of its own accord; any coverage at 0, only whole at 1.
+pub(crate) fn gif_alpha_cut(threshold: f32) -> u8 {
+    if threshold.is_nan() {
+        return GIF_HALF_CUT;
+    }
+    (threshold.clamp(0.0, 1.0) * 255.0).round().clamp(1.0, 255.0) as u8
+}
 
 /// The frames: the visible top-level layers and groups, bottom first.
 fn frames(doc: &Document) -> Vec<LayerId> {
@@ -141,8 +152,25 @@ impl CanvasSession {
         per_frame_palette: bool,
         transparent: bool,
     ) -> Result<(), MobileError> {
+        self.export_gif_threshold(path, max_side, fps, dither, per_frame_palette, transparent, 0.5)
+    }
+
+    /// As [`CanvasSession::export_gif`], a pixel kept (the rest left clear) where it is at least
+    /// `alpha_threshold` (0..1) opaque: half at 0.5, as `export_gif` keeps them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_gif_threshold(
+        &self,
+        path: String,
+        max_side: u32,
+        fps: f32,
+        dither: bool,
+        per_frame_palette: bool,
+        transparent: bool,
+        alpha_threshold: f32,
+    ) -> Result<(), MobileError> {
         let run = self.begin_export("animated GIF");
-        let made = self.write_gif(&run, &path, max_side, fps, dither, per_frame_palette, transparent);
+        let cut = gif_alpha_cut(alpha_threshold);
+        let made = self.write_gif(&run, &path, max_side, fps, dither, per_frame_palette, transparent, cut);
         run.end(made, |_| crate::project::file_said(&path))
     }
 
@@ -166,6 +194,7 @@ impl CanvasSession {
         dither: bool,
         per_frame_palette: bool,
         transparent: bool,
+        cut: u8,
     ) -> Result<(), MobileError> {
         let units = sequence(&self.shared.lock().doc);
         run.say(&format!("{} frames, {} at most", units.len(), max_side));
@@ -176,7 +205,7 @@ impl CanvasSession {
         let (mut gif, start): (Option<GifWriter>, f32) = if per_frame_palette {
             (None, 0.0)
         } else {
-            (self.shared_palette_gif(run, &units, transparent, max_side)?, 0.45)
+            (self.shared_palette_gif(run, &units, transparent, max_side, cut)?, 0.45)
         };
         // drawn a few at a time (a frame to a core, as many as fit in GIF_BATCH_BYTES), each few
         // made into the GIF's frames side by side, then added in order
@@ -188,7 +217,7 @@ impl CanvasSession {
                 .iter()
                 .skip(next)
                 .take(few)
-                .map(|&unit| self.render_frame(unit, transparent, max_side))
+                .map(|&unit| self.gif_frame(unit, transparent, max_side, cut))
                 .collect::<Result<Vec<_>, _>>()?;
             next += frames.len();
             let Some(&(w, h, _)) = frames.first() else { break };
@@ -272,6 +301,7 @@ impl CanvasSession {
         units: &[LayerId],
         transparent: bool,
         max_side: u32,
+        cut: u8,
     ) -> Result<Option<GifWriter>, MobileError> {
         // a held frame is drawn once, however many places it holds
         let mut seen = std::collections::HashSet::new();
@@ -282,7 +312,7 @@ impl CanvasSession {
         let mut size = None;
         for (k, &unit) in units.iter().enumerate() {
             run.stage("making the palette", format!("{} of {}", k + 1, units.len()))?;
-            let (w, h, rgba) = self.render_frame(unit, transparent, max_side)?;
+            let (w, h, rgba) = self.gif_frame(unit, transparent, max_side, cut)?;
             size.get_or_insert((w, h));
             let pixels = rgba.as_chunks::<4>().0;
             let step = (pixels.len() / per_frame).max(1);
@@ -290,6 +320,24 @@ impl CanvasSession {
             self.exported(0.45 * (k + 1) as f32 / units.len() as f32);
         }
         Ok(size.map(|(w, h)| GifWriter::shared(w, h, &samples)))
+    }
+
+    /// [`CanvasSession::render_frame`] for a GIF: with the background left out, each pixel at
+    /// least `cut` opaque made whole and the rest clear (a GIF keeps those half opaque or more).
+    fn gif_frame(
+        &self,
+        unit: LayerId,
+        transparent: bool,
+        max_side: u32,
+        cut: u8,
+    ) -> Result<(u32, u32, Vec<u8>), MobileError> {
+        let (w, h, mut rgba) = self.render_frame(unit, transparent, max_side)?;
+        if transparent && cut != GIF_HALF_CUT {
+            for p in rgba.as_chunks_mut::<4>().0 {
+                p[3] = if p[3] >= cut { 255 } else { 0 };
+            }
+        }
+        Ok((w, h, rgba))
     }
 
     /// `unit` with a background and a foreground frame and no other (the background too unless

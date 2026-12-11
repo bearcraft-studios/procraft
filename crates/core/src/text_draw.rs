@@ -965,8 +965,28 @@ pub(crate) fn word_at(text: &str, index: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// How wide the ring round chosen letters is, as a fraction of the text's size.
-const CHOSEN_RING: f32 = 0.08;
+/// Whose ring goes round chosen letters: each app's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChosenRing {
+    /// The tablet's: a stroke [`TABLET_RING`] of the text's size, at least a pixel.
+    Tablet,
+    /// The phone's, as measured: it shows [`PHONE_RING`] of the text's size outside the letters
+    /// (about 0.4 of a regular stem), never under [`PHONE_RING_LEAST`] canvas pixels.
+    Phone,
+}
+
+const TABLET_RING: f32 = 0.08;
+const PHONE_RING: f32 = 0.05;
+const PHONE_RING_LEAST: f32 = 6.5;
+
+/// The stroke round a chosen letter's outline at `size` (canvas pixels). Half of it lies under the
+/// letter drawn again over it, so the phone's is twice the ring that shows.
+pub(crate) fn chosen_ring_stroke(size: f32, rule: ChosenRing) -> f32 {
+    match rule {
+        ChosenRing::Tablet => (size * TABLET_RING).max(1.0),
+        ChosenRing::Phone => 2.0 * (size * PHONE_RING).max(PHONE_RING_LEAST),
+    }
+}
 
 /// The most pixels the picture of chosen letters takes (64 MB): one bigger isn't made, as a
 /// phone may not have the memory for it (nor for the app's copy of it).
@@ -985,9 +1005,20 @@ pub struct TextPicture {
 
 /// The letters from character `start` to `end` of the text, chosen: ringed in `ring` (ARGB) with
 /// the letters over it in their own colour, cut to their lines' height; none if no letters are,
-/// or if the picture would be bigger than [`CHOSEN_MOST`]. Vertical text shows none.
+/// or if the picture would be bigger than [`CHOSEN_MOST`]. Vertical text shows none. The tablet's
+/// ring; the phone app takes [`draw_chosen_text_phone`].
 #[uniffi::export]
 pub fn draw_chosen_text(info: TextInfo, start: u32, end: u32, ring: u32) -> Option<TextPicture> {
+    chosen_text(info, start, end, ring, ChosenRing::Tablet)
+}
+
+/// [`draw_chosen_text`] with the phone's ring round the letters.
+#[uniffi::export]
+pub fn draw_chosen_text_phone(info: TextInfo, start: u32, end: u32, ring: u32) -> Option<TextPicture> {
+    chosen_text(info, start, end, ring, ChosenRing::Phone)
+}
+
+fn chosen_text(info: TextInfo, start: u32, end: u32, ring: u32, rule: ChosenRing) -> Option<TextPicture> {
     let (start, end) = (start.min(end) as usize, start.max(end) as usize);
     if info.vertical || start == end {
         return None;
@@ -1047,7 +1078,7 @@ pub fn draw_chosen_text(info: TextInfo, start: u32, end: u32, ring: u32) -> Opti
     for line in &laid.lines {
         for glyph in line.glyphs.iter().filter(|g| chosen(line.paragraph, g)) {
             let Some(look) = laid.looks.get(glyph.metadata) else { continue };
-            let width = (look.size * CHOSEN_RING).max(1.0);
+            let width = chosen_ring_stroke(look.size, rule);
             let baseline = oy + line.baseline - look.raise;
             let Some((image, x0, y0)) = glyph_image(f, glyph, ox, baseline, Some(width)) else { continue };
             each_pixel(&image, x0, y0, |px, py, c| {

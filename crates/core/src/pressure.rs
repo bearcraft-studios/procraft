@@ -19,6 +19,9 @@ pub(crate) struct Pressing {
     pub(crate) given: bool,
     /// The last pressure given, which predicted input takes.
     last: Option<f32>,
+    /// A finger's stroke pressed as its tool's Pressure slider stands (see
+    /// [`crate::CanvasSession::set_finger_pressure`]).
+    slid: Option<f32>,
     /// How far its pressure grows from nothing at its start and falls to nothing at its end,
     /// window points.
     pub(crate) tapers: [f32; 2],
@@ -88,7 +91,17 @@ impl State {
         // a stroke starts with nothing given, whatever the last was given
         if let Some(pointer) = pointer {
             let first_ms = samples.first().map_or(0.0, |s| s.time_ms);
-            self.pressing = Pressing { pointer: pointer_number(pointer), first_ms, ..Pressing::default() };
+            let slid = (pointer == PointerKind::Finger && self.finger_pressure).then(|| self.shown_sliders().pressure);
+            self.pressing = Pressing { pointer: pointer_number(pointer), first_ms, slid, ..Pressing::default() };
+        }
+        // a finger on the phone presses as its Pressure slider stands, each sample alike (the
+        // plugins may press it otherwise after)
+        if let Some(pressure) = self.pressing.slid {
+            for s in samples.iter_mut() {
+                s.pressure = pressure;
+            }
+            self.pressing.given = true;
+            self.pressing.last = Some(pressure);
         }
         let Some(hooks) = self.hooks.clone().filter(|h| h.listens(crate::plugin_run::Hook::Pressure)) else { return };
         let per_point = if self.display_scale > 0.0 { 1.0 / self.display_scale } else { 1.0 };
@@ -106,7 +119,8 @@ impl State {
             };
             let said = hooks.pressure(asked);
             if first {
-                p.given = said.is_some() && !matches!(pointer, Some(PointerKind::Stylus | PointerKind::StylusEraser));
+                p.given = p.slid.is_some()
+                    || (said.is_some() && !matches!(pointer, Some(PointerKind::Stylus | PointerKind::StylusEraser)));
             }
             // a sample the plugins leave, in a stroke drawn with the pressure given, takes the last
             if let Some(pressure) = said.or(p.last.filter(|_| p.given)) {

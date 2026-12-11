@@ -17,12 +17,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -39,7 +39,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.core.Adjustment
 import io.github.artcraftandroid.procraft.core.CanvasSession
-import io.github.artcraftandroid.procraft.core.Interpolation
 import io.github.artcraftandroid.procraft.core.SelectKind
 import io.github.artcraftandroid.procraft.core.SelectTouch
 import io.github.artcraftandroid.procraft.core.SelectionDisplay
@@ -63,8 +62,18 @@ val ADJUSTMENT_GROUPS: List<List<Pair<Adjustment, String>>> = listOf(
 )
 
 /**
+ * A tap on an adjustment: on a text layer ([onTextLayer]) it [ask]s to rasterize the layer first, as
+ * painting does, and [begin]s once rasterized (Cancel leaves it, Edit Text edits the words); on any
+ * other layer it begins at once.
+ */
+fun adjustmentTap(onTextLayer: Boolean, ask: (then: () -> Unit) -> Unit, begin: () -> Unit) {
+    if (onTextLayer) ask(begin) else begin()
+}
+
+/**
  * Adjustments: the list in its grouped cards; a tap starts that adjustment on the current layer
- * (nothing, on an empty one) and shows its bar or card at the bottom ([AdjustmentPanel]).
+ * (nothing, on an empty one; on a text layer, once it is rasterized: [adjustmentTap]) and shows its
+ * bar or card at the bottom ([AdjustmentPanel]).
  */
 @Composable
 fun AdjustmentsSheet(vm: PocketViewModel, session: CanvasSession) {
@@ -73,17 +82,31 @@ fun AdjustmentsSheet(vm: PocketViewModel, session: CanvasSession) {
     var ended by remember { mutableStateOf(false) }
     DisposableEffect(open) {
         val was = open
-        // leaving with an adjustment open keeps it, as Done does
-        onDispose { if (was != null && !ended) session.adjustmentEnd(true) }
+        // Clone open: the cluster's Paint button shows Clone's glyph
+        vm.cloning = was?.first == Adjustment.CLONE
+        onDispose {
+            vm.cloning = false
+            // leaving with an adjustment open keeps it, as Done does
+            if (was != null && !ended) session.adjustmentEnd(true)
+        }
     }
     val adjusting = open
     if (adjusting == null) {
         PocketSheet(detent, { detent = it }, { vm.open(null) }) {
-            SheetHeader("Adjustments")
+            SheetHeader("Adjustments", titleX = PocketSize.AdjustmentsTitleX)
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 for (group in ADJUSTMENT_GROUPS) {
                     RowGroup {
-                        for (a in group) GroupRow(a.second, onClick = { if (session.adjustmentStart(a.first)) { ended = false; open = a } })
+                        for (a in group) {
+                            GroupRow(a.second, onClick = {
+                                adjustmentTap(vm.textLayerInUse(), { then -> vm.askRasterize(then) }) {
+                                    if (session.adjustmentStart(a.first)) {
+                                        ended = false
+                                        open = a
+                                    }
+                                }
+                            })
+                        }
                     }
                 }
             }
@@ -119,6 +142,20 @@ fun SelectionSheet(vm: PocketViewModel, session: CanvasSession) {
         onDispose { session.setTouchSelecting(null) }
     }
     DisposableEffect(Unit) { onDispose { session.closeSelectionTool(false) } }
+    var page by remember { mutableStateOf(SelectionPage.Tools) }
+    if (page != SelectionPage.Tools) {
+        val feather = page == SelectionPage.Feather
+        // leaving Feather (Back, the sheet pulled down or closed) makes its feathering one step
+        DisposableEffect(page) { onDispose { if (feather) vm.featherDone() } }
+        ToolSheet(vm, true, { if (!it) page = SelectionPage.Tools }, SelectionPageSize.Tall) {
+            if (feather) {
+                FeatherPage(vm.featherAmount, { vm.featherTo(it) }) { page = SelectionPage.Tools }
+            } else {
+                SavedSelectionsPage(vm.savedSelections, selected, { vm.saveSelection() }, { vm.loadSelection(it) }) { page = SelectionPage.Tools }
+            }
+        }
+        return
+    }
     ToolSheet(vm, tall, { tall = it }) {
         Segmented(SELECT_KINDS.map { it.second }, kind, stretched(if (tall) PocketSize.SegmentedTallWidth else PocketSize.SegmentedSmallWidth, LocalWidthExtra.current), if (tall) PocketSize.SegmentedTallHeight else PocketSize.SegmentedSmallHeight) { kind = it }
         if (tall) {
@@ -130,8 +167,12 @@ fun SelectionSheet(vm: PocketViewModel, session: CanvasSession) {
                 tool(PcIcons.ColorFill, true) { session.setSelectionDisplay(SelectionDisplay.COLOUR_FILL) },
                 tool(PcIcons.ClearSelection, selected) { session.selectNone(); vm.changed() },
             ), lit = if (removing) 1 else 0)
-            RowGroup { GroupRow("Feather", enabled = selected) { Chevron() } }
-            RowGroup { GroupRow("Save & Load", enabled = selected) { Chevron() } }
+            RowGroup {
+                GroupRow("Feather", enabled = selected, onClick = { vm.featherBegin(); page = SelectionPage.Feather }) { Chevron() }
+            }
+            RowGroup {
+                GroupRow("Save & Load", enabled = selected, onClick = { vm.refreshSavedSelections(); page = SelectionPage.Saved }) { Chevron() }
+            }
         }
     }
 }
@@ -139,17 +180,23 @@ fun SelectionSheet(vm: PocketViewModel, session: CanvasSession) {
 /** The transform kinds, in order (Freeform first chosen). */
 val TRANSFORM_KINDS = listOf(TransformKind.FREEFORM to "Freeform", TransformKind.UNIFORM to "Uniform", TransformKind.DISTORT to "Distort", TransformKind.WARP to "Warp")
 
-/** Transform: a small sheet of the four kinds; pulled up, Snapping, the flips, Rotate 45°, Fit and Reset, then Interpolation. */
+/**
+ * Transform: a small sheet of the four kinds; pulled up, Snapping, the flips, Rotate 45°, Fit and
+ * Reset, then Interpolation. Snapping and Interpolation open their pages in the sheet, Back
+ * returning; both kept between runs.
+ */
 @Composable
 fun TransformSheet(vm: PocketViewModel, session: CanvasSession) {
     var tall by remember { mutableStateOf(false) }
     var kind by remember { mutableIntStateOf(0) }
-    var interpolation by remember { mutableStateOf(Interpolation.BILINEAR) }
+    var page by remember { mutableStateOf(TransformPage.Tools) }
     DisposableEffect(Unit) {
         // the box drawn over the canvas; a warp lays its mesh over what began
         val first = TRANSFORM_KINDS[kind].first
+        session.transformSetInterpolation(vm.transformInterpolation)
+        session.transformSetGuides(vm.transformGuides)
         vm.showTransform(session.transformBegin()?.let { session.transformSetKind(first) ?: it }, first)
-        session.setTouchTransforming(TransformTouch(false))
+        session.setTouchTransforming(TransformTouch(vm.advancedMesh))
         onDispose {
             session.setTouchTransforming(null)
             session.transformEnd(true)
@@ -157,9 +204,22 @@ fun TransformSheet(vm: PocketViewModel, session: CanvasSession) {
             vm.changed()
         }
     }
+    // a warp's touches take all 16 of its points with the Advanced Mesh, only its corners without
+    LaunchedEffect(vm.advancedMesh) { session.setTouchTransforming(TransformTouch(vm.advancedMesh)) }
     fun act(a: TransformAction) {
         vm.showTransform(session.transformApply(a))
         vm.changed()
+    }
+    if (page != TransformPage.Tools) {
+        val snapping = page == TransformPage.Snapping
+        ToolSheet(vm, true, { if (!it) page = TransformPage.Tools }, if (snapping) TransformPageSize.SnappingTall else TransformPageSize.InterpolationTall) {
+            if (snapping) {
+                SnappingPage(vm.transformGuides, { vm.changeTransformGuides(it) }) { page = TransformPage.Tools }
+            } else {
+                InterpolationPage(vm.transformInterpolation, { vm.chooseInterpolation(it) }) { page = TransformPage.Tools }
+            }
+        }
+        return
     }
     ToolSheet(vm, tall, { tall = it }) {
         Segmented(TRANSFORM_KINDS.map { it.second }, kind, stretched(if (tall) PocketSize.SegmentedTallWidth else PocketSize.SegmentedSmallWidth, LocalWidthExtra.current), if (tall) PocketSize.SegmentedTallHeight else PocketSize.SegmentedSmallHeight) {
@@ -167,45 +227,60 @@ fun TransformSheet(vm: PocketViewModel, session: CanvasSession) {
             vm.showTransform(session.transformSetKind(TRANSFORM_KINDS[it].first), TRANSFORM_KINDS[it].first)
         }
         if (tall) {
+            // a warp has the Advanced Mesh in Snapping's place, blue while on
+            val warp = TRANSFORM_KINDS[kind].first == TransformKind.WARP
+            val names = transformToolNames(warp)
             ToolIcons(listOf(
-                tool(PcIcons.Snapping, true) {},
-                tool(PcIcons.FlipHorizontal, true) { act(TransformAction.FLIP_HORIZONTAL) },
-                tool(PcIcons.FlipVertical, true) { act(TransformAction.FLIP_VERTICAL) },
-                tool(PcIcons.Rotate45, true) { act(TransformAction.ROTATE45) },
-                tool(PcIcons.FitToCanvas, true) { act(TransformAction.FIT_TO_CANVAS) },
-                tool(PcIcons.TransformReset, true) { act(TransformAction.RESET) },
-            ), lit = -1)
+                if (warp) tool(PcIcons.AdvancedMesh, true, names[0]) { vm.toggleAdvancedMesh() } else tool(PcIcons.Snapping, true, names[0]) { page = TransformPage.Snapping },
+                tool(PcIcons.FlipHorizontal, true, names[1]) { act(TransformAction.FLIP_HORIZONTAL) },
+                tool(PcIcons.FlipVertical, true, names[2]) { act(TransformAction.FLIP_VERTICAL) },
+                tool(PcIcons.Rotate45, true, names[3]) { act(TransformAction.ROTATE45) },
+                tool(PcIcons.FitToCanvas, true, names[4]) { act(TransformAction.FIT_TO_CANVAS) },
+                tool(PcIcons.TransformReset, true, names[5]) { act(TransformAction.RESET) },
+            ), lit = if (warp && vm.advancedMesh) 0 else -1)
             RowGroup {
-                GroupRow("Interpolation: ${interpolation.name.lowercase().replaceFirstChar { it.uppercase() }}", onClick = {
-                    interpolation = Interpolation.entries[(interpolation.ordinal + 1) % Interpolation.entries.size]
-                    session.transformSetInterpolation(interpolation)
-                }) { Chevron() }
+                GroupRow(interpolationRowText(vm.transformInterpolation), onClick = { page = TransformPage.Interpolation }) { Chevron() }
             }
         }
     }
 }
 
-/** A tool's sheet: small (only its kinds) or, pulled up, tall. */
+/** Selection's sheet shows its tools, or the Feather or Save & Load page. */
+enum class SelectionPage { Tools, Feather, Saved }
+
+/** Transform's sheet shows its tools, or the Snapping or Interpolation page. */
+enum class TransformPage { Tools, Snapping, Interpolation }
+
+/** A tool's sheet: small (only its kinds) or, pulled up, tall ([pageTall] for a page of it). */
 @Composable
-private fun ToolSheet(vm: PocketViewModel, tall: Boolean, onTall: (Boolean) -> Unit, content: @Composable () -> Unit) {
+private fun ToolSheet(vm: PocketViewModel, tall: Boolean, onTall: (Boolean) -> Unit, pageTall: Dp? = null, content: @Composable () -> Unit) {
+    val high = pageTall ?: 259.dp
     PocketSheet(
         if (tall) Detent.Half else Detent.Small, { onTall(it == Detent.Half) }, { vm.open(null) },
-        detents = listOf(Detent.Small, Detent.Half), height = if (tall) 259.dp else 93.dp, cardHeight = if (tall) 259.dp else 93.dp,
+        detents = listOf(Detent.Small, Detent.Half), height = if (tall) high else 93.dp, cardHeight = if (tall) high else 93.dp,
     ) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) { content() }
     }
 }
 
-private fun tool(icon: ImageVector, enabled: Boolean, act: () -> Unit) = Triple(icon, enabled, act)
+/** A button of a tool sheet's row: its glyph, whether it can be used, its name (said aloud) and what it does. */
+private class Tool(val icon: ImageVector, val enabled: Boolean, val name: String?, val act: () -> Unit)
+
+private fun tool(icon: ImageVector, enabled: Boolean, name: String? = null, act: () -> Unit) = Tool(icon, enabled, name, act)
+
+/** Transform's row of buttons, pulled up: a warp has the Advanced Mesh where the others have Snapping. */
+fun transformToolNames(warp: Boolean): List<String> =
+    listOf(if (warp) "Advanced Mesh" else "Snapping", "Flip Horizontal", "Flip Vertical", "Rotate 45°", "Fit to Canvas", "Reset")
 
 @Composable
-private fun ToolIcons(icons: List<Triple<ImageVector, Boolean, () -> Unit>>, lit: Int) {
+private fun ToolIcons(icons: List<Tool>, lit: Int) {
     val c = LocalPocketColors.current
     val pitch = spread(PocketSize.ToolIconPitch, icons.size, LocalWidthExtra.current)
     Row(Modifier.padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(pitch - PocketSize.ToolIconWidth)) {
-        icons.forEachIndexed { i, (icon, enabled, act) ->
-            Box(Modifier.size(PocketSize.ToolIconWidth, PocketSize.ToolIconHeight).clickable(enabled = enabled, onClick = act), contentAlignment = Alignment.Center) {
-                Icon(icon, null, Modifier.size(36.dp), tint = when {
+        icons.forEachIndexed { i, t ->
+            val enabled = t.enabled
+            Box(Modifier.size(PocketSize.ToolIconWidth, PocketSize.ToolIconHeight).clickable(enabled = enabled, onClick = t.act), contentAlignment = Alignment.Center) {
+                Icon(t.icon, t.name, Modifier.size(36.dp), tint = when {
                     !enabled -> c.glyph.copy(alpha = 0.3f)
                     i == lit -> c.accent
                     else -> c.glyph
@@ -220,13 +295,29 @@ private fun Chevron() {
     Icon(PcIcons.ChevronRight, null, Modifier.size(20.dp), tint = LocalPocketColors.current.secondaryText)
 }
 
-/** One row of Actions: a plain one (a tap does it), one with a switch, or one with a value at the right. */
+/**
+ * One row of Actions: a plain one (a tap does it), one with a switch, or one with a value at the
+ * right; first in its card, a section's header standing over the card.
+ */
 sealed class ActionRow(val name: String) {
+    class Header(name: String) : ActionRow(name)
     class Plain(name: String, val enabled: Boolean = true, val act: () -> Unit = {}) : ActionRow(name)
     class Switch(name: String, val on: Boolean, val change: (Boolean) -> Unit) : ActionRow(name)
     class Value(name: String, val value: String, val act: () -> Unit = {}) : ActionRow(name)
     class Slider(name: String, val value: Float, val change: (Float) -> Unit) : ActionRow(name)
 }
+
+/** Export time-lapse video: all of it, or cut to 30 seconds (a tap beside the alert: neither). */
+private fun askTimeLapseLength(vm: PocketViewModel, session: CanvasSession?) {
+    val s = session ?: return
+    vm.alert = AlertShown(
+        "Video length", "Export the whole time-lapse, or a 30-second cut of it.", "30 Seconds", danger = false,
+        other = "Full length", onOther = { vm.exports.shareTimeLapse(s, vm.timeLapse, null) }, icon = PcIcons.Clock,
+    ) { vm.exports.shareTimeLapse(s, vm.timeLapse, TIME_LAPSE_CUT_SECONDS) }
+}
+
+/** A cut time-lapse's length, seconds. */
+const val TIME_LAPSE_CUT_SECONDS = 30
 
 /** Actions' tabs, in order. */
 enum class ActionsTab(val label: String) { Add("Add"), Canvas("Canvas"), Share("Share"), Video("Video"), Prefs("Prefs"), Help("Help") }
@@ -252,8 +343,14 @@ val ADD_ROWS = listOf("Insert a file" to AddAsk.Document, "Insert a photo" to Ad
 /** What the row (or round button) called [name] asks for, if it is one of Add's. */
 fun addAsk(name: String): AddAsk? = ADD_ROWS.firstOrNull { it.first == name }?.second
 
-/** The kinds of file Insert a file offers: pictures (a moving GIF's frames come in as frames). */
-val ADD_FILE_TYPES = listOf("image/*")
+/** The kinds of file Insert a file offers: pictures and videos (a video's or a moving GIF's frames come in as frames). */
+val ADD_FILE_TYPES = listOf("image/*", "video/*")
+
+/**
+ * New text on the phone is the tablet's on screen made smaller by this: letters 40.6 points tall
+ * and a box 310 points wide (shot 63) where the tablet's are 64 and 488.4, whatever the zoom.
+ */
+const val NEW_TEXT_SCALE = 0.6345f
 
 /** Of the text styles [faces] (name, weight, slanted), the upright one nearest medium (500): new text's. */
 fun mediumStyle(faces: List<Triple<String, Int, Boolean>>): String =
@@ -302,14 +399,13 @@ fun actionGroups(tab: ActionsTab, vm: PocketViewModel, session: CanvasSession?, 
             listOf(ActionRow.Plain("Canvas information") { vm.openCanvasInfo() }),
         )
     }
-    ActionsTab.Share -> listOf(
-        listOf("ProCraft", "PSD", "PDF", "JPEG", "PNG", "TIFF").map { ActionRow.Plain(it) },
-        listOf("PDF", "PNG Files", "Animated GIF", "Animated PNG", "Animated MP4", "Animated HEVC").map { ActionRow.Plain(it) },
-    )
+    ActionsTab.Share -> SHARE_SECTIONS.map { (header, rows) ->
+        listOf<ActionRow>(ActionRow.Header(header)) + rows.map { row -> ActionRow.Plain(row.label) { shareRow(vm, session, row) } }
+    }
     ActionsTab.Video -> listOf(
         listOf(ActionRow.Plain("Time-lapse Replay") { vm.openReplay() }),
         listOf(ActionRow.Switch("Time-lapse Recording", vm.timeLapse.recording) { vm.setTimeLapseRecording(it) }),
-        listOf(ActionRow.Plain("Export time-lapse video")),
+        listOf(ActionRow.Plain("Export time-lapse video", enabled = vm.timeLapse.count() > 0) { askTimeLapseLength(vm, session) }),
     )
     ActionsTab.Prefs -> listOf(
         listOf(
@@ -318,8 +414,8 @@ fun actionGroups(tab: ActionsTab, vm: PocketViewModel, session: CanvasSession?, 
             ActionRow.Switch("Brush Pressure Slider", vm.pressureSlider) { vm.changePressureSlider(it) },
             ActionRow.Value("Brush scaling", if (vm.brushOnScreen) "Screen" else "Canvas") { vm.brushScalingOpen = true },
         ),
-        listOf(ActionRow.Switch("Project canvas", false) {}, ActionRow.Switch("QuickMenu", false) {}),
-        listOf(ActionRow.Switch("Brush cursor", false) {}),
+        listOf(ActionRow.Switch("Project canvas", vm.projectCanvas) { vm.changeProjectCanvas(it) }, ActionRow.Switch("QuickMenu", false) {}),
+        listOf(ActionRow.Switch("Brush cursor", vm.brushCursor) { vm.changeBrushCursor(it) }),
         listOf(
             ActionRow.Slider("Stabilisation", vm.stabilisation) { vm.changeInput(stabilisation = it) },
             ActionRow.Slider("Motion Filtering", vm.motionFiltering) { vm.changeInput(motion = it) },
@@ -351,19 +447,19 @@ fun ActionsSheet(vm: PocketViewModel, session: CanvasSession) {
     fun add(ask: AddAsk) {
         when (ask) {
             AddAsk.Document -> runCatching { pickFile.launch(ADD_FILE_TYPES.toTypedArray()) }
-            AddAsk.Photos -> runCatching { pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+            AddAsk.Photos -> runCatching { pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }
             AddAsk.Camera -> if (photo == null || runCatching { takePhoto.launch(photo) }.isFailure) vm.say("Take a photo", "no camera app is available")
             AddAsk.Text -> vm.addText()
         }
     }
     PocketSheet(detent, { detent = it }, { vm.open(null) }) {
-        SheetHeader("Actions") { RoundButton(PcIcons.MenuPhoto, "Insert a photo") { addAsk("Insert a photo")?.let { add(it) } } }
+        SheetHeader("Actions", titleX = PocketSize.SheetTitleInset) { RoundButton(PcIcons.MenuPhoto, "Insert a photo") { addAsk("Insert a photo")?.let { add(it) } } }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
         val pitch = spreadPitch(maxWidth, 16.dp, PocketSize.ActionsTabWidth, ActionsTab.entries.size, PocketSize.ActionsTabPitch)
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(pitch - PocketSize.ActionsTabWidth)) {
             ActionsTab.entries.forEachIndexed { i, t ->
                 Column(
-                    Modifier.size(PocketSize.ActionsTabWidth, PocketSize.ActionsTabHeight).clip(RoundedCornerShape(12.dp))
+                    Modifier.size(PocketSize.ActionsTabWidth, PocketSize.ActionsTabHeight).clip(SmoothCornerShape(12.dp))
                         .background(if (t == tab) c.tabSelected else Color.Transparent).clickable { tab = t },
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
                 ) {
@@ -376,9 +472,11 @@ fun ActionsSheet(vm: PocketViewModel, session: CanvasSession) {
         Spacer(Modifier.height(8.dp))
         Column(Modifier.verticalScroll(rememberScrollState())) {
             for (group in actionGroups(tab, vm, session) { add(it) }) {
+                (group.firstOrNull() as? ActionRow.Header)?.let { SectionHeader(it.name) }
                 RowGroup {
                     for (row in group) {
                         when (row) {
+                            is ActionRow.Header -> {}
                             is ActionRow.Plain -> GroupRow(row.name, enabled = row.enabled, onClick = { row.act(); vm.changed() })
                             is ActionRow.Switch -> GroupRow(row.name) { PocketSwitch(row.on) { row.change(it) } }
                             is ActionRow.Value -> GroupRow(row.name, onClick = row.act) { Text(row.value, color = c.accent, fontSize = 17.sp) }

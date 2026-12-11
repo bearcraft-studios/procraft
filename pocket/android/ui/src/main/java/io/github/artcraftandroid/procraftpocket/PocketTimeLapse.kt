@@ -132,6 +132,7 @@ class PocketTimeLapse(private val scope: CoroutineScope) {
     private var core: CoreTimeLapse? = null
     private var session: CanvasSession? = null
     private var job: Job? = null
+    private var firstJob: Job? = null
     private var stale = false
 
     /** Changes are recorded (Actions › Video › Time-lapse Recording), on unless turned off for this artwork. */
@@ -149,6 +150,8 @@ class PocketTimeLapse(private val scope: CoroutineScope) {
     fun close() {
         job?.cancel()
         job = null
+        firstJob?.cancel()
+        firstJob = null
         stale = false
         core?.let { runCatching { it.close() } }
         core = null
@@ -168,6 +171,9 @@ class PocketTimeLapse(private val scope: CoroutineScope) {
 
     /** Frames recorded so far. */
     fun count(): Int = core?.count()?.toInt() ?: 0
+
+    /** The video's size, quality and codec as kept with the artwork; none with no time-lapse open. */
+    fun settings(): io.github.artcraftandroid.procraft.core.TimeLapseSettings? = core?.settings()
 
     /** Frame [i]'s picture, if it is kept as one. */
     fun frame(i: Int): Bitmap? = core?.frameFile(i.toUInt())?.let { f -> runCatching { BitmapFactory.decodeFile(f) }.getOrNull() }
@@ -198,10 +204,34 @@ class PocketTimeLapse(private val scope: CoroutineScope) {
         }
     }
 
+    /**
+     * The canvas shown for the first time: a recording with no frame yet starts with it as it is
+     * (a new artwork's blank canvas), as the phone's does. The canvas is made a moment after it is
+     * shown: it is tried again until it is there, for a few seconds at most.
+     */
+    fun recordFirst() {
+        val t = core ?: return
+        val s = session ?: return
+        if (!lapseWantsFirstFrame(recording, t.count().toInt())) return
+        firstJob?.cancel()
+        firstJob = scope.launch {
+            repeat(FIRST_FRAME_TRIES) {
+                val kept = withContext(Dispatchers.Default) { runCatching { s.recordTimeLapse(t) }.getOrDefault(false) }
+                if (kept || t.count().toInt() > 0) return@launch
+                delay(FIRST_FRAME_WAIT_MS)
+            }
+        }
+    }
+
     private companion object {
         const val TAG = "ProCraftPocket"
+        const val FIRST_FRAME_TRIES = 40
+        const val FIRST_FRAME_WAIT_MS = 100L
     }
 }
+
+/** Whether the canvas shown is kept as the recording's first frame: recording, with none kept yet. */
+fun lapseWantsFirstFrame(recording: Boolean, count: Int): Boolean = recording && count == 0
 
 /**
  * Time-lapse Replay, over everything: the recording played at its frames a second, each frame

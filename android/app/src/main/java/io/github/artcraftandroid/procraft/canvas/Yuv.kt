@@ -98,12 +98,13 @@ object Yuv {
     }
 
     /**
-     * ARGB pixels ([w] x [h], rows top to bottom) into [p]'s planes (BT.601, video range), every
-     * sample of the picture written: a row at a time where a plane's samples are packed, and where
-     * the chroma take turns in one plane (U then V, or V then U, as encoders mostly take it); else
-     * one by one.
+     * ARGB pixels ([w] x [h], rows top to bottom) into [p]'s planes (BT.601, or BT.709 with
+     * [bt709]; video range), every sample of the picture written: a row at a time where a plane's
+     * samples are packed, and where the chroma take turns in one plane (U then V, or V then U, as
+     * encoders mostly take it); else one by one.
      */
-    fun write(argb: IntArray, w: Int, h: Int, p: YuvPicture) {
+    fun write(argb: IntArray, w: Int, h: Int, p: YuvPicture, bt709: Boolean = false) {
+        val k = if (bt709) TO_YUV_709 else TO_YUV_601
         val y = p.y
         val u = p.u
         val v = p.v
@@ -129,10 +130,10 @@ object Yuv {
                 val r = (c shr 16) and 255
                 val g = (c shr 8) and 255
                 val b = c and 255
-                luma[col] = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).toByte()
+                luma[col] = (((k[0] * r + k[1] * g + k[2] * b + 128) shr 8) + 16).toByte()
                 if (even && col % 2 == 0) {
-                    cus[col / 2] = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).toByte()
-                    cvs[col / 2] = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).toByte()
+                    cus[col / 2] = (((k[3] * r + k[4] * g + k[5] * b + 128) shr 8) + 128).toByte()
+                    cvs[col / 2] = (((k[6] * r + k[7] * g + k[8] * b + 128) shr 8) + 128).toByte()
                 }
             }
             if (y.pixelStride == 1) {
@@ -280,6 +281,16 @@ object Yuv {
     /** A frame's look is told by [CELLS] x [CELLS] cells, [POINTS] x [POINTS] points sampled in each. */
     const val CELLS = 16
     private const val POINTS = 6
+
+    /**
+     * RGB to video-range YUV in 8.8 fixed point, Y's three then U's then V's: BT.601's, and BT.709's
+     * (Kr 0.2126, Kb 0.0722; each row of U and V summing to nothing, so greys stay grey).
+     */
+    private val TO_YUV_601 = intArrayOf(66, 129, 25, -38, -74, 112, 112, -94, -18)
+    private val TO_YUV_709 = intArrayOf(47, 157, 16, -26, -86, 112, 112, -102, -10)
+
+    /** [write]'s fixed-point rows (for checks): BT.709's, or BT.601's. */
+    fun toYuv(bt709: Boolean): IntArray = (if (bt709) TO_YUV_709 else TO_YUV_601).copyOf()
 
     /**
      * A picture's look: the average R, G and B of each of [CELLS] x [CELLS] cells over it (as

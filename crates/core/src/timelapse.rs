@@ -250,6 +250,50 @@ pub fn time_lapse_intro() -> Vec<f32> {
         .collect()
 }
 
+/// The phone's intro, as measured: where the wipe's middle stands in each of its frames, as a share
+/// of the video's width. The finished artwork alone for 34 frames, then wiped away from the left
+/// over 7 (quicker as it goes), then the blank for the rest; the recording follows.
+const WIPE_HELD: u32 = 34;
+const WIPE_MIDDLES: [f32; 6] = [-0.145, 0.011, 0.228, 0.483, 0.787, 1.127];
+/// The wipe's soft edge, as a share of the video's width.
+const WIPE_EDGE: f32 = 1.0;
+/// The blank the phone's intro clears to (RGB), a shade off the canvas's white.
+pub const TIME_LAPSE_WIPE_BLANK: u32 = 0xFD_FD_FD;
+
+/// Intro frame `frame` (of [`TIME_LAPSE_INTRO_FRAMES`]) of the phone's export, `width` pixels wide:
+/// how much of the finished artwork shows in each column over the blank
+/// ([`TIME_LAPSE_WIPE_BLANK`]), 0 to 1, rising from the left across the wipe's soft edge. All 1 as
+/// the artwork holds, all 0 once it is wiped away.
+#[uniffi::export]
+pub fn time_lapse_wipe(frame: u32, width: u32) -> Vec<f32> {
+    let middle = match frame.checked_sub(WIPE_HELD) {
+        None => -WIPE_EDGE / 2.0,
+        Some(i) => WIPE_MIDDLES.get(i as usize).copied().unwrap_or(1.0 + WIPE_EDGE / 2.0),
+    };
+    let w = width.max(1) as f32;
+    (0..width).map(|x| (((x as f32 + 0.5) / w - middle) / WIPE_EDGE + 0.5).clamp(0.0, 1.0)).collect()
+}
+
+/// The blank the phone's intro clears to, RGB ([`TIME_LAPSE_WIPE_BLANK`]).
+#[uniffi::export]
+pub fn time_lapse_wipe_blank() -> u32 {
+    TIME_LAPSE_WIPE_BLANK
+}
+
+/// The phone's video of a `width` × `height` canvas made with `s`: the canvas fitted into the
+/// setting's frame (1920 × 1080 at 1080p; 2732 × 1536, 3840 × 2160), stood upright for an upright
+/// canvas, each side then rounded up to a multiple of 16 (a 2048 square at 1080p: 1088 × 1088).
+#[uniffi::export]
+pub fn time_lapse_video_size(width: u32, height: u32, s: TimeLapseSettings) -> Vec<u32> {
+    let long = time_lapse_side(s) as f32;
+    let short = (long * 9.0 / 16.0).floor();
+    let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+    let (box_w, box_h) = if h > w { (short, long) } else { (long, short) };
+    let k = (box_w / w).min(box_h / h);
+    let up = |v: f32| (((v * k).round().max(1.0) as u32).div_ceil(16)) * 16;
+    vec![up(w), up(h)]
+}
+
 /// The recording's frames an exported video shows after its intro, out of `frames`: all of them,
 /// or with `seconds` and a recording longer than that, the video `seconds` long with its intro:
 /// the frames eased over the recording, slow at first and quicker towards the end (a frame may
@@ -1680,6 +1724,57 @@ pub(crate) mod tests {
         let dissolve: Vec<f32> = (1..=10).map(|i| (i as f32 / 10.0).powi(2)).collect();
         assert!(intro[31..41].iter().zip(&dissolve).all(|(a, b)| (a - b).abs() < 1e-6), "{intro:?}");
         assert!(intro[41..].iter().all(|&m| m == 1.0), "{intro:?}");
+    }
+
+    /// The phone's intro, frame for frame as measured on a 1088-wide export: frames 1-34 the
+    /// artwork whole, 35-40 wiped from the left with the wipe's middle at -158, 12, 248, 526, 856
+    /// and 1226 px (within 8) across a soft edge about a frame wide, 41-50 the blank #FDFDFD.
+    #[test]
+    fn the_phones_intro_holds_the_artwork_then_wipes_it_away_from_the_left() {
+        let w = 1088;
+        let at = |frame: u32| time_lapse_wipe(frame, w);
+        for f in 0..34 {
+            assert!(at(f).iter().all(|&a| a == 1.0), "frame {} whole", f + 1);
+        }
+        for f in 40..TIME_LAPSE_INTRO_FRAMES {
+            assert!(at(f).iter().all(|&a| a == 0.0), "frame {} blank", f + 1);
+        }
+        // where each wiped frame's share crosses a half, and the edge's width from its slope
+        let measured = [-158.0, 12.0, 248.0, 526.0, 856.0, 1226.0];
+        for (i, want) in measured.iter().enumerate() {
+            let shares = at(34 + i as u32);
+            assert_eq!(shares.len(), w as usize);
+            assert!(shares.windows(2).all(|p| p[0] <= p[1]), "the left clears first");
+            // (along the edge, where it is in the frame: the middle may lie outside it)
+            let x = (0..shares.len() - 1).find(|&x| shares[x] > 0.0 && shares[x + 1] < 1.0 && shares[x + 1] > 0.0);
+            let x = x.expect("part of the edge in the frame");
+            let slope = shares[x + 1] - shares[x];
+            let middle = x as f32 + (0.5 - shares[x]) / slope;
+            assert!((middle - want).abs() < 8.0, "frame {}: middle {middle} want {want}", 35 + i);
+        }
+        // the edge is a frame wide: a share's rise across 100 px is 100/1088
+        let mid = at(36);
+        assert!((mid[600] - mid[500] - 100.0 / 1088.0).abs() < 1e-3, "{} {}", mid[500], mid[600]);
+        // quicker as it goes
+        let steps: Vec<f32> = WIPE_MIDDLES.windows(2).map(|p| p[1] - p[0]).collect();
+        assert!(steps.windows(2).all(|s| s[1] > s[0]), "{steps:?}");
+        assert_eq!(time_lapse_wipe_blank(), 0xFDFDFD);
+    }
+
+    /// The phone's 1080p video of a 2048 square is 1088 × 1088 (1080 rounded up to 16); a 4K
+    /// canvas fits 1920 wide, an upright screen-sized one 1920 tall.
+    #[test]
+    fn the_phones_video_fits_the_canvas_into_1080p_rounded_up_to_16() {
+        let s = TimeLapseSettings::default();
+        assert_eq!(time_lapse_video_size(2048, 2048, s), [1088, 1088]);
+        assert_eq!(time_lapse_video_size(4096, 1714, s), [1920, 816]);
+        assert_eq!(time_lapse_video_size(1170, 2532, s), [896, 1920]);
+        assert_eq!(time_lapse_video_size(500, 500, s), [1088, 1088]);
+        assert_eq!(time_lapse_video_size(4096, 4096, TimeLapseSettings { resolution: 2, ..s }), [2160, 2160]);
+        for (w, h) in [(1, 1), (3000, 7), (640, 480)] {
+            let v = time_lapse_video_size(w, h, s);
+            assert!(v.iter().all(|&side| side % 16 == 0 && side > 0), "{w}x{h}: {v:?}");
+        }
     }
 
     /// Cut to 30 seconds, a longer recording makes 900 frames with its intro: 831 eased over it,

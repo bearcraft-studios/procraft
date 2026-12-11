@@ -802,6 +802,10 @@ pub struct Brush {
     /// 0..1, kept as [`Notches::tool`] says), as its file brought them: a tool's start there when
     /// the brush is first picked for it. None: at its preview size, fully opaque.
     pub sliders: [Option<[f32; 2]>; 3],
+    /// Where its Pressure slider (the phone's side bar) stands for painting, smudging and
+    /// erasing (0..1), as its file brought it: a tool's start there when the brush is first
+    /// picked for it. None: full.
+    pub pressures: [Option<f32>; 3],
     /// Its preview as its file brought it (PNG), shown in place of a drawn one until the brush is
     /// changed.
     pub thumbnail: Option<std::sync::Arc<[u8]>>,
@@ -970,6 +974,7 @@ impl Brush {
             extra: BTreeMap::new(),
             notches: Notches::default(),
             sliders: [None; 3],
+            pressures: [None; 3],
             thumbnail: None,
             author: None,
             reset_point: None,

@@ -1635,7 +1635,7 @@ impl State {
         // where it is laid: its samples moved, its brush scaled and its symmetry moved with them
         let t = item.transform.unwrap_or(Affine::IDENTITY);
         let scale = item.scale * t.scale_factor();
-        let sliders = Sliders { size: item.size, opacity: item.opacity };
+        let sliders = Sliders { size: item.size, opacity: item.opacity, ..crate::DEFAULT_SLIDERS };
         let paint = crate::StrokePaint { colour: item.colour, secondary: item.secondary, alpha_lock: item.alpha_lock };
         let (brush, style, diameter) = self.stroke_brush_from(raw, sliders, item.tool, paint, false);
         // a shape: along its samples exactly, its first alone

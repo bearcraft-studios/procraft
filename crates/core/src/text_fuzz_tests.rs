@@ -5,7 +5,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use procraft_engine::document::TextRun;
+use procraft_engine::document::{TEXT_SPACING_MOST, TextRun, text_offset_most};
 
 use crate::text::{TextAlignment, TextInfo, TextRunInfo, TextSide};
 use crate::{CanvasSession, TextStyleChange};
@@ -38,10 +38,15 @@ impl Rng {
         from[self.below(from.len())].clone()
     }
 
-    /// A number as the interface sends it (0..1 or -1..1) most of the time, else one of the
-    /// awkward ones.
+    /// A number as the interface sends it (0..1 or -1..1, or the phone's spacing out to ±5 and
+    /// its offsets out to hundreds of sizes) most of the time, else one of the awkward ones.
     fn number(&mut self) -> f32 {
-        if self.one_in(4) { self.pick(AWKWARD) } else { (self.below(2001) as f32 - 1000.0) / 1000.0 }
+        match self.below(8) {
+            0 | 1 => self.pick(AWKWARD),
+            2 => (self.below(2001) as f32 - 1000.0) / 100.0,
+            3 if self.one_in(2) => (self.below(2001) as f32 - 1000.0) / 2.0,
+            _ => (self.below(2001) as f32 - 1000.0) / 1000.0,
+        }
     }
 
     /// A place in a text `count` characters long, sometimes past its end or far past it.
@@ -215,6 +220,9 @@ fn finite_run(r: &TextRunInfo) -> bool {
     [r.size, r.kerning, r.tracking, r.baseline, r.opacity, r.r, r.g, r.b].iter().all(|v| v.is_finite())
         && (1.0..=4096.0).contains(&r.size)
         && (0.0..=1.0).contains(&r.opacity)
+        && r.kerning.abs() <= TEXT_SPACING_MOST
+        && r.tracking.abs() <= TEXT_SPACING_MOST
+        && r.baseline.abs() <= text_offset_most(r.size)
 }
 
 /// What a text layer keeps: every number in range, and its runs (when it keeps any) covering it.
@@ -222,6 +230,11 @@ fn check_kept(t: &TextInfo) -> Result<(), String> {
     let numbers = [t.size, t.kerning, t.tracking, t.leading, t.baseline, t.opacity, t.r, t.g, t.b, t.x, t.y, t.width];
     if !numbers.iter().all(|v| v.is_finite()) || !t.runs.iter().all(finite_run) {
         return Err(format!("a number out of range: {t:?}"));
+    }
+    let spacing = [t.kerning, t.tracking].iter().all(|v| v.abs() <= TEXT_SPACING_MOST);
+    let offsets = [t.leading, t.baseline].iter().all(|v| v.abs() <= text_offset_most(t.size));
+    if !spacing || !offsets {
+        return Err(format!("spacing or offset past its most: {t:?}"));
     }
     let covered: u32 = t.runs.iter().map(|r| r.len).sum();
     if !t.runs.is_empty() && covered as usize != t.text.chars().count() {

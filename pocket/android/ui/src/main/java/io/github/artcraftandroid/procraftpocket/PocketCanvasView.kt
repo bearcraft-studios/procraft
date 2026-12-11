@@ -31,19 +31,38 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
     /** An undo or redo the touches did (what it undid or redid, and which): the message bar tells it. */
     var onStep: (String?, String) -> Unit = { _, _ -> }
 
+    /** A plain undo the touches asked for: a finished text's step goes back to editing it first. */
+    var onUndo: () -> Unit = { onStep(session.undo(), "Undo") }
+
     /** A touch changed what the interface reads (a stroke, a gesture's command). */
     var onChanged: () -> Unit = {}
+
+    /** The canvas is shown for the first time (its window attached). */
+    var onShown: () -> Unit = {}
+
+    /** Whether a finger or pen is on the canvas: a stroke under way (or a gesture). */
+    var touching = false
+        private set
 
     /** Three fingers swiped down: the Copy & Paste panel opens. */
     var onCopyPaste: () -> Unit = {}
 
+    /** Paint, Smudge or Erase touched a text layer (which takes none until rasterized). */
+    var onTextLayer: () -> Unit = {}
+
     /** After every touch (and a crop's frame moved by the touches' timers). */
     var onTouched: () -> Unit = {}
+
+    /** One finger at window pixel (x, y), its stroke's newest stamp [radius] across on the screen (none: not painting, or let go). */
+    var onCursor: (Float, Float, Float?) -> Unit = { _, _, _ -> }
 
     /** The view moved (a gesture, the window), or will move into place for a while; the guide's handles were worked. */
     var onViewMoved: () -> Unit = {}
     var onViewSettles: () -> Unit = {}
     var onGuide: () -> Unit = {}
+
+    /** A tap on a guide handle: a perspective guide's point (its place), or the centre of the others (null), at window pixel (x, y). */
+    var onGuideNode: (Int?, Float, Float) -> Unit = { _, _, _ -> }
 
     /** A held finger's eyedropper: under window pixel (x, y), then let go (true: its colour taken) or called off. */
     var onPick: (Float, Float) -> Unit = { _, _ -> }
@@ -95,6 +114,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
             if (!fitted) {
                 session.fitView()
                 fitted = true
+                onShown()
             }
             onViewMoved()
         } catch (e: MobileException) {
@@ -119,9 +139,21 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
         attached = false
     }
 
+    /** The brush cursor follows one finger painting: where its stroke goes, as big as its newest stamp. */
+    private fun showCursor(e: MotionEvent) {
+        val ended = e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL
+        if (ended || e.pointerCount != 1) {
+            onCursor(0f, 0f, null)
+            return
+        }
+        val at = session.cursorPoint(e.x, e.y).takeIf { it.size == 2 }
+        onCursor(at?.get(0) ?: e.x, at?.get(1) ?: e.y, session.cursorRadius())
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val s = session
+        touching = e.actionMasked != MotionEvent.ACTION_UP && e.actionMasked != MotionEvent.ACTION_CANCEL
         val out = when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = e.actionIndex
@@ -164,6 +196,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
         }
         obey(out)
         onTouched()
+        showCursor(e)
         // a stroke or gesture ended: layers, history and the like read again
         if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) onChanged()
         scheduleTouchTick()
@@ -182,10 +215,11 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
                     session.adjustmentShown().adjustment != null -> session.adjustmentUndo()
                     // transforming, its own last change goes back (the box with it)
                     transforming() -> onTransformMoved(session.transformApply(TransformAction.UNDO))
-                    else -> onStep(session.undo(), "Undo")
+                    else -> onUndo()
                 }
                 TouchCommand.Redo -> onStep(session.redo(), "Redo")
                 TouchCommand.CopyPaste -> onCopyPaste()
+                TouchCommand.TextLayer -> onTextLayer()
                 is TouchCommand.Pick -> onPick(c.x, c.y)
                 TouchCommand.PickDone -> onPickEnd(true)
                 TouchCommand.PickCancel -> onPickEnd(false)
@@ -193,6 +227,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
                 TouchCommand.ViewMoved -> onViewMoved()
                 TouchCommand.ViewSettles -> onViewSettles()
                 TouchCommand.GuideTouched, TouchCommand.GuideChanged -> onGuide()
+                is TouchCommand.GuideNodeTapped -> onGuideNode(c.point?.toInt(), c.x, c.y)
                 is TouchCommand.TransformMoved -> onTransformMoved(c.transform)
                 is TouchCommand.TransformHeld -> onTransformHeld(c.handle, c.x, c.y)
                 is TouchCommand.TransformLetGo -> onTransformLetGo(c.handle, c.x, c.y)

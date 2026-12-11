@@ -180,6 +180,8 @@ pub struct AdjustShown {
     pub liquified: bool,
     /// Cloning: where the source is in the window (x, y; none when not cloning or off the view).
     pub clone_puck: Option<Vec<f32>>,
+    /// Cloning: the source is locked (held on): each stroke copies from where it was locked.
+    pub clone_locked: bool,
     /// Perspective blur: all round or towards its arrow, and (on the layer, not painted on) its
     /// puck in the window and a point along its arrow there (x, y, then x, y; window pixels).
     pub perspective_kind: PerspectiveKind,
@@ -235,6 +237,9 @@ pub(crate) struct Adjusting {
     /// and where it was before each stroke kept and each undone (for undo and redo).
     puck: Option<Vec2>,
     puck_offset: Option<Vec2>,
+    /// Where the source is locked (held on), if it is: each stroke starts copying from there, and
+    /// the source stays put through it.
+    puck_lock: Option<Vec2>,
     puck_before: Vec<Vec2>,
     puck_after: Vec<Vec2>,
     /// Perspective blur: its way, its puck and arrow, and where they were before each drag on the
@@ -298,6 +303,7 @@ impl Default for Adjusting {
             last: None,
             puck: None,
             puck_offset: None,
+            puck_lock: None,
             puck_before: Vec::new(),
             puck_after: Vec::new(),
             perspective_kind: PerspectiveKind::Positional,
@@ -345,6 +351,7 @@ impl Adjusting {
         self.touched = true;
         self.puck = None;
         self.puck_offset = None;
+        self.puck_lock = None;
     }
 
     /// The liquify brush as it is set.
@@ -355,6 +362,17 @@ impl Adjusting {
 
     pub(crate) fn liquify_momentum(&self) -> f32 {
         self.liquify[3]
+    }
+
+    /// Cloning, where the source is locked, if it is.
+    pub(crate) fn puck_lock(&self) -> Option<Vec2> {
+        self.puck_lock
+    }
+
+    /// Cloning with the source locked at `lock`: after a stroke it is there (as it was through it).
+    pub(crate) fn lock_back(&mut self, lock: Vec2) {
+        self.puck = Some(lock);
+        self.puck_offset = None;
     }
 
     /// Cloning, undo puts the source back where it was before the last stroke, and redo where
@@ -567,6 +585,7 @@ impl Adjusting {
                 let at = v.to_screen().apply(p);
                 vec![at.x, at.y]
             }),
+            clone_locked: self.puck_lock.is_some(),
             perspective_kind: self.perspective_kind,
             perspective_puck: self.perspective_puck(view, middle),
             changed: self.changed(),
@@ -874,6 +893,7 @@ impl CanvasSession {
             a.liquify_amount = 1.0;
             a.puck = None;
             a.puck_offset = None;
+            a.puck_lock = None;
             a.puck_before.clear();
             a.puck_after.clear();
             a.perspective_kind = PerspectiveKind::Positional;
@@ -903,6 +923,7 @@ impl CanvasSession {
             a.preview = false;
             a.pencil = false;
             a.puck = None;
+            a.puck_lock = None;
             a.open.take().is_some()
         });
         if open {
@@ -1346,6 +1367,10 @@ impl CanvasSession {
             let Some(at) = st.window_to_canvas(x, y) else { return };
             st.adjust.puck = Some(at);
             st.adjust.puck_offset = None;
+            // a locked source dragged stays locked where it is put
+            if st.adjust.puck_lock.is_some() {
+                st.adjust.puck_lock = Some(at);
+            }
         }
         self.clone_source(x, y);
     }
@@ -1355,6 +1380,13 @@ impl CanvasSession {
         let points = self.adjusting(|a, _| a.curves.get(channel as usize).cloned().unwrap_or_else(straight));
         self.curve_shape(points.iter().flat_map(|&(x, y)| [x, y]).collect())
     }
+
+    /// Whether Clone's source held on, still, locks it (or lets it go): the phone's, which shows
+    /// the lock. Off (the default: the tablet's, which shows none), a hold on the source does
+    /// nothing.
+    pub fn set_clone_hold_lock(&self, on: bool) {
+        self.shared.lock().clone_hold_lock = on;
+    }
 }
 
 impl CanvasSession {
@@ -1362,6 +1394,30 @@ impl CanvasSession {
     /// the brush, as far from it as the first stroke after it moved put it.
     pub(crate) fn clone_stroke_at(&self, at: (f32, f32), start: bool) {
         self.shared.lock().clone_stroke_held(at, start);
+    }
+
+    /// Cloning, locks the source where it is (`on`) or lets it go: locked, each stroke copies
+    /// from there, the source staying put; free, it follows the brush, keeping its distance from
+    /// it. Returns whether it is locked.
+    pub fn adjustment_clone_lock(&self, on: bool) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if st.adjust.open != Some(crate::adjust_menu::Adjustment::Clone) {
+            return false;
+        }
+        let Some(puck) = st.adjust.puck else { return false };
+        st.adjust.puck_lock = on.then_some(puck);
+        // either way, the next stroke copies from where the source is now
+        st.adjust.puck_offset = None;
+        st.clone_source = Some(puck);
+        st.clone_offset = None;
+        on
+    }
+
+    /// Cloning, the source held on: locked if it was free, free if it was locked.
+    pub(crate) fn clone_lock_held(&self) -> bool {
+        let locked = self.shared.lock().adjust.puck_lock.is_some();
+        self.adjustment_clone_lock(!locked) != locked
     }
 
     /// Cloning, where the source is in the window.
@@ -1423,7 +1479,19 @@ impl crate::State {
         if start {
             a.puck_before.push(puck);
             a.puck_after.clear();
+            // locked, the stroke copies from the lock again, wherever it starts
+            if let Some(lock) = a.puck_lock {
+                a.puck = Some(lock);
+                a.puck_offset = None;
+                self.clone_source = Some(lock);
+                self.clone_offset = None;
+            }
         }
+        // locked, the source stays put through the stroke
+        if self.adjust.puck_lock.is_some() {
+            return;
+        }
+        let a = &mut self.adjust;
         let offset = *a.puck_offset.get_or_insert(puck - at);
         a.puck = Some(at + offset);
     }

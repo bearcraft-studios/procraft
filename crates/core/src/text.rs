@@ -875,6 +875,41 @@ mod tests {
         s.text_end(true);
     }
 
+    /// An undo while editing, as the apps make it (the edit kept, then undone): a finished text an
+    /// undo took back to editing, nothing changed, goes past its own step, not into editing again
+    /// and again; a change made since goes alone, the text staying. Both come back with redo.
+    #[test]
+    fn an_undo_while_editing_keeps_the_edit_and_undoes_its_step() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let Some(s) = session(Affine::IDENTITY) else { return };
+        let before = s.layers().len();
+        let id = s.text_begin(None, text("Hello")).unwrap();
+        s.text_end(true);
+        assert_eq!(s.layers().len(), before + 1);
+        // the first undo edits the text again
+        assert_eq!(s.text_undo_layer(), Some(id));
+        assert_eq!(s.text_begin(Some(id), s.layer_text(id).unwrap()), Some(id));
+        // the next, nothing changed: the edit makes no step and the text's own step goes
+        s.text_end(true);
+        assert_eq!(s.undo().as_deref(), Some("Text editing"));
+        assert!(s.layer_text(id).is_none());
+        assert_eq!(s.layers().len(), before);
+        assert_eq!(s.text_undo_layer(), None);
+        // redone, the text is back
+        assert_eq!(s.text_redo_layer(), Some(id));
+        s.redo();
+        assert_eq!(s.layer_text(id).unwrap().text, "Hello");
+        // edited again and changed: the change goes alone, the text stays and isn't edited
+        assert_eq!(s.text_begin(Some(id), s.layer_text(id).unwrap()), Some(id));
+        assert!(s.set_text(TextInfo { text: "Changed".to_owned(), ..s.layer_text(id).unwrap() }).is_some());
+        s.text_end(true);
+        assert_eq!(s.undo().as_deref(), Some("Text editing"));
+        assert_eq!(s.layer_text(id).unwrap().text, "Hello");
+        assert_eq!(s.editing_text(), None);
+        s.redo();
+        assert_eq!(s.layer_text(id).unwrap().text, "Changed");
+    }
+
     /// Each run's length and family.
     fn fonts(t: &TextInfo) -> Vec<(u32, String)> {
         t.each_run().into_iter().map(|r| (r.len, r.font)).collect()

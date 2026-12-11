@@ -20,8 +20,8 @@ class PocketActionsAddTest {
         assertEquals(AddAsk.Text, addAsk("Add text"))
         assertEquals("each its own", ADD_ROWS.size, ADD_ROWS.map { it.second }.toSet().size)
         assertNull(addAsk("Paste"))
-        // the document picker offers pictures
-        assertEquals(listOf("image/*"), ADD_FILE_TYPES)
+        // the document picker offers pictures and videos (a video's frames come in as frames)
+        assertEquals(listOf("image/*", "video/*"), ADD_FILE_TYPES)
     }
 
     @Test
@@ -36,6 +36,39 @@ class PocketActionsAddTest {
         assertTrue(paths, paths.contains("<cache-path") && paths.contains("path=\"shared/\""))
         val manifest = File("src/main/AndroidManifest.xml").readText()
         assertTrue("the provider's authority", manifest.contains("\${applicationId}.pocketshare"))
+    }
+
+    @Test
+    fun aVideoIsKnownByItsTypeOrNameAndGivesFramesAtTheRate() {
+        assertTrue(isVideo("video/mp4", null))
+        assertTrue(isVideo("VIDEO/quicktime", "x"))
+        assertTrue(isVideo(null, "clip.MOV"))
+        assertTrue(isVideo("application/octet-stream", "walk.mp4"))
+        assertFalse(isVideo("image/gif", "dance.gif"))
+        assertFalse(isVideo("image/png", "photo.png"))
+        assertFalse(isVideo(null, null))
+        // two seconds at 15 a second: 30 frames, 1/15 s apart from the start
+        val times = videoFrameTimes(2000L, 15)
+        assertEquals(30, times.size)
+        assertEquals(0L, times.first())
+        assertEquals(66_666L, times[1])
+        assertEquals(29 * 1_000_000L / 15, times.last())
+        // a very short or unknown length still gives its first frame
+        assertEquals(listOf(0L), videoFrameTimes(0L, 15))
+        assertEquals(listOf(0L), videoFrameTimes(-5L, 24))
+        // a long one stops at the most (an hour at 60 a second)
+        assertEquals(VIDEO_MOST_FRAMES, videoFrameTimes(3_600_000L, 60).size)
+        // a rate out of range is kept within 1..60
+        assertEquals(3, videoFrameTimes(3000L, 0).size)
+        assertEquals(60, videoFrameTimes(1000L, 500).size)
+        assertEquals(15, VIDEO_FPS)
+    }
+
+    @Test
+    fun newTextIsSmallerOnThePhoneAsMeasured() {
+        // the tablet's 64-point letters and 488.4-point box, made the phone's 40.6 and 310 (shot 63)
+        assertEquals(40.6f, 64f * NEW_TEXT_SCALE, 0.1f)
+        assertEquals(310f, 488.448f * NEW_TEXT_SCALE, 0.5f)
     }
 
     @Test

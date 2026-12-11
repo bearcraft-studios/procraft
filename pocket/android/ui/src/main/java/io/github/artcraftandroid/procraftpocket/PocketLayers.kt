@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -87,6 +86,9 @@ val LAYER_OPTIONS: List<Pair<String, (CanvasSession, LayerInfo) -> Unit>> = list
     "Merge Down" to { s, l -> s.mergeDown(l.id) },
     "Combine Down" to { s, l -> s.combineDown(l.id) },
 )
+
+/** A text layer's options, in the phone's order (Edit Text and Rasterize are the app's to do). */
+val TEXT_LAYER_OPTIONS = listOf("Rename", "Select", "Copy", "Mask", "Clipping Mask", "Edit Text", "Rasterize", "Reference", "Merge Down", "Combine Down")
 
 /** A blend mode's letter on a layer's row (Normal shows N). */
 fun blendLetter(name: String): String = name.firstOrNull()?.uppercase() ?: "N"
@@ -217,7 +219,7 @@ fun LayersSheet(vm: PocketViewModel, session: CanvasSession) {
     val hover = remember { Hover() }
     fun changed() = vm.changed()
     PocketSheet(detent, { detent = it }, { vm.open(null) }, fill = c.layersSheet) {
-        SheetHeader("Layers", onTitle = { blend = null }) {
+        SheetHeader("Layers", onTitle = { blend = null }, titleX = PocketSize.SheetTitleInset) {
             Box(Modifier.anchored(actionsAt, density)) {
                 RoundButton(PcIcons.More, "Layer Actions", fill = if (several) c.accent else null, tint = if (several) c.onAccent else null) {
                     val at = actionsAt.at ?: return@RoundButton
@@ -282,7 +284,7 @@ fun LayersSheet(vm: PocketViewModel, session: CanvasSession) {
                                 swiped != null -> swiped = null
                                 l.current && !several -> {
                                     val a = box.at ?: return@LayerLine
-                                    val names = if (group) GROUP_OPTIONS else LAYER_OPTIONS.map { it.first }
+                                    val names = if (group) GROUP_OPTIONS else if (l.text) TEXT_LAYER_OPTIONS else LAYER_OPTIONS.map { it.first }
                                     val (x, y) = plainMenuOrigin(LayerListSize.RowsX, a.centreY, names.size, screenHeight, safeTop)
                                     val items = if (group) {
                                         listOf(
@@ -290,6 +292,24 @@ fun LayersSheet(vm: PocketViewModel, session: CanvasSession) {
                                             MenuItem("Ungroup") { session.ungroup(l.id); changed() },
                                             MenuItem("Flatten") { session.flattenGroup(l.id); changed() },
                                         )
+                                    } else if (l.text) {
+                                        val acts = LAYER_OPTIONS.toMap()
+                                        TEXT_LAYER_OPTIONS.map { name ->
+                                            MenuItem(name) {
+                                                when (name) {
+                                                    "Rename" -> renaming = l.id
+                                                    "Edit Text" -> vm.editText(l)
+                                                    "Rasterize" -> {
+                                                        session.rasterizeLayer(l.id)
+                                                        changed()
+                                                    }
+                                                    else -> {
+                                                        acts[name]?.invoke(session, l)
+                                                        changed()
+                                                    }
+                                                }
+                                            }
+                                        }
                                     } else {
                                         LAYER_OPTIONS.map { (name, act) ->
                                             MenuItem(name) { if (name == "Rename") renaming = l.id else { act(session, l); changed() } }
@@ -387,7 +407,7 @@ private fun BlendList(session: CanvasSession, l: LayerInfo, modes: List<io.githu
     for (m in modes) {
         val on = m.id == l.blend
         Row(
-            Modifier.fillMaxWidth().height(37.5.dp).clip(RoundedCornerShape(10.dp)).background(if (on) c.accent else Color.Transparent)
+            Modifier.fillMaxWidth().height(37.5.dp).clip(SmoothCornerShape(10.dp)).background(if (on) c.accent else Color.Transparent)
                 .clickable { session.setLayerBlend(l.id, m.id); changed() }.padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) { Text(m.name, color = if (on) c.onAccent else c.rowText, fontSize = 17.sp) }
@@ -438,7 +458,7 @@ private fun LayerLine(
             for ((i, x) in swipeButtonsX().withIndex()) {
                 val label = listOf(if (l.locked) "Unlock" else "Lock", "Duplicate", "Delete")[i]
                 Box(
-                    Modifier.offset(x = x).size(s.SwipeButton, tall).clip(RoundedCornerShape(s.SwipeCorner)).background(if (i == 2) k.red else k.grey)
+                    Modifier.offset(x = x).size(s.SwipeButton, tall).clip(SmoothCornerShape(s.SwipeCorner)).background(if (i == 2) k.red else k.grey)
                         .clickable { onSwipe(i) },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -447,12 +467,12 @@ private fun LayerLine(
             }
         }
         Row(
-            Modifier.offset(x = shift).fillMaxWidth().fillMaxHeight().clip(RoundedCornerShape(12.dp)).background(fill).clickable(onClick = onTap),
+            Modifier.offset(x = shift).fillMaxWidth().fillMaxHeight().clip(SmoothCornerShape(12.dp)).background(fill).clickable(onClick = onTap),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (group) {
                 if (l.collapsed) Miniature(children, Modifier.padding(start = s.MiniX)) else {
-                    Box(Modifier.padding(start = s.GroupBarX).size(s.GroupBarWidth, s.GroupBar).clip(RoundedCornerShape(2.dp)).background(k.bar))
+                    Box(Modifier.padding(start = s.GroupBarX).size(s.GroupBarWidth, s.GroupBar).clip(SmoothCornerShape(2.dp)).background(k.bar))
                 }
                 Spacer(Modifier.width(PocketSize.LayerNameX - PocketSize.LayerRowsX - s.GroupBarX - s.GroupBarWidth))
             } else {
@@ -484,7 +504,7 @@ private fun LayerThumb(session: CanvasSession, l: LayerInfo, rev: Int) {
     val thumb by produceState<ImageBitmap?>(null, l.id, rev) {
         value = withContext(Dispatchers.IO) { session.layerThumbnail(l.id, 174u)?.toImageBitmap() }
     }
-    Box(Modifier.padding(start = 3.7.dp).size(PocketSize.LayerThumbWidth, PocketSize.LayerThumbHeight).clip(RoundedCornerShape(8.dp)).background(c.thumb)) {
+    Box(Modifier.padding(start = 3.7.dp).size(PocketSize.LayerThumbWidth, PocketSize.LayerThumbHeight).clip(SmoothCornerShape(8.dp)).background(c.thumb)) {
         thumb?.let { Image(it, l.name, Modifier.size(PocketSize.LayerThumbWidth, PocketSize.LayerThumbHeight), contentScale = ContentScale.Fit) }
     }
 }
@@ -494,15 +514,15 @@ private fun LayerThumb(session: CanvasSession, l: LayerInfo, rev: Int) {
 private fun Miniature(children: List<LayerInfo>, modifier: Modifier) {
     val c = LocalPocketColors.current
     val s = LayerListSize
-    Column(modifier.size(s.MiniWidth, s.MiniHeight).clip(RoundedCornerShape(6.dp)).padding(top = 1.dp)) {
+    Column(modifier.size(s.MiniWidth, s.MiniHeight).clip(SmoothCornerShape(6.dp)).padding(top = 1.dp)) {
         for (child in children.take((s.MiniHeight / s.MiniRowPitch).toInt())) {
             Row(Modifier.height(s.MiniRowPitch), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(s.MiniThumbWidth, s.MiniThumbHeight).clip(RoundedCornerShape(2.dp)).background(c.thumb))
+                Box(Modifier.size(s.MiniThumbWidth, s.MiniThumbHeight).clip(SmoothCornerShape(2.dp)).background(c.thumb))
                 Spacer(Modifier.width(6.dp))
                 Text(child.name, Modifier.width(32.dp), color = c.rowText, fontSize = 6.sp, maxLines = 1)
                 Text("N", color = c.rowText, fontSize = 5.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.width(4.dp))
-                Box(Modifier.size(6.dp).clip(RoundedCornerShape(1.5.dp)).background(if (child.visible) c.rowText else Color.Transparent).border(0.5.dp, c.rowText, RoundedCornerShape(1.5.dp)))
+                Box(Modifier.size(6.dp).clip(SmoothCornerShape(1.5.dp)).background(if (child.visible) c.rowText else Color.Transparent).border(0.5.dp, c.rowText, SmoothCornerShape(1.5.dp)))
             }
         }
     }
@@ -524,7 +544,7 @@ private fun NameField(name: String, ink: Color, onDone: (String?) -> Unit) {
 @Composable
 private fun CheckBox(on: Boolean, ink: Color, onTap: () -> Unit) {
     Box(Modifier.size(PocketSize.LayerTouchWidth, PocketSize.LayerTouchHeight).clickable(onClick = onTap), contentAlignment = Alignment.Center) {
-        Box(Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)).background(if (on) ink else Color.Transparent).border(1.5.dp, ink, RoundedCornerShape(6.dp)), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(22.dp).clip(SmoothCornerShape(6.dp)).background(if (on) ink else Color.Transparent).border(1.5.dp, ink, SmoothCornerShape(6.dp)), contentAlignment = Alignment.Center) {
             if (on) Icon(PcIcons.Tick, null, Modifier.size(18.dp), tint = if (ink == Color.White) Color(0xFF0A8BFD) else Color.White)
         }
     }
@@ -535,10 +555,10 @@ private fun BackgroundRow(session: CanvasSession, rev: Int, changed: () -> Unit)
     val c = LocalPocketColors.current
     val bg = remember(rev) { session.background() }
     Row(
-        Modifier.fillMaxWidth().height(PocketSize.BackgroundRowHeight).clip(RoundedCornerShape(12.dp)).background(c.layerRow),
+        Modifier.fillMaxWidth().height(PocketSize.BackgroundRowHeight).clip(SmoothCornerShape(12.dp)).background(c.layerRow),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.padding(start = 8.dp).size(PocketSize.LayerThumbWidth - 8.dp, 34.dp).clip(RoundedCornerShape(8.dp)).background(Color(bg.r, bg.g, bg.b)))
+        Box(Modifier.padding(start = 8.dp).size(PocketSize.LayerThumbWidth - 8.dp, 34.dp).clip(SmoothCornerShape(8.dp)).background(Color(bg.r, bg.g, bg.b)))
         Spacer(Modifier.width(12.dp))
         Text("Background color", Modifier.weight(1f), color = c.rowText, fontSize = 17.sp)
         CheckBox(bg.visible, c.rowText) { session.setBackgroundVisible(!bg.visible); changed() }

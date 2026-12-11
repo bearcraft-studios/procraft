@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,7 +51,7 @@ fun CopyPastePanel(vm: PocketViewModel) {
     val c = LocalPocketColors.current
     val s = PocketSize
     BoxWithConstraints(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { vm.copyPasteOpen = false } }) {
-        val shape = RoundedCornerShape(s.CopyPasteCorner)
+        val shape = SmoothCornerShape(s.CopyPasteCorner)
         Box(
             Modifier.offset((maxWidth - s.CopyPasteWidth) / 2, (maxHeight - s.CopyPasteHeight) / 2).size(s.CopyPasteWidth, s.CopyPasteHeight)
                 .shadow(16.dp, shape).clip(shape).background(c.popup).pointerInput(Unit) { detectTapGestures { } },

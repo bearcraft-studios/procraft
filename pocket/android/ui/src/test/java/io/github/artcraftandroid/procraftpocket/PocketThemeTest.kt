@@ -34,11 +34,14 @@ class PocketThemeTest {
     fun everyDarkColourIsTheTabletsOwnDarkColour() {
         val source = tabletTheme.readText()
         val dark = PocketDark.named()
-        val unnamed = dark.keys - DarkFromTablet.keys - setOf("accent", "onAccent")
+        val unnamed = dark.keys - DarkFromTablet.keys - DarkFromPhone.keys - setOf("accent", "onAccent")
         assertTrue("dark colours not taken from the tablet: $unnamed", unnamed.isEmpty())
         for ((pocket, tablet) in DarkFromTablet) {
             assertEquals("$pocket (the tablet's $tablet)", "%08X".format(tabletDark(source, tablet)), hex(dark.getValue(pocket)))
         }
+        // the gallery's words (one or two levels off the tablet's) and the see-through side bar as the phone's dark interface draws them
+        for ((pocket, argb) in DarkFromPhone) assertEquals(pocket, "%08X".format(argb), hex(dark.getValue(pocket)))
+        assertTrue((DarkFromPhone.keys intersect DarkFromTablet.keys).isEmpty())
         // the tablet's accent (its blue, which a plugin may tint)
         assertTrue(source.contains("val Accent: Color get() = tinted(Color(0xFF0076FD))"))
         assertEquals("FF0076FD", hex(PocketDark.accent))
@@ -48,7 +51,7 @@ class PocketThemeTest {
     fun theLightColoursAreTheMeasuredOnes() {
         val measured = mapOf(
             "gallery" to "FFEFEFEF", "galleryTitle" to "FF000000", "galleryName" to "FF353535", "gallerySize" to "FF656665",
-            "capsule" to "FFF8F8F8", "capsuleEdge" to "FFDADADA", "glyph" to "FF323232", "glyphDim" to "FF686968",
+            "capsule" to "FFF8F8F8", "capsuleEdge" to "FFDADADA", "glyph" to "FF323232", "glyphDim" to "FF686968", "capsuleWell" to "FFFAFAFA",
             "accent" to "FF0A8BFD", "sliderTrack" to "FFFAFAFA", "sliderThumb" to "FFFEFEFE", "message" to "FFEBEBEB",
             "messageText" to "FF222222", "sheet" to "FFFBFBFB", "layersSheet" to "FFF8F8F8", "coloursSheet" to "FFF6F6F6",
             "row" to "FFEEEEEE", "layerRow" to "FFE9E9E9", "rowText" to "FF565756", "tabSelected" to "FFD0D0D0",

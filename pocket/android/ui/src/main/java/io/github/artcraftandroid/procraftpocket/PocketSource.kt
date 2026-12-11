@@ -29,7 +29,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -180,11 +179,11 @@ fun SourceRow(session: CanvasSession, kind: SourceKind, label: String, tick: Int
     val c = LocalPocketColors.current
     val picture by produceState<ImageBitmap?>(null, tick, kind) { value = withContext(Dispatchers.IO) { greyPicture(session.studioSource(kind)) } }
     Box(
-        Modifier.offset(x = -SourceSize.RowBefore).size(stretched(SourceSize.RowWidth, LocalWidthExtra.current), SourceSize.RowHeight).clip(RoundedCornerShape(SourceSize.RowCorner))
+        Modifier.offset(x = -SourceSize.RowBefore).size(stretched(SourceSize.RowWidth, LocalWidthExtra.current), SourceSize.RowHeight).clip(SmoothCornerShape(SourceSize.RowCorner))
             .background(c.row).clickable(onClick = onOpen),
     ) {
         Text(label, Modifier.align(Alignment.CenterStart).padding(start = SourceSize.NameX), color = c.title, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-        Box(Modifier.align(Alignment.CenterEnd).padding(end = SourceSize.PictureEnd).size(SourceSize.Picture).clip(RoundedCornerShape(SourceSize.PictureCorner)).background(Color.Black)) {
+        Box(Modifier.align(Alignment.CenterEnd).padding(end = SourceSize.PictureEnd).size(SourceSize.Picture).clip(SmoothCornerShape(SourceSize.PictureCorner)).background(Color.Black)) {
             picture?.let { Image(it, label, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
         }
     }
@@ -252,7 +251,7 @@ fun SourceEditor(session: CanvasSession, kind: SourceKind, close: (Boolean) -> U
             }
         }
         val pictureTop = top + 60.dp
-        Box(Modifier.offset(16.dp, pictureTop).size(side).clip(RoundedCornerShape(16.dp)).background(Color.Black)) {
+        Box(Modifier.offset(16.dp, pictureTop).size(side).clip(SmoothCornerShape(16.dp)).background(Color.Black)) {
             picture?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
         }
         val below = pictureTop + side + 16.dp
@@ -265,7 +264,7 @@ fun SourceEditor(session: CanvasSession, kind: SourceKind, close: (Boolean) -> U
                 itemsIndexed(names) { i, name ->
                     val thumb by produceState<ImageBitmap?>(null, i) { value = withContext(Dispatchers.IO) { greyPicture(studioLibraryImage(grain, i.toUInt(), false)) } }
                     Box(
-                        Modifier.size((side - 24.dp) / 4).clip(RoundedCornerShape(9.dp)).background(Color.Black).clickable {
+                        Modifier.size((side - 24.dp) / 4).clip(SmoothCornerShape(9.dp)).background(Color.Black).clickable {
                             working = studioLibraryImage(grain, i.toUInt(), true)
                             library = false
                         },

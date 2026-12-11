@@ -57,6 +57,28 @@ fun boxNodes(kind: TransformKind, box: TransformBox, m: List<Float>, warpShown: 
     return BoxNodes(corners, nodes, warp = false)
 }
 
+/**
+ * The Advanced Mesh's tethers, as measured (canvas-chrome, Warp): dotted black lines 1 wide, a
+ * 1-long dot every 3, joining the warp's control points along each row and down its two sides,
+ * under the lines at the thirds.
+ */
+object MeshTetherSize {
+    val Width = 1.dp
+    val Dot = 1.dp
+    val Every = 3.dp
+}
+
+/** The control points (indices, row by row) each tether joins: along the four rows, then down the two sides. */
+val MESH_TETHERS: List<Pair<Int, Int>> = List(12) { (it / 3) * 4 + it % 3 to (it / 3) * 4 + it % 3 + 1 } +
+    List(6) { (it / 2) * 4 + (it % 2) * 3 to (it / 2 + 1) * 4 + (it % 2) * 3 }
+
+/** The tethers of a warp's 16 control points [mesh] (canvas pixels) through the view [m], in window pixels; none without them. */
+fun meshTethers(mesh: List<Float>, m: List<Float>): List<Pair<Offset, Offset>> {
+    if (mesh.size != 32 || m.size < 6) return emptyList()
+    val at = List(16) { canvasToWindow(mesh[2 * it], mesh[2 * it + 1], m) }
+    return MESH_TETHERS.map { (a, b) -> at[a] to at[b] }
+}
+
 // the box's colours, as the tablet draws them
 private val NodeBlue = Color(0xFF0171EA)
 private val RotateGreen = Color(0xFF00E607)
@@ -88,7 +110,8 @@ private val WARP_CORNERS = listOf(0, 3, 15, 12)
 fun TransformOverlay(vm: PocketViewModel) {
     val box = vm.transformBox ?: return
     val m = vm.transformView
-    val warpShown = remember { shownMeshPoints(false).map { it.toInt() } }
+    val advanced = vm.advancedMesh
+    val warpShown = remember(advanced) { shownMeshPoints(advanced).map { it.toInt() } }
     val shown = boxNodes(vm.transformKind, box, m, warpShown) ?: return
     val density = LocalDensity.current.density
     val snapGuide = if (LocalPocketColors.current.light) SnapGuideLight else SnapGuideDark
@@ -122,6 +145,11 @@ fun TransformOverlay(vm: PocketViewModel) {
             drawLine(snapGuide, canvasToWindow(snaps[4 * i], snaps[4 * i + 1], m), canvasToWindow(snaps[4 * i + 2], snaps[4 * i + 3], m), width)
         }
         if (shown.warp) {
+            // the Advanced Mesh's tethers, dotted, under the lines (which hide them where they agree)
+            if (advanced) {
+                val dots = PathEffect.dashPathEffect(floatArrayOf(MeshTetherSize.Dot.toPx(), (MeshTetherSize.Every - MeshTetherSize.Dot).toPx()), 0f)
+                for ((a, b) in meshTethers(box.mesh, m)) drawLine(Dash, a, b, MeshTetherSize.Width.toPx(), pathEffect = dots)
+            }
             val grid = box.grid
             val perLine = grid.size / 2 / 8
             if (perLine >= 2) {

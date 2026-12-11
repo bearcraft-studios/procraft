@@ -263,6 +263,9 @@ struct SavedBrush {
     /// Where its sliders stand for painting, smudging and erasing, as its file brought them.
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     sliders: Vec<Option<[f32; 2]>>,
+    /// Where its Pressure slider stands for painting, smudging and erasing, as its file brought it.
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pressures: Vec<Option<f32>>,
     /// Who made it, if its file said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     author: Option<SavedAuthor>,
@@ -972,6 +975,7 @@ fn same_settings(a: &Brush, b: &Brush) -> bool {
         author: None,
         notches: Notches::default(),
         sliders: [None; 3],
+        pressures: [None; 3],
         touch_opacity: 0.0,
         secondary: None,
         ..x.clone()
@@ -1141,6 +1145,7 @@ impl State {
             thumbnail: brush.thumbnail.as_ref().map(|bytes| images.bytes(bytes)),
             notches: SavedNotches::of(&brush.notches),
             sliders: if brush.sliders.iter().any(Option::is_some) { brush.sliders.to_vec() } else { Vec::new() },
+            pressures: if brush.pressures.iter().any(Option::is_some) { brush.pressures.to_vec() } else { Vec::new() },
             author: brush.author.as_ref().map(|a| SavedAuthor {
                 name: a.name.clone(),
                 picture: text(&a.picture),
@@ -1190,6 +1195,7 @@ impl State {
             reset_point: None,
             notches: Notches::default(),
             sliders: [None; 3],
+            pressures: [None; 3],
             secondary: None,
             ..b.clone()
         };
@@ -1355,6 +1361,9 @@ impl State {
         brush.notches = b.notches.notches();
         for (kept, slider) in brush.sliders.iter_mut().zip(&b.sliders) {
             *kept = slider.filter(|s| s.iter().all(|v| (0.0..=1.0).contains(v)));
+        }
+        for (kept, pressure) in brush.pressures.iter_mut().zip(&b.pressures) {
+            *kept = pressure.filter(|p| (0.0..=1.0).contains(p));
         }
         brush.author = b.author.as_ref().map(|a| Author {
             name: a.name.clone(),
@@ -1770,6 +1779,7 @@ impl CanvasSession {
             reset_point: brush.reset_point.take(),
             notches: std::mem::take(&mut brush.notches),
             sliders: brush.sliders,
+            pressures: brush.pressures,
             touch_opacity: brush.touch_opacity,
             ..stock
         };
@@ -2532,7 +2542,11 @@ impl CanvasSession {
         for (tool, s, i, size, opacity) in sliders {
             let Some(&tool) = TOOLS.get(usize::from(tool)) else { continue };
             if st.holds((s, i)) && size.is_finite() && opacity.is_finite() {
-                let v = crate::Sliders { size: size.clamp(0.0, 1.0), opacity: opacity.clamp(0.0, 1.0) };
+                let v = crate::Sliders {
+                    size: size.clamp(0.0, 1.0),
+                    opacity: opacity.clamp(0.0, 1.0),
+                    ..crate::DEFAULT_SLIDERS
+                };
                 st.sliders.insert((tool, s, i), v);
             }
         }

@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
@@ -166,7 +165,7 @@ private fun CropCard(vm: PocketViewModel, crop: CropShown, k: CardColors, f: Car
             }
             NumberField(k, "${crop.sizeHeight}", "px", Modifier.width(field).height(CropSize.FieldHeight)) { t -> t.toIntOrNull()?.let { v -> vm.changeCrop { it.cropSetSize(null, v.coerceAtLeast(1).toUInt()) } } }
         }
-        Column(Modifier.offset(CropSize.GroupInset, CropSize.GroupTop).width(f.width - CropSize.GroupInset * 2).clip(RoundedCornerShape(CropSize.GroupCorner)).background(k.group)) {
+        Column(Modifier.offset(CropSize.GroupInset, CropSize.GroupTop).width(f.width - CropSize.GroupInset * 2).clip(SmoothCornerShape(CropSize.GroupCorner)).background(k.group)) {
             Row(Modifier.fillMaxWidth().height(CropSize.GroupRows[0]).padding(start = 12.dp, end = CropSize.RowEnd), verticalAlignment = Alignment.CenterVertically) {
                 Text("DPI", Modifier.weight(1f), color = k.ink, fontSize = 17.sp)
                 NumberField(k, String.format(Locale.ROOT, "%.1f", crop.dpi), null, Modifier.width(CropSize.DpiWidth).height(CropSize.DpiHeight)) { t ->

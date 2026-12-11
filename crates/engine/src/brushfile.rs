@@ -41,6 +41,9 @@ pub struct BrushFile {
     /// Where its size and opacity sliders stand for painting, smudging and erasing (slider
     /// places 0..1), where the file says.
     pub sliders: [Option<[f32; 2]>; 3],
+    /// Where its Pressure slider stands for painting, smudging and erasing (0..1), where the
+    /// file says (the phone's).
+    pub pressures: [Option<f32>; 3],
     /// The sliders' notches for painting, smudging and erasing.
     pub notches: Notches,
     /// Its preview (`QuickLook/Thumbnail.png`), if it has one.
@@ -824,6 +827,7 @@ fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
             (size.is_finite() && opacity.is_finite())
                 .then(|| [(size.clamp(0.0, 1.0) as f32).powf(1.0 / SIZE_CURVE), opacity.clamp(0.0, 1.0) as f32])
         }),
+        pressures: PRESSURES.map(|key| f.num(key).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0) as f32)),
         notches,
         thumbnail: zip.read(&format!("{prefix}QuickLook/Thumbnail.png")),
         author_picture: zip.read(&format!("{prefix}{AUTHOR_PICTURE}")),
@@ -868,6 +872,10 @@ pub struct Pictures<'a> {
 /// the size it sets: its place to the power of its curve).
 const SLIDERS: [(&str, &str); 3] =
     [("paintSize", "paintOpacity"), ("smudgeSize", "smudgeOpacity"), ("eraseSize", "eraseOpacity")];
+
+/// The keys of the Pressure slider's place for painting, smudging and erasing (the phone's side
+/// bar); a brush without them paints at full pressure.
+const PRESSURES: [&str; 3] = ["paintPressure", "smudgePressure", "erasePressure"];
 
 const AUTHOR_PICTURE: &str = "AuthorPicture/AuthorPicture.png";
 /// Where a brush's folder keeps the rows plugins add to the brush studio (`plugin:<id>:<key>`, each
@@ -1121,6 +1129,12 @@ fn add_brush<W: std::io::Write>(
         let [place, alpha] = slider.unwrap_or(start);
         put(size, Value::Real(f64::from(place.clamp(0.0, 1.0).powf(SIZE_CURVE))));
         put(opacity, Value::Real(f64::from(alpha.clamp(0.0, 1.0))));
+    }
+    // its Pressure slider, where it has one of its own
+    for (key, pressure) in PRESSURES.iter().zip(brush.pressures) {
+        if let Some(p) = pressure.filter(|p| p.is_finite()) {
+            put(key, Value::Real(f64::from(p.clamp(0.0, 1.0))));
+        }
     }
     let refs: Vec<(&str, Value)> = fields.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     b.fill(&root, &["SilicaBrush", "ValkyrieBrush", "NSObject"], refs);
@@ -1411,6 +1425,26 @@ mod tests {
         assert_eq!(classic_of(&brush), Some(0.0));
         brush.set_setting("classic_taper", 1.0);
         assert_eq!(classic_of(&brush), Some(1.0));
+    }
+
+    /// The phone's Pressure slider for painting, smudging and erasing, as a brush file keeps it
+    /// (0.75 in two of its brushes); one without them reads as none (full).
+    #[test]
+    fn a_brushs_pressure_slider_survives_a_round_trip() {
+        let pictures = Pictures {
+            shape_png: b"s",
+            grain_png: None,
+            metallic_png: None,
+            roughness_png: None,
+            thumbnail_png: b"t",
+            author_png: None,
+            signature_png: None,
+            secondary: None,
+        };
+        let mut brush = Brush::round_pen();
+        assert_eq!(read(&write(&brush, "", &pictures)).unwrap().pressures, [None; 3]);
+        brush.pressures = [Some(0.75), None, Some(0.5)];
+        assert_eq!(read(&write(&brush, "", &pictures)).unwrap().pressures, [Some(0.75), None, Some(0.5)]);
     }
 
     #[test]

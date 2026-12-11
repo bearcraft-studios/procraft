@@ -444,7 +444,7 @@ impl Shape {
     }
 
     /// An ellipse's centre and its two half-axes.
-    fn ellipse_frame(&self) -> (Vec2, Vec2, Vec2) {
+    pub fn ellipse_frame(&self) -> (Vec2, Vec2, Vec2) {
         let get = |i: usize| self.nodes.get(i).copied().unwrap_or(Vec2::ZERO);
         let c = get(0);
         (c, get(1) - c, get(2) - c)

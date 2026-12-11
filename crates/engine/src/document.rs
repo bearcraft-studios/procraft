@@ -190,10 +190,11 @@ pub struct LayerText {
     /// Letter height, canvas pixels.
     pub size: f32,
     /// Extra space at the caret between two letters, and between all letters, as a fraction of
-    /// the size (-1..1).
+    /// the size (within [`TEXT_SPACING_MOST`] either way).
     pub kerning: f32,
     pub tracking: f32,
-    /// Extra space between lines, and the letters raised, as a fraction of the size (-1..1).
+    /// Extra space between lines, and the letters raised, as a fraction of the size (within
+    /// [`text_offset_most`] of it either way).
     pub leading: f32,
     pub baseline: f32,
     pub opacity: f32,
@@ -211,6 +212,27 @@ pub struct LayerText {
     /// throughout; then the look above is the first stretch's. One look throughout keeps none
     /// (as text was kept before it could have more), the look above being all of it's.
     pub runs: Vec<TextRun>,
+}
+
+/// The most kerning and tracking either way, in sizes: five (500%, as the phone's sliders reach).
+pub const TEXT_SPACING_MOST: f32 = 5.0;
+
+/// The most leading and raise either way, canvas pixels, for text smaller than it: the phone's
+/// sliders reach 500 pixels at any size (a twice-as-wide margin is kept), and text this big or
+/// bigger keeps the size itself as its most, as the tablet's sliders reach.
+pub const TEXT_OFFSET_MOST_PX: f32 = 1000.0;
+
+/// The most leading or raise either way for text `size` pixels tall, in sizes: a line's extra
+/// room stays within [`TEXT_OFFSET_MOST_PX`] or one size, whichever is more, so a line is never
+/// further from the next than that and the box no taller than its lines' share of it.
+pub fn text_offset_most(size: f32) -> f32 {
+    let size = if size.is_finite() { size.clamp(1.0, 4096.0) } else { 64.0 };
+    (TEXT_OFFSET_MOST_PX / size).max(1.0)
+}
+
+/// `v` within `most` either way; 0 if it is no number.
+fn within(v: f32, most: f32) -> f32 {
+    if v.is_finite() { v.clamp(-most, most) } else { 0.0 }
 }
 
 /// A stretch of a text layer's characters in a look of its own: its typeface and style, size,
@@ -242,11 +264,10 @@ impl Default for TextRun {
 impl TextRun {
     /// The same look with every number in range.
     pub fn sanitized(mut self) -> TextRun {
-        let unit = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
         self.size = if self.size.is_finite() { self.size.clamp(1.0, 4096.0) } else { 64.0 };
-        self.kerning = unit(self.kerning);
-        self.tracking = unit(self.tracking);
-        self.baseline = unit(self.baseline);
+        self.kerning = within(self.kerning, TEXT_SPACING_MOST);
+        self.tracking = within(self.tracking, TEXT_SPACING_MOST);
+        self.baseline = within(self.baseline, text_offset_most(self.size));
         self.opacity = if self.opacity.is_finite() { self.opacity.clamp(0.0, 1.0) } else { 1.0 };
         self.color = self.color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
         self
@@ -355,12 +376,11 @@ impl LayerText {
 
     /// The same text with every number in range.
     pub fn sanitized(mut self) -> LayerText {
-        let unit = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
         self.size = if self.size.is_finite() { self.size.clamp(1.0, 4096.0) } else { 64.0 };
-        self.kerning = unit(self.kerning);
-        self.tracking = unit(self.tracking);
-        self.leading = unit(self.leading);
-        self.baseline = unit(self.baseline);
+        self.kerning = within(self.kerning, TEXT_SPACING_MOST);
+        self.tracking = within(self.tracking, TEXT_SPACING_MOST);
+        self.leading = within(self.leading, text_offset_most(self.size));
+        self.baseline = within(self.baseline, text_offset_most(self.size));
         self.opacity = if self.opacity.is_finite() { self.opacity.clamp(0.0, 1.0) } else { 1.0 };
         self.color = self.color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
         self.origin = self.origin.map(|c| if c.is_finite() { c.clamp(-1.0e6, 1.0e6) } else { 0.0 });
@@ -2325,6 +2345,54 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_keeps_the_phones_spacing_and_offsets_and_no_more() {
+        let text = |size: f32, v: f32| LayerText {
+            size,
+            kerning: v,
+            tracking: v,
+            leading: v,
+            baseline: v,
+            ..LayerText::default()
+        };
+        // ±500% kerning and tracking kept, more cut to it
+        let t = text(100.0, -5.0).sanitized();
+        assert_eq!((t.kerning, t.tracking), (-5.0, -5.0));
+        let t = text(100.0, 9.0).sanitized();
+        assert_eq!((t.kerning, t.tracking), (5.0, 5.0));
+        // ±500 pixels of leading and raise at a 1-point size (1.83 px at 132 dpi): 273 sizes
+        let small = 132.0 / 72.0;
+        let t = text(small, -500.0 / small).sanitized();
+        assert!((t.leading * small + 500.0).abs() < 0.01 && (t.baseline * small + 500.0).abs() < 0.01, "{t:?}");
+        // never more than the most in pixels, or one size for big text (the tablet's ±100%)
+        for size in [1.0f32, 1.83, 10.0, 183.0, 999.0, 1000.0, 1500.0, 4096.0] {
+            let t = text(size, 1e9).sanitized();
+            let most = TEXT_OFFSET_MOST_PX.max(size);
+            assert!((t.leading * size - most).abs() <= most * 1e-5, "{size}: {t:?}");
+            assert!((t.baseline * size - most).abs() <= most * 1e-5, "{size}: {t:?}");
+            let t = text(size, -1.0).sanitized();
+            assert_eq!((t.leading, t.baseline), (-1.0, -1.0), "one size always kept");
+        }
+        // a run alike, by its own size
+        let run =
+            TextRun { size: 2.0, kerning: -7.0, tracking: 0.5, baseline: 400.0, ..TextRun::default() }.sanitized();
+        assert_eq!((run.kerning, run.tracking, run.baseline), (-5.0, 0.5, 400.0));
+        let run = TextRun { size: 2.0, baseline: 900.0, ..TextRun::default() }.sanitized();
+        assert_eq!(run.baseline, 500.0);
+        // no numbers are none
+        let t = text(f32::NAN, f32::NAN).sanitized();
+        assert_eq!((t.size, t.kerning, t.tracking, t.leading, t.baseline), (64.0, 0.0, 0.0, 0.0, 0.0));
+        let t = text(f32::INFINITY, f32::NEG_INFINITY).sanitized();
+        assert_eq!((t.size, t.kerning, t.leading), (64.0, 0.0, 0.0));
+        // a size grown after a wide leading was set keeps the leading within its new most
+        let mut t = text(2.0, 400.0).sanitized();
+        assert_eq!(t.leading, 400.0);
+        t.size = 2000.0;
+        let t = t.sanitized();
+        assert_eq!(t.leading, 1.0);
+        assert_eq!(text_offset_most(f32::NAN), TEXT_OFFSET_MOST_PX / 64.0);
+    }
 
     #[test]
     fn a_mask_pixel_counts_by_its_brightness_and_greys_stay_as_they_are() {
