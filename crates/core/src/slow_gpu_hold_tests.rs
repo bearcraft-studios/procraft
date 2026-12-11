@@ -584,3 +584,316 @@ fn watercolour_strokes_on_a_modelled_adreno_619_never_hold_the_canvas_for_the_gp
         );
     }
 }
+
+/// What a stroke's frames did after its lift (see [`tapered_dual_after_the_lift`]).
+#[derive(Debug, Default)]
+struct AfterLift {
+    /// Whether both of its parts ended laying only their rest (see the canvas's `laid_count`).
+    carried: bool,
+    /// Its stamps still queued as the pen lifted, and those it had given (both parts).
+    queued_at_lift: usize,
+    given_at_lift: usize,
+    /// The work of its stamps laid in its textures after the lift (see the canvas's `stamp_work`).
+    work_after: u64,
+    /// The longest the picture was held as it was after the lift (a stroke being laid again), and
+    /// the longest the canvas had work left with no frame wanted, ms.
+    held_ms: f64,
+    stalled_ms: f64,
+    /// When it was all laid, from the lift, ms (none: not within the wait).
+    laid_after_ms: Option<f64>,
+    /// The frames shown after the lift until then.
+    frames_after: u64,
+    layer: Vec<u8>,
+}
+
+/// A stroke of a dual brush built up by its rule (Ironwood) given an end taper as long as a
+/// reporter's brush's, thinning it (so its end changes the stamps it reaches back over), 160 px
+/// across, drawn round most of a circle in a second by the render loop as the pen's
+/// samples come (frames waiting for the GPU, the canvas let go meanwhile), the GPU modelled as
+/// `model`; the stroke laid whole again at its end where `whole`. Then frames, with no more input,
+/// until it is all laid.
+fn tapered_dual_after_the_lift(model: Option<SlowModel>, whole: bool) -> Option<AfterLift> {
+    let gpu = Gpu::headless().ok()?;
+    let canvas = (2048u32, 1536u32);
+    let screen = (2000u32, 1200u32);
+    let s = CanvasSession::new(canvas.0, canvas.1);
+    {
+        let mut st = s.shared.lock();
+        st.window_size = screen;
+        st.view = Some(View::fit(canvas, screen));
+        st.gpu = Some(gpu.clone());
+        st.ensure_canvas();
+    }
+    s.shared.set_touch_mail_on(true);
+    let (set, index) = {
+        let mut st = s.shared.lock();
+        let (i, j) = st
+            .library
+            .iter()
+            .enumerate()
+            .find_map(|(i, entry)| Some((i, entry.brushes.iter().position(|b| b.name == "Ironwood")?)))?;
+        let brush = st.library.get_mut(i)?.brushes.get_mut(j)?;
+        // (the reporter's brush's start taper and its untapered size and opacity left out: neither
+        // changes a stamp given, so its end lays only the rest whatever the GPU)
+        let taper = procraft_engine::brush::Taper { start: 0.0, end: 0.2, size: 0.6, opacity: 0.0 };
+        if let Some(second) = brush.secondary.as_deref_mut() {
+            second.pen_taper = taper.clone();
+        }
+        brush.pen_taper = taper;
+        (i as u32, j as u32)
+    };
+    assert!(s.select_brush(set, index));
+    crate::big_pictures::wait_for_big_pictures(Duration::from_secs(60));
+    s.shared.lock().load_brush_pictures();
+    let b = s.shared.lock().brush(crate::ToolKind::Paint).clone();
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if b.diameter(mid) < 160.0 { lo = mid } else { hi = mid }
+    }
+    s.set_brush_size(hi);
+    s.set_color(0.9, 0.2, 0.1);
+    {
+        let mut st = s.shared.lock();
+        let c = st.canvas.as_mut()?;
+        c.lay_ends_whole(whole);
+        // (no tips ahead of the stroke: only the stroke's own work is counted)
+        c.set_tips_ahead(false);
+    }
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("window"),
+        size: wgpu::Extent3d { width: screen.0, height: screen.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let mut window = SlowScreen { texture, gpu: gpu.clone(), coalesce: true, shown: None };
+    {
+        let mut st = s.shared.lock();
+        st.reconfigure = true;
+        st.needs_frame = true;
+        st.frame_spacing = crate::frame::frame_spacing(60.0);
+    }
+    let shared = Arc::clone(&s.shared);
+    let render = std::thread::Builder::new()
+        .name("render".into())
+        .spawn(move || {
+            crate::frame_loop::draw_loop(&shared, &mut window, || {});
+        })
+        .unwrap();
+    crate::tests::settled(&s);
+    procraft_gpu::model_slow(&gpu.device, model);
+    // the pen round most of a circle in a second, a sample each 1/240 s, handed over as it comes
+    let to_screen = s.shared.lock().view.unwrap().to_screen();
+    let sample = |k: usize| {
+        let t = k as f32 / 240.0;
+        let turn = std::f32::consts::TAU * 0.85 * t;
+        let p =
+            to_screen.apply(procraft_engine::geom::Vec2::new(1024.0 + 520.0 * turn.cos(), 768.0 + 520.0 * turn.sin()));
+        PenSample {
+            x: p.x,
+            y: p.y,
+            pressure: 0.6 + 0.3 * (t * 7.0).sin().abs(),
+            tilt: 0.0,
+            orientation: 0.0,
+            time_ms: 50_000.0 + k as f64 * 1000.0 / 240.0,
+            roll: 0.0,
+        }
+    };
+    const SAMPLES: usize = 240;
+    let began = Instant::now();
+    drop(s.touch_down(1, PointerKind::Stylus, vec![sample(0)]));
+    for k in 1..SAMPLES {
+        let due = began + Duration::from_secs_f64(k as f64 / 240.0);
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        drop(s.touch_move(1, vec![sample(k)]));
+        if s.kept_input_due().is_some() {
+            drop(s.touch_tick(sample(k).time_ms + 1.0));
+        }
+    }
+    // what the frames have yet to lay of it as the pen lifts
+    let frames_at_lift = s.activity().frames;
+    let (carried, queued_at_lift, given_at_lift, work_at_lift) = {
+        let st = s.shared.lock();
+        let c = st.canvas.as_deref()?;
+        let ((q1, g1), (q2, g2)) = (c.part_stamps_queued(false), c.part_stamps_queued(true));
+        let carried = c.laid_count().is_some() && c.laid_second_count().is_some();
+        (carried, q1 + q2, g1 + g2, c.work_laid().1)
+    };
+    let lifted = Instant::now();
+    drop(s.touch_up(1, vec![sample(SAMPLES)]));
+    for k in 0..2000 {
+        if s.kept_input_due().is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+        drop(s.touch_tick(sample(SAMPLES).time_ms + 4.0 * f64::from(k + 1)));
+    }
+    // frames until it is all laid, nothing more coming: how long the picture was held, and how long
+    // work was left with no frame wanted
+    let (mut held, mut held_ms) = (None::<Instant>, 0.0f64);
+    let (mut stalled, mut stalled_ms) = (None::<Instant>, 0.0f64);
+    let ms = |since: Instant| since.elapsed().as_secs_f64() * 1e3;
+    let mut laid_after_ms = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        let (relaying, left, wanted) = {
+            let st = s.shared.lock();
+            let c = st.canvas.as_deref();
+            let relaying = c.is_some_and(procraft_gpu::Canvas::relaying);
+            let left = st.stroke.is_some()
+                || c.is_some_and(|c| c.lays_over_frames() || c.catching_up() || c.relaying() || c.wants_frame());
+            (relaying, left, st.needs_frame || s.shared.input_waiting())
+        };
+        match (relaying, held) {
+            (true, None) => held = Some(Instant::now()),
+            (false, Some(at)) => {
+                held_ms = held_ms.max(ms(at));
+                held = None;
+            }
+            _ => {}
+        }
+        match (left && !wanted, stalled) {
+            (true, None) => stalled = Some(Instant::now()),
+            (false, Some(at)) => {
+                stalled_ms = stalled_ms.max(ms(at));
+                stalled = None;
+            }
+            _ => {}
+        }
+        if !left && !wanted && (gpu.is_lost() || gpu.idle()) {
+            laid_after_ms = Some(ms(lifted));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    held_ms = held_ms.max(held.map_or(0.0, ms));
+    stalled_ms = stalled_ms.max(stalled.map_or(0.0, ms));
+    procraft_gpu::model_slow(&gpu.device, None);
+    let work_after = s.shared.lock().canvas.as_deref().map_or(0, |c| c.work_laid().1).saturating_sub(work_at_lift);
+    let frames_after = s.activity().frames.saturating_sub(frames_at_lift);
+    {
+        let mut st = s.shared.lock();
+        st.stop = true;
+        s.shared.wake.notify_all();
+    }
+    render.join().unwrap();
+    assert_eq!(gpu.errors(), 0, "GPU validation errors");
+    let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
+    let layer = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current)).unwrap();
+    Some(AfterLift {
+        carried,
+        queued_at_lift,
+        given_at_lift,
+        work_after,
+        held_ms,
+        stalled_ms,
+        laid_after_ms,
+        frames_after,
+        layer,
+    })
+}
+
+/// A heavy dual brush trailing a slow GPU goes on showing after the lift (a reporter's tablet,
+/// an Exynos with an Xclipse 540, and a watercolour set's dual brushes built up by their rule: the
+/// canvas showed nothing more for 4.9 s after the lift, then the rest of the stroke at once). Its
+/// end taper reached back over stamps it had given, so its end laid the whole stroke again from
+/// its start, the picture held as it was until all of it was laid. Now its parts hold back what
+/// their end tapers may still change (shown in their tips meanwhile), so its end changes none given
+/// and lays only the rest: on a GPU modelled
+/// to take two seconds over the stroke's work, drawn in one, the picture is never held after the
+/// lift (bound 100 ms), the frames never stop with work left (bound 100 ms), what is laid after the
+/// lift is what was left of the stroke and its end (bound: the share of its stamps still queued at
+/// the lift and 15% of the whole stroke's work, against all of it again before), and the stroke
+/// comes out bit for bit as laid whole again on a fast GPU. Printed: the numbers of both.
+#[test]
+fn a_heavy_dual_brush_trailing_a_slow_gpu_goes_on_showing_after_the_lift() {
+    // laid whole again at its end on this GPU: the picture it comes to, and the whole stroke's work
+    let Some(whole) = tapered_dual_after_the_lift(None, true) else {
+        return eprintln!("skipped: no GPU (or no Ironwood)");
+    };
+    let all = whole.work_after;
+    assert!(all > 0, "the stroke laid whole again laid nothing: {:?}", AfterLift { layer: Vec::new(), ..whole });
+    // the GPU modelled to take two seconds over the whole stroke's work
+    let rate = all as f64 / 2000.0;
+    let model = SlowModel { in_place_rate: rate * 10.0, dry_rate: rate, render_ms: 8.0, queue_ms: None };
+    let Some(now) = tapered_dual_after_the_lift(Some(model), false) else { return };
+    let shown = |a: &AfterLift| format!("{:?}", AfterLift { layer: Vec::new(), ..*a });
+    println!("laid whole again on this GPU: {}", shown(&whole));
+    println!("on the slow GPU ({:.0}k work a ms): {}", rate / 1e3, shown(&now));
+    if !now.carried {
+        return println!("skipped: its parts aren't carried on this GPU (each ends laid whole again)");
+    }
+    let queued = now.queued_at_lift as f64 / now.given_at_lift.max(1) as f64;
+    println!(
+        "{:.0}% of its stamps still queued at the lift; after it the picture held {:.0} ms at most, frames wanted none with work left {:.0} ms at most, {:.0}% of the whole stroke's work laid, all laid {:?} ms after it, in {} frames",
+        queued * 100.0,
+        now.held_ms,
+        now.stalled_ms,
+        now.work_after as f64 * 100.0 / all as f64,
+        now.laid_after_ms.map(f64::round),
+        now.frames_after,
+    );
+    assert!(
+        queued > 0.25,
+        "the modelled GPU kept up with the stroke: only {:.0}% of it queued at the lift",
+        queued * 100.0
+    );
+    assert!(now.laid_after_ms.is_some(), "not all laid within 30 s of the lift: {}", shown(&now));
+    assert!(now.stalled_ms < 100.0, "no frame wanted for {:.0} ms with work left", now.stalled_ms);
+    assert!(now.held_ms < 100.0, "the picture held {:.0} ms after the lift (the stroke laid again)", now.held_ms);
+    let bound = (queued + 0.15) * all as f64;
+    assert!(
+        (now.work_after as f64) < bound.min(0.95 * all as f64),
+        "{} work laid after the lift, of {all} for the whole stroke, {:.0}% of its stamps queued at it",
+        now.work_after,
+        queued * 100.0
+    );
+    let apart = now.layer.iter().zip(&whole.layer).filter(|(a, b)| a != b).count();
+    assert!(whole.layer.iter().skip(3).step_by(4).any(|&a| a > 0), "the stroke laid nothing");
+    assert_eq!(apart, 0, "{apart} channels apart from the stroke laid whole again");
+}
+
+/// A heavy dual brush's stroke keeping up with the GPU ends laying only its end. Its end taper,
+/// thinning it, reached back over stamps laid, so its end laid the whole stroke again from its
+/// start (the GPU's work for all of it once more), the picture held as it was until it was. Now
+/// its parts hold back what their end tapers may still change: on this GPU what is laid after the
+/// lift is the stroke's end alone (bound: 25% of the whole stroke's work, against all of it again
+/// before), the picture is never held after it (bound 100 ms), and the stroke comes out bit for
+/// bit as laid whole again. Printed: the work laid after the lift, and how long it took.
+#[test]
+fn a_heavy_dual_brush_keeping_up_with_the_gpu_ends_laying_only_its_end() {
+    let Some(whole) = tapered_dual_after_the_lift(None, true) else {
+        return eprintln!("skipped: no GPU (or no Ironwood)");
+    };
+    let all = whole.work_after;
+    assert!(all > 0, "the stroke laid whole again laid nothing: {:?}", AfterLift { layer: Vec::new(), ..whole });
+    let Some(now) = tapered_dual_after_the_lift(None, false) else { return };
+    let shown = |a: &AfterLift| format!("{:?}", AfterLift { layer: Vec::new(), ..*a });
+    println!("laid whole again: {}", shown(&whole));
+    println!("ending with the rest: {}", shown(&now));
+    if !now.carried {
+        return println!("skipped: its parts aren't carried on this GPU (each ends laid whole again)");
+    }
+    let queued = now.queued_at_lift as f64 / now.given_at_lift.max(1) as f64;
+    let share = now.work_after as f64 / all as f64;
+    println!(
+        "{:.0}% of its stamps still queued at the lift; after it {:.0}% of the whole stroke's work laid, all laid {:?} ms after it (laid whole again: {:?} ms), the picture held {:.0} ms at most",
+        queued * 100.0,
+        share * 100.0,
+        now.laid_after_ms.map(f64::round),
+        whole.laid_after_ms.map(f64::round),
+        now.held_ms,
+    );
+    assert!(now.laid_after_ms.is_some(), "not all laid within 30 s of the lift: {}", shown(&now));
+    assert!(share < 0.25, "{:.0}% of the whole stroke's work laid after the lift", share * 100.0);
+    assert!(now.held_ms < 100.0, "the picture held {:.0} ms after the lift (the stroke laid again)", now.held_ms);
+    let apart = now.layer.iter().zip(&whole.layer).filter(|(a, b)| a != b).count();
+    assert!(whole.layer.iter().skip(3).step_by(4).any(|&a| a > 0), "the stroke laid nothing");
+    assert_eq!(apart, 0, "{apart} channels apart from the stroke laid whole again");
+}

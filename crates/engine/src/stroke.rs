@@ -1120,6 +1120,9 @@ pub struct StrokeBuilder {
     /// Laid for good as it comes with no tip to show its end (see
     /// [`StrokeBuilder::add_short_of_end`]): its first `kept` stamps are laid, the rest wait.
     end_held: bool,
+    /// So held, its end walking the path again as its tapers reach (see
+    /// [`StrokeBuilder::hold_end`]): held back as far as where that begins.
+    end_walk_held: bool,
     /// The stamps placed before the path had a direction turned with it after they were handed
     /// out (see [`StrokeBuilder::take_turned`]).
     turned: bool,
@@ -1677,6 +1680,7 @@ impl StrokeBuilder {
             spacing_end: None,
             laid_held: false,
             end_held: false,
+            end_walk_held: false,
             turned: false,
             quiet: false,
             tipped: false,
@@ -1949,12 +1953,23 @@ impl StrokeBuilder {
         !self.is_outside() && !self.classic() && (self.taper().end > 0.0 || self.pressure_taper(1) > 0.0)
     }
 
+    /// Whether its end changes the stamps it reaches back over (see [`StrokeBuilder::finish_stamp`]):
+    /// an end taper that thins them, fades them or fades a pen's pressure into them, or the
+    /// pressure's fall. An end taper that does none of these leaves them as they were handed out.
+    fn end_changes_stamps(&self) -> bool {
+        let t = self.taper();
+        let fades = self.pointer.has_pressure() && self.extras.taper_pressure > 0.0;
+        (t.end > 0.0 && (t.size > 0.0 || t.opacity > 0.0 || fades)) || self.pressure_taper(1) > 0.0
+    }
+
     /// Adds samples to a stroke laid for good as it comes that shows no tip (a smudge, which
     /// moves the paint under it as it goes): returns the stamps to lay now, those its end taper
     /// (and the pressure's fall) would no longer reach were it to end here. Those after wait until
     /// it doesn't, or until the stroke ends and lays them tapered as its end then is
     /// ([`StrokeBuilder::finish_from`] from [`StrokeBuilder::laid_short_of_end`]). Nothing is laid
-    /// while the start taper's reach still moves.
+    /// while the start taper's reach still moves. Holding its end so (see
+    /// [`StrokeBuilder::hold_end`]), nor those after where the piece of path the end taper reaches
+    /// begins, which its end walks again.
     pub fn add_short_of_end(&mut self, samples: &[Sample]) -> Vec<Stamp> {
         self.end_held = true;
         let quiet = std::mem::replace(&mut self.quiet, true);
@@ -1968,6 +1983,11 @@ impl StrokeBuilder {
         // the stamps lie in order along the path: the first the taper reaches is after those laid
         let open = self.placed.get(self.kept..).unwrap_or_default();
         let to = open.iter().position(|p| p.distance >= reach).map_or(self.placed.len(), |i| self.kept + i);
+        // (its end walks the path again from the start of the piece its reach is on, as it then
+        // stands, which is never before where it stands now: what is laid stays as that lays it)
+        let walked = self.walked.iter().rev().find(|w| w.before.length <= reach);
+        let walked_from = walked.filter(|_| self.end_walk_held && self.respaces());
+        let to = walked_from.map_or(to, |w| to.min(w.before.stamps.saturating_sub(self.left_out)).max(self.kept));
         let laid = self.placed.get(self.kept..to).unwrap_or_default();
         let laid = laid.iter().map(|p| self.finish_stamp(p, start, None)).collect();
         self.kept = to;
@@ -1978,6 +1998,28 @@ impl StrokeBuilder {
     /// [`StrokeBuilder::add_short_of_end`]); none for any other.
     pub fn laid_short_of_end(&self) -> Option<usize> {
         self.end_held.then_some(self.kept)
+    }
+
+    /// Lays its stamps as they come but for those its end taper (or the pressure's fall) may still
+    /// reach, held back until it no longer does (see [`StrokeBuilder::add_short_of_end`], to be
+    /// called for its samples in place of [`StrokeBuilder::add`] while it is drawn), those held
+    /// back shown in its tip meanwhile (see [`StrokeBuilder::held_back`]): its end then changes
+    /// none laid, and lays only the rest (see [`StrokeBuilder::finish_changed`]), coming out as the
+    /// stroke laid whole. For a dual brush's part, which shows no tip of its own: laid as it came,
+    /// its end found its start and its last stamps changed and laid all of it again, a heavy
+    /// brush's stroke keeping up with the GPU holding the picture as it was meanwhile. Not where
+    /// its end doesn't reach back (see [`StrokeBuilder::end_reaches_back`]), nor where it changes
+    /// none of the stamps it reaches back over (an end taper that neither thins nor fades them):
+    /// those it held were shown in its tip every frame for nothing. Before any input.
+    pub fn hold_end(&mut self) {
+        if self.end_reaches_back() && self.end_changes_stamps() {
+            (self.end_held, self.end_walk_held) = (true, true);
+        }
+    }
+
+    /// Whether it holds its end back as [`StrokeBuilder::hold_end`] does.
+    pub fn holds_end(&self) -> bool {
+        self.end_walk_held
     }
 
     /// The first half of [`StrokeBuilder::add_tipped`]: the stamps to draw for good now, the tip
@@ -2102,9 +2144,10 @@ impl StrokeBuilder {
     /// Holding its start (see [`StrokeBuilder::hold_start`]), the stamps placed and not yet handed
     /// out, as they would be drawn now: shown in the stroke's tip until they are handed out, so the
     /// stroke shows as far as it has come (none otherwise, nor while its start's reach still moves,
-    /// as all are handed out then).
+    /// as all are handed out then). Holding its end back (see [`StrokeBuilder::hold_end`]), those
+    /// it holds.
     pub fn held_back(&self) -> Vec<Stamp> {
-        if self.held.is_none() || self.tipped || self.is_outside() {
+        if (self.held.is_none() && !self.end_walk_held) || self.tipped || self.is_outside() {
             return Vec::new();
         }
         let start = self.start_span();
@@ -2115,7 +2158,7 @@ impl StrokeBuilder {
     /// How many of its stamps it has handed out (see [`StrokeBuilder::touched`]).
     fn handed(&self) -> usize {
         match self.held {
-            _ if self.tipped => self.kept,
+            _ if self.tipped || self.end_walk_held => self.kept,
             Some(_) if self.start_open() => self.provisional,
             Some(held) => held,
             None => self.placed.len(),
@@ -2240,7 +2283,8 @@ impl StrokeBuilder {
         let (length, end) = self.ended?;
         // a tap's stamp is drawn whole; and a start taper changes stamps handed out while its reach
         // grew, or (handed out as they were placed) before the points either side of them came
-        let start_kept = match (self.tipped, self.held) {
+        // (holding its end back, none are handed out until it is known)
+        let start_kept = match (self.tipped || self.end_walk_held, self.held) {
             (true, _) => self.start_settled.is_some() || self.taper().start <= 0.0,
             // holding its start, those handed out as they'll stay
             (false, Some(held)) => laid <= held,
@@ -4616,6 +4660,92 @@ mod tests {
         assert!(!b.shows_tip());
         let laid = b.add(&samples).len();
         assert!(b.finish_after(laid).is_none());
+    }
+
+    /// A stroke holding its end back (a dual brush's part, see `StrokeBuilder::hold_end`) lays, as
+    /// it is drawn, none while its start taper's reach still moves and none its end taper may still
+    /// reach, those held back shown in its tip: its end lays only the rest, and it comes out stamp
+    /// for stamp as the stroke laid whole. Laid as they came, its end found those laid changed (its
+    /// start's, and its last, now tapered) and laid all of it again.
+    #[test]
+    fn a_stroke_holding_its_end_back_ends_laying_only_the_rest_as_laid_whole() {
+        let brush = Brush { touch_taper: Taper { start: 0.3, end: 0.3, size: 1.0, opacity: 0.0 }, ..plain() };
+        let make = || StrokeBuilder::new(brush.clone(), 10.0, Pointer::Finger);
+        let samples = line(60, 240.0);
+        // laid as they came
+        let mut b = make();
+        let laid: usize = samples.chunks(4).map(|s| b.add(s).len()).sum();
+        assert!(b.finish_after(laid).is_none(), "its end left all {laid} laid as they came as they were");
+        let mut b = make();
+        for s in samples.chunks(4) {
+            b.add(s);
+        }
+        let whole = b.finish();
+        // its end held back
+        let mut held = make();
+        held.hold_end();
+        assert!(held.holds_end());
+        let mut laid = Vec::new();
+        for (k, s) in samples.chunks(4).enumerate() {
+            let now = held.add_short_of_end(s);
+            assert!(k > 0 || now.is_empty(), "laid {} with its start taper's reach still moving", now.len());
+            laid.extend(now);
+            assert_eq!(laid.len() + held.held_back().len(), held.stamp_count(), "held back, not shown");
+        }
+        let given = held.stamp_count();
+        println!("{} of {given} stamps laid as it was drawn, {} in all", laid.len(), whole.len());
+        assert!(!laid.is_empty() && laid.len() < given, "laid {} of {given}", laid.len());
+        let rest = held.finish_after(laid.len()).expect("its end changed what was laid");
+        assert_eq!([laid, rest].concat(), whole, "unlike the stroke laid whole");
+        // not where its end doesn't reach back
+        let mut b = StrokeBuilder::new(plain(), 10.0, Pointer::Finger);
+        b.hold_end();
+        assert!(!b.holds_end());
+    }
+
+    /// A stroke holds its end back only where its end changes stamps it reaches back over: an end
+    /// taper that thins or fades them, or fades a pen's pressure into them, or the pressure's fall.
+    /// An end taper of neither size nor opacity changes none (its end lays every stamp handed out as
+    /// it was), so holding them back only showed them in its tip every frame for nothing: a
+    /// reporter's dual brush's tip laid 4.8 times the stamps on a tablet, its GPU time up by half.
+    #[test]
+    fn a_stroke_holds_its_end_back_only_where_its_end_changes_stamps() {
+        let end = |size: f32, opacity: f32| Taper { start: 0.0, end: 0.3, size, opacity };
+        let samples = line(60, 240.0);
+        // (brush, pointer, its pressure's fall, whether it holds)
+        let pressure_faded = {
+            let mut b = Brush { pen_taper: end(0.0, 0.0), ..plain() };
+            b.set_setting("pen_taper_pressure", 0.5);
+            b
+        };
+        let cases = [
+            ("thinning", Brush { touch_taper: end(0.6, 0.0), ..plain() }, Pointer::Finger, 0.0, true),
+            ("fading", Brush { touch_taper: end(0.0, 0.4), ..plain() }, Pointer::Finger, 0.0, true),
+            ("a pen's pressure faded in", pressure_faded.clone(), Pointer::Stylus, 0.0, true),
+            ("the pressure's fall", Brush { pen_taper: Taper::NONE, ..plain() }, Pointer::Stylus, 40.0, true),
+            (
+                "neither thinning nor fading",
+                Brush { touch_taper: end(0.0, 0.0), ..plain() },
+                Pointer::Finger,
+                0.0,
+                false,
+            ),
+            ("a pen's, nothing faded in", Brush { pen_taper: end(0.0, 0.0), ..plain() }, Pointer::Stylus, 0.0, false),
+            ("a finger's, pressure faded in", pressure_faded, Pointer::Finger, 0.0, false),
+        ];
+        for (name, brush, pointer, fall, holds) in cases {
+            let make = || StrokeBuilder::new(brush.clone(), 10.0, pointer).with_pressure_tapers(0.0, fall);
+            let mut b = make();
+            b.hold_end();
+            assert_eq!(b.holds_end(), holds, "{name}: holds its end back");
+            // laid as they came: its end lays those handed out as they were only where it doesn't hold
+            let mut b = make();
+            let given: Vec<Stamp> = samples.chunks(4).flat_map(|s| b.add(s)).collect();
+            let whole = b.finish();
+            let kept = whole.starts_with(&given);
+            println!("{name}: {} stamps handed out, {} in all, all as they were: {kept}", given.len(), whole.len());
+            assert_eq!(kept, !holds, "{name}: its end left those handed out as they were");
+        }
     }
 
     #[test]

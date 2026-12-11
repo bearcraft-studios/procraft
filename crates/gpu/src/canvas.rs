@@ -3183,6 +3183,25 @@ fn grain_once(style: &StrokeStyle) -> bool {
         && style.grain_depth > 0.0
 }
 
+/// A dual brush's part's held stamps laid as a tip that stays from frame to frame (see
+/// [`Canvas::set_dual_tip_held`]): what the part had under `rect` was put aside before them, and
+/// `shown` laid over it since, in order. Of those, the first `owed` have been laid for good since
+/// (they show as they will be): they are laid for good as the tip comes off.
+#[derive(Clone, Debug)]
+struct HeldTip {
+    rect: IRect,
+    shown: Vec<Stamp>,
+    owed: usize,
+}
+
+/// How far past where a part's held stamps reach what it puts aside under them reaches (canvas
+/// pixels; see [`Canvas::set_dual_tip_held`]): the stamps it holds since are laid over it as they
+/// come until they reach past it, or until it owes more than [`HELD_OWED_MOST`] times what it holds.
+const HELD_ROOM: i32 = 256;
+
+/// See [`HELD_ROOM`]: the more it owes, the more its end lays as the tip comes off (bound below).
+const HELD_OWED_MOST: usize = 4;
+
 #[derive(Clone, Copy, Debug)]
 struct ActiveStroke {
     layer: LayerId,
@@ -3303,6 +3322,18 @@ enum Op {
     SaveSecondTip(IRect),
     /// What was put aside of the second under this rectangle comes back.
     UntipSecond(IRect),
+    /// What the open stroke's part (`second`: its second) has under `rect` is put aside, for the
+    /// stamps it holds back laid over it as a tip that stays from frame to frame (see
+    /// [`Canvas::set_dual_tip_held`]).
+    SaveHeld {
+        second: bool,
+        rect: IRect,
+    },
+    /// What was put aside of the part under `rect` comes back (its held stamps' tip goes).
+    UntipHeld {
+        second: bool,
+        rect: IRect,
+    },
     /// The open stroke painting in place into `layer` in `style` keeps what its tip will write
     /// within `writes` as it is, and what it carries, for its tip laid in place over it (see
     /// [`Canvas::set_in_place_tip`]); begun first if it hasn't laid anything yet. Not `on`, the tip
@@ -4208,6 +4239,14 @@ pub struct Canvas {
     in_place_tip: Option<IRect>,
     tip_synthesis: IRect,
     tips_ahead: bool,
+    /// A dual brush's parts' held stamps laid as tips that stay from frame to frame (see
+    /// [`Canvas::set_dual_tip_held`]), its own and its second's, and what each was laid over;
+    /// and whether its parts hold back what their ends may change at all (for tests comparing it
+    /// with none, see [`Canvas::holds_end`]).
+    held_tips: [Option<HeldTip>; 2],
+    held_backups: [Option<wgpu::Texture>; 2],
+    holds_ends: bool,
+    held_tips_stay: bool,
     /// The work a render that shows the canvas gives the tips (see [`TIP_WORK_FIRST`]), and the last
     /// such render's work sent, to see whether it was done as the next began.
     tip_work: u64,
@@ -4507,6 +4546,8 @@ pub struct Canvas {
     render_laid: (u64, u64),
     render_sent: u64,
     last_render: RenderNote,
+    /// What all renders have laid of strokes' stamps (paint laid in place, the rest): for tests.
+    work_laid: (u64, u64),
     /// Whether the canvas paces a stroke's work as on OpenGL (ES), and the rates tests set as the
     /// rates seen (see [`Canvas::pace_as_on_gl`]).
     as_on_gl: bool,
@@ -4935,6 +4976,10 @@ impl Canvas {
             in_place_tip: None,
             tip_synthesis: IRect::EMPTY,
             tips_ahead: true,
+            held_tips: [None, None],
+            held_backups: [None, None],
+            holds_ends: true,
+            held_tips_stay: true,
             tip_work: TIP_WORK_FIRST,
             tip_ceiling: TIP_WORK_MOST,
             tip_sent: None,
@@ -5072,6 +5117,7 @@ impl Canvas {
             keeps_up_proven: true,
             paced_spent_most: 0.0,
             render_laid: (0, 0),
+            work_laid: (0, 0),
             render_sent: 0,
             last_render: RenderNote::default(),
             as_on_gl: gpu.is_gl(),
@@ -5856,8 +5902,12 @@ impl Canvas {
         if stamps.is_empty() {
             return;
         }
-        self.untip();
-        self.push_stamps_to(stamps, false, true);
+        // (those its held stamps' tip shows already as they are: laid as it comes off)
+        if !self.owe_held(stamps, true) {
+            self.untip_ahead();
+            self.flush_held(true);
+            self.push_stamps_to(stamps, false, true);
+        }
         keep_laid(&mut self.laid_second, stamps);
         self.laid_second_count += stamps.len();
     }
@@ -5935,6 +5985,37 @@ impl Canvas {
             && (self.checking_carry || self.gpu.carries_rule())
     }
 
+    /// Whether the open stroke's part (`second`: its second) is best laid holding back what its end
+    /// taper may still change until it no longer can (see the engine's `StrokeBuilder::hold_end`): a
+    /// dual brush's part built up in the stroke's textures (neither part laid in place, nor onto an
+    /// adjustment's mask) that ends laying only what follows what it has laid, as laid whole (see
+    /// [`Canvas::ends_with_rest`], whether laying whole is asked for or not). Laid as it came, a
+    /// stroke keeping up with the GPU had its end taper reach back over stamps laid, and its end
+    /// laid all of it again, the picture held as it was meanwhile.
+    pub fn holds_end(&self, second: bool) -> bool {
+        let Some(active) = self.active.filter(|a| self.holds_ends && !a.pencil && !a.style.in_place()) else {
+            return false;
+        };
+        let Some(dual) = active.second.filter(|d| !d.style.in_place()) else { return false };
+        let style = if second { dual.style } else { active.style };
+        let by_rule_here = self.pipelines.compute.is_some() || self.pipelines.fragments.is_some();
+        by_rule(style.rendering).is_none() || !by_rule_here || self.carries(second)
+    }
+
+    /// Whether dual brushes' parts hold back what their ends may change (see [`Canvas::holds_end`]):
+    /// for tests comparing it with none.
+    #[doc(hidden)]
+    pub fn set_holds_ends(&mut self, on: bool) {
+        self.holds_ends = on;
+    }
+
+    /// Whether the stamps dual brushes' parts hold back stay laid from frame to frame (see
+    /// [`Canvas::set_dual_tip_held`]), else laid anew each frame: for tests comparing them.
+    #[doc(hidden)]
+    pub fn set_held_tips_stay(&mut self, on: bool) {
+        self.held_tips_stay = on;
+    }
+
     /// The open stroke goes on without its second (it was made into a shape).
     pub fn drop_second(&mut self) {
         self.untip();
@@ -5988,8 +6069,12 @@ impl Canvas {
         if stamps.is_empty() {
             return;
         }
-        self.untip();
-        self.push_stamps(stamps, false);
+        // (those its held stamps' tip shows already as they are: laid as it comes off)
+        if !self.owe_held(stamps, false) {
+            self.untip_ahead();
+            self.flush_held(false);
+            self.push_stamps(stamps, false);
+        }
         keep_laid(&mut self.laid, stamps);
         self.laid_count += stamps.len();
     }
@@ -6024,6 +6109,10 @@ impl Canvas {
         self.untip_in_place();
         self.untip_second();
         self.tip = None;
+        // (laid from scratch: what its held stamps were laid over goes, those it owes laid with the rest)
+        if let Some(held) = self.held_tips.first_mut() {
+            *held = None;
+        }
         self.push_stamps(stamps, true);
         if self.laid.is_some() {
             self.laid = (stamps.len() <= LAID_KEPT_MOST).then(|| stamps.to_vec());
@@ -6086,6 +6175,47 @@ impl Canvas {
         let all = [before, rest].concat();
         self.replace_second_stamps(&all);
         true
+    }
+
+    /// How many of the open stroke's part's stamps (`second`: its second's) on `layer` are still
+    /// queued at the queue's end, back to the last work that isn't the stroke's own (its tips and
+    /// its other part's stamps among its own), or to where the part was laid from scratch.
+    fn part_queued(&self, layer: LayerId, second: bool) -> usize {
+        let mut queued = 0;
+        for op in self.ops.iter().rev() {
+            match op {
+                Op::Stamps { layer: on, pencil: false, tip, second: part, clear, instances, .. } if *on == layer => {
+                    if !tip && *part == second {
+                        queued += instances.len();
+                        if *clear {
+                            break;
+                        }
+                    }
+                }
+                Op::LayHeld { layer: on, .. } if *on == layer => {}
+                Op::SaveTip(_)
+                | Op::Untip(_)
+                | Op::SaveSecondTip(_)
+                | Op::UntipSecond(_)
+                | Op::SaveHeld { .. }
+                | Op::UntipHeld { .. }
+                | Op::SaveInPlaceTip { .. }
+                | Op::UntipInPlace(_)
+                | Op::SecondReached(_) => {}
+                _ => break,
+            }
+        }
+        queued
+    }
+
+    /// How many of the open stroke's part's stamps (`second`: its second's) are still queued (see
+    /// [`Canvas::part_queued`]), and how many it has given since it began or was laid from scratch:
+    /// for tests.
+    #[doc(hidden)]
+    pub fn part_stamps_queued(&self, second: bool) -> (usize, usize) {
+        let Some(active) = self.active else { return (0, 0) };
+        let given = if second { self.laid_second_count } else { self.laid_count };
+        (self.part_queued(active.layer, second), given)
     }
 
     /// Whether the open stroke can show a tip (see [`Canvas::set_tip`]): one built up in the
@@ -6214,16 +6344,40 @@ impl Canvas {
     /// or tip. Without it the stroke showed only what its smoothing had settled, as far behind the
     /// pen as that holds the input back (motion filtering's 30%, 162 ms).
     pub fn set_dual_tip(&mut self, stamps: &[Stamp], second: &[Stamp]) {
+        self.set_dual_tip_held(stamps, 0, second, 0);
+    }
+
+    /// The open stroke's tip as [`Canvas::set_dual_tip`] gives it, the first `held` of `stamps` (and
+    /// `second_held` of `second`) held back by their part until its end no longer changes them
+    /// (see the engine's `StrokeBuilder::hold_end`): those stay laid from frame to frame, over what
+    /// the part had under them put aside, only those held since laid anew (and the rest, as ever).
+    /// Those it then lays for good, being laid already as they are, are laid as that tip comes off:
+    /// once it owes [`HELD_OWED_MOST`] times what it holds, or its stamps reach past what was put
+    /// aside (see [`HELD_ROOM`]), or anything else is laid. Laid anew every frame, the held stamps
+    /// of a dense brush's end taper took three times the stroke's own work. Not where its parts
+    /// are laid in fragment passes, nor given in another canvas's pixels, nor where memory is short
+    /// (laid anew there).
+    pub fn set_dual_tip_held(&mut self, stamps: &[Stamp], held: usize, second: &[Stamp], second_held: usize) {
         // (held still, it stays: see `set_tip`)
         if self.shows_dual_tip() && self.tip_stays(stamps, second) {
             return;
         }
-        self.untip();
         if !self.shows_dual_tip() {
+            self.untip();
             return;
         }
+        self.untip_ahead();
+        // (a tip laid in part: its held stamps too, maybe)
+        let cut = self.tip_cut;
         self.note_tip(stamps, second);
-        for (stamps, second) in [(stamps, false), (second, true)] {
+        // both parts' held stamps first, then the rest of their tips: a tip taken off again before a
+        // render comes off whole, its second's first (see `without_passing_tips`); with the second's
+        // held stamps between them, every tip of its own a frame was given was laid
+        let rest = [(stamps, held, false), (second, second_held, true)].map(|(stamps, held, second)| {
+            let (kept, ahead) = stamps.split_at(held.min(stamps.len()));
+            (if self.lay_held_tip(kept, second, cut) { ahead } else { stamps }, second)
+        });
+        for (stamps, second) in rest {
             if stamps.is_empty() {
                 continue;
             }
@@ -6253,14 +6407,113 @@ impl Canvas {
     }
 
     /// Takes the tip off the open stroke (one laid in place first, then its second's: see
-    /// [`without_passing_tips`]).
+    /// [`without_passing_tips`]), and its parts' held stamps' (see [`Canvas::set_dual_tip_held`]).
     fn untip(&mut self) {
+        self.untip_ahead();
+        self.flush_held(true);
+        self.flush_held(false);
+    }
+
+    /// [`Canvas::untip`] but for what its parts' held stamps' tips stay over.
+    fn untip_ahead(&mut self) {
         self.untip_in_place();
         self.untip_second();
         if let Some(rect) = self.tip.take() {
             self.dirty = self.dirty.union(rect);
             self.ops.push(Op::Untip(rect));
         }
+    }
+
+    /// Lays `held`, the stamps the open stroke's part (`second`: its second) holds back, as a tip
+    /// that stays (see [`Canvas::set_dual_tip_held`]): over the tip it laid already, those held
+    /// since; else (`cut`: a render may have laid that only in part) what that tip was laid over
+    /// put back, those it owes laid for good, and all of `held` laid over what it has then. Whether
+    /// it took them (else they are laid as the rest of its tip are, anew each frame).
+    fn lay_held_tip(&mut self, held: &[Stamp], second: bool, cut: bool) -> bool {
+        let k = usize::from(second);
+        // (not where memory is short: what it puts aside is kept beside its tip's until the stroke ends)
+        let room = self.held_tips_stay
+            && self.pipelines.fragments.is_none()
+            && self.scaled.is_none()
+            && !self.measuring
+            && !self.low_memory();
+        if held.is_empty() || !room || self.active.is_none_or(|a| second && a.second.is_none()) {
+            self.flush_held(second);
+            return false;
+        }
+        // those it laid still held, then those held since: laid over them, where they stay within
+        // what was put aside, and it doesn't owe too much
+        let reach = |stamps: &[Stamp]| self.part_reach(stamps, second);
+        let since = self.held_tips.get(k).and_then(Option::as_ref).and_then(|h| {
+            let new = held.strip_prefix(h.shown.get(h.owed..)?)?;
+            let within = reach(new).union(h.rect) == h.rect;
+            (within && h.owed <= HELD_OWED_MOST * held.len().max(16)).then_some(new)
+        });
+        if let Some(new) = since.filter(|_| !cut) {
+            self.push_stamps_as(new, false, second, true);
+            if let Some(Some(h)) = self.held_tips.get_mut(k) {
+                h.shown.extend_from_slice(new);
+            }
+            return true;
+        }
+        self.flush_held(second);
+        let at = self.ops.len();
+        let bounds = self.push_stamps_as(held, false, second, true);
+        if bounds.is_empty() {
+            return true;
+        }
+        let r = HELD_ROOM;
+        let rect = IRect::new(bounds.x0 - r, bounds.y0 - r, bounds.x1 + r, bounds.y1 + r).intersect(self.full());
+        self.ops.insert(at, Op::SaveHeld { second, rect });
+        if let Some(slot) = self.held_tips.get_mut(k) {
+            *slot = Some(HeldTip { rect, shown: held.to_vec(), owed: 0 });
+        }
+        true
+    }
+
+    /// Whether `stamps`, laid for good into the open stroke's part (`second`: its second), are the
+    /// next of those its held stamps' tip shows (see [`Canvas::set_dual_tip_held`]): shown as they
+    /// will be, they are laid for good as the tip comes off.
+    fn owe_held(&mut self, stamps: &[Stamp], second: bool) -> bool {
+        let Some(Some(h)) = self.held_tips.get_mut(usize::from(second)) else { return false };
+        let owes = h.shown.get(h.owed..).is_some_and(|rest| rest.starts_with(stamps));
+        if owes {
+            h.owed += stamps.len();
+        }
+        owes
+    }
+
+    /// Takes the open stroke's part's (`second`: its second's) held stamps' tip off: what it was laid
+    /// over put back, and the stamps it owes laid for good (see [`Canvas::set_dual_tip_held`]).
+    fn flush_held(&mut self, second: bool) {
+        let Some(held) = self.held_tips.get_mut(usize::from(second)).and_then(Option::take) else { return };
+        if self.active.is_none() || self.measuring {
+            return;
+        }
+        self.dirty = self.dirty.union(held.rect);
+        self.ops.push(Op::UntipHeld { second, rect: held.rect });
+        let owed = held.shown.get(..held.owed).unwrap_or_default();
+        if !owed.is_empty() {
+            self.push_stamps_to(owed, false, second);
+        }
+    }
+
+    /// Where `stamps` laid into the open stroke's part (`second`: its second) reach on the canvas,
+    /// as [`Canvas::push_stamps_as`] finds it (given in this canvas's pixels).
+    fn part_reach(&self, stamps: &[Stamp], second: bool) -> IRect {
+        let Some(active) = self.active else { return IRect::EMPTY };
+        let style = match (second, active.second) {
+            (false, _) => active.style,
+            (true, Some(s)) => s.style,
+            (true, None) => return IRect::EMPTY,
+        };
+        let drawn = stamps.iter().filter(|s| s.center.is_finite() && s.radius.is_finite() && s.alpha.is_finite());
+        let reach = drawn.fold(IRect::EMPTY, |b, s| {
+            let radius = drawn_radius(&style, s.radius, s.taper);
+            let tall = if s.roundness.is_finite() { s.roundness.clamp(1.0, MOST_ROUNDNESS) } else { 1.0 };
+            b.union(IRect::around(s.center, radius * tall * std::f32::consts::SQRT_2))
+        });
+        reach.intersect(self.full())
     }
 
     /// Takes the tip laid in place off the open stroke painting in place.
@@ -7588,6 +7841,7 @@ impl Canvas {
         self.tip = None;
         self.second_tip = None;
         self.in_place_tip = None;
+        self.held_tips = [None, None];
         if let Some(active) = self.active.take()
             && !self.measuring
         {
@@ -9209,6 +9463,13 @@ impl Canvas {
         }
     }
 
+    /// What all renders have laid of strokes' stamps, as work (see [`stamp_work`]): paint laid in
+    /// place, and the rest. For tests.
+    #[doc(hidden)]
+    pub fn work_laid(&self) -> (u64, u64) {
+        self.work_laid
+    }
+
     /// What the last render that showed the canvas laid and sent, and how fast the GPU was last
     /// seen to get through a stroke's stamps: for the log's line of a slow frame.
     pub fn last_render(&self) -> RenderNote {
@@ -9724,6 +9985,7 @@ impl Canvas {
                 // what its tips were kept under goes with it (made again by the next stroke's)
                 self.tip_backup = None;
                 self.second_tip_backup = None;
+                self.held_backups = [None, None];
                 self.let_go_of_tip_built_up();
             }
             match op {
@@ -10099,6 +10361,40 @@ impl Canvas {
                         );
                     }
                     self.untip_second_built_up(gpu, &mut encoder, &second, rect);
+                }
+                Op::SaveHeld { second, rect } => {
+                    let of = if second { self.second_stroke.get(gpu).0.clone() } else { self.stroke.clone() };
+                    let (width, height) = (rect.width(), rect.height());
+                    let k = usize::from(second);
+                    let kept = self.held_backups.get(k).and_then(Option::as_ref);
+                    if !kept.is_some_and(|b| b.width() >= width && b.height() >= height) {
+                        // grown in steps, as the tips' are
+                        let room = |n: u32, most: u32| n.max(1).next_multiple_of(256).min(most);
+                        let (w, h) = kept.map_or((0, 0), |b| (b.width(), b.height()));
+                        let size = (room(width.max(w), self.width), room(height.max(h), self.height));
+                        if let Some(slot) = self.held_backups.get_mut(k) {
+                            *slot = Some(texture(gpu, "held tip backup", size.0, size.1, of.format()));
+                        }
+                    }
+                    if let Some(Some(backup)) = self.held_backups.get(k) {
+                        gpu.copy_texture_to_texture(
+                            &mut encoder,
+                            copy_at(&of, rect.x0, rect.y0),
+                            copy_at(backup, 0, 0),
+                            extent(width, height),
+                        );
+                    }
+                }
+                Op::UntipHeld { second, rect } => {
+                    let of = if second { self.second_stroke.get(gpu).0.clone() } else { self.stroke.clone() };
+                    if let Some(Some(backup)) = self.held_backups.get(usize::from(second)) {
+                        gpu.copy_texture_to_texture(
+                            &mut encoder,
+                            copy_at(backup, 0, 0),
+                            copy_at(&of, rect.x0, rect.y0),
+                            extent(rect.width(), rect.height()),
+                        );
+                    }
                 }
                 Op::Undo => {
                     if let Some(step) = self.undo.pop() {
@@ -11033,6 +11329,7 @@ impl Canvas {
         }
         self.render_laid =
             (self.render_laid.0.saturating_add(in_place_laid), self.render_laid.1.saturating_add(dry_laid));
+        self.work_laid = (self.work_laid.0.saturating_add(in_place_laid), self.work_laid.1.saturating_add(dry_laid));
         self.render_sent = self.render_sent.saturating_add(1);
         // what is left for the renders after: what comes before the next is what came since
         (self.in_place_held, self.dry_held) = paced_work(&self.ops, full);
@@ -14421,6 +14718,8 @@ impl Canvas {
             | Op::Untip(_)
             | Op::SaveSecondTip(_)
             | Op::UntipSecond(_)
+            | Op::SaveHeld { .. }
+            | Op::UntipHeld { .. }
             | Op::SaveInPlaceTip { .. }
             | Op::UntipInPlace(_)
             | Op::LayHeld { .. }
@@ -16521,6 +16820,7 @@ impl Canvas {
         all.extend(self.layers.values().map(|l| &l.texture));
         all.extend(self.tip_backup.as_ref());
         all.extend(self.second_tip_backup.as_ref());
+        all.extend(self.held_backups.iter().flatten());
         all.extend(self.fragments.textures());
         all.extend(self.composite_second.made());
         all.extend(self.trace.as_ref().map(|t| &t.texture));
@@ -17949,6 +18249,8 @@ fn drop_superseded_part(ops: &mut Vec<Op>, layer: LayerId, second: bool) {
         | Op::Untip(_)
         | Op::SaveSecondTip(_)
         | Op::UntipSecond(_)
+        | Op::SaveHeld { .. }
+        | Op::UntipHeld { .. }
         | Op::SaveInPlaceTip { .. }
         | Op::UntipInPlace(_)
         | Op::SecondReached(_) => true,
@@ -22180,6 +22482,51 @@ mod tests {
     #[test]
     fn a_tip_laid_in_place_held_still_isnt_laid_again() {
         dual_tips_held_still_stay(true);
+    }
+
+    /// A dual brush's tips given again before a render, its parts holding stamps back (see
+    /// [`Canvas::set_dual_tip_held`]), come off whole: only the last is laid, the held stamps' tips
+    /// staying. With its second's held stamps laid between its own tip and its second's, every tip
+    /// of its own a render was given was laid, one after another (behind a fast stroke, a slow
+    /// GPU's frame has one for every input event since the last). Three given before a render.
+    #[test]
+    fn a_dual_brush_s_tips_given_again_before_a_render_come_off_with_its_held_stamps_staying() {
+        use procraft_engine::geom::Vec2;
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut doc = procraft_engine::document::Document::new(512, 160);
+        let Ok(mut canvas) = Canvas::new(&gpu, &doc) else { return };
+        let id = doc.current();
+        let paint = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.8], 1.0);
+        canvas.begin_dual_stroke(id, paint, SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false });
+        if !canvas.shows_dual_tip() || canvas.pipelines.fragments.is_some() {
+            return println!("no such tips on this device");
+        }
+        let stamp = |k: usize, dy: f32| {
+            let t = k as f32 * 3.0;
+            Stamp { time_ms: k as f64 * 8.0, distance: t, ..Stamp::round(Vec2::new(40.0 + t, 80.0 + dy), 14.0, 0.6) }
+        };
+        let run = |from: usize, n: usize, dy: f32| (from..from + n).map(|k| stamp(k, dy)).collect::<Vec<_>>();
+        // each part holding back 16 stamps, 8 more ahead of them; at each input event 2 more laid
+        // for good (those its held stamps' tip shows first) and 2 more held
+        canvas.add_second_stamps(&run(0, 8, 4.0));
+        canvas.add_stamps(&run(0, 8, 0.0));
+        canvas.set_dual_tip_held(&run(8, 24, 0.0), 16, &run(8, 24, 4.0), 16);
+        canvas.render_finished(&gpu, &mut doc);
+        let events = 3;
+        for e in 0..events {
+            let from = 10 + 2 * e;
+            canvas.add_second_stamps(&run(from - 2, 2, 4.0));
+            canvas.add_stamps(&run(from - 2, 2, 0.0));
+            canvas.set_dual_tip_held(&run(from, 24, 0.0), 16, &run(from, 24, 4.0), 16);
+        }
+        let ops = without_passing_tips(std::mem::take(&mut canvas.ops));
+        let count = |f: fn(&Op) -> bool| ops.iter().filter(|op| f(op)).count();
+        let own = count(|op| matches!(op, Op::SaveTip(_)));
+        let second = count(|op| matches!(op, Op::SaveSecondTip(_)));
+        let again = count(|op| matches!(op, Op::SaveHeld { .. } | Op::UntipHeld { .. }));
+        println!("{events} tips given before a render: {own} of its own laid, {second} of its second's, {again} held");
+        assert_eq!((own, second), (1, 1), "tips given again before a render were laid");
+        assert_eq!(again, 0, "its held stamps' tips were put aside or back again");
     }
 }
 

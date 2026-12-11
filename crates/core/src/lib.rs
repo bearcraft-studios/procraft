@@ -1847,11 +1847,17 @@ fn draw_samples(
     // start) once that is known, as the stroke's own are: else its end found them changed and laid
     // all of it again, a second or more after a long stroke's lift on a tablet
     if let Some(second) = second.as_deref_mut() {
-        let added = second.add(samples);
-        if second.take_turned() {
-            canvas.replace_second_stamps(&guide::mirrored(guide, &second.placed_stamps()));
+        // (holding back what its end may change: see `StrokeBuilder::hold_end`)
+        if second.holds_end() {
+            let laid = second.add_short_of_end(samples);
+            canvas.add_second_stamps(&guide::mirrored(guide, &laid));
         } else {
-            canvas.add_second_stamps(&guide::mirrored(guide, &added));
+            let added = second.add(samples);
+            if second.take_turned() {
+                canvas.replace_second_stamps(&guide::mirrored(guide, &second.placed_stamps()));
+            } else {
+                canvas.add_second_stamps(&guide::mirrored(guide, &added));
+            }
         }
     }
     // a smudge shows no tip, and lays its stamps for good as they come, the paint under them
@@ -1872,9 +1878,12 @@ fn draw_samples(
         canvas.set_tip(&guide::mirrored(guide, &tip));
         return !kept.is_empty() || !tip.is_empty();
     }
-    let added = builder.add(samples);
+    // a dual brush's part holding back what its end may change (see `StrokeBuilder::hold_end`):
+    // those held back show in its tip (see `show_ahead`)
+    let held = builder.holds_end();
+    let added = if held { builder.add_short_of_end(samples) } else { builder.add(samples) };
     let stamps = guide::mirrored(guide, &added);
-    if builder.take_turned() {
+    if !held && builder.take_turned() {
         // its first stamps turned to the way it goes: the few laid so far laid again as they are
         canvas.replace_stamps(&guide::mirrored(guide, &builder.placed_stamps()));
     } else {
@@ -1929,28 +1938,34 @@ fn show_ahead(
     samples: &[Sample],
     guide: &procraft_engine::guide::Guide,
 ) -> bool {
-    // (with the stamps it holds back until they no longer change, see `hold_start`)
+    // (with the stamps it holds back until they no longer change, see `hold_start`; and how many
+    // of them those are that its end holds back, which stay laid from frame to frame, see
+    // `Canvas::set_dual_tip_held`)
     let ahead = |builder: &mut StrokeBuilder| {
         let mut tip = builder.held_back();
+        let held = if builder.holds_end() { tip.len() } else { 0 };
         tip.extend(builder.preview_to_input(samples));
-        tip
+        (tip, held)
     };
     if canvas.shows_tip() {
-        let tip = ahead(builder);
+        let (tip, _) = ahead(builder);
         canvas.set_tip(&guide::mirrored(guide, &tip));
         return !tip.is_empty();
     } else if canvas.shows_dual_tip() || canvas.shows_in_place_tip() {
         // without it a dual brush's stroke, or one painting in place, showed only what its
         // smoothing had settled: as far behind the pen as motion filtering or stabilisation hold
         // the input back
-        let (tip, second) = (ahead(builder), second.map(ahead).unwrap_or_default());
-        let (tip, second) = (guide::mirrored(guide, &tip), guide::mirrored(guide, &second));
+        let ((own, held), (second, second_held)) = (ahead(builder), second.map(ahead).unwrap_or_default());
+        let (tip, second_tip) = (guide::mirrored(guide, &own), guide::mirrored(guide, &second));
+        // (a symmetry's copies come after each lot: none stay)
+        let held = if tip.len() == own.len() { held } else { 0 };
+        let second_held = if second_tip.len() == second.len() { second_held } else { 0 };
         if canvas.shows_dual_tip() {
-            canvas.set_dual_tip(&tip, &second);
+            canvas.set_dual_tip_held(&tip, held, &second_tip, second_held);
         } else {
-            canvas.set_in_place_tip(&tip, &second);
+            canvas.set_in_place_tip(&tip, &second_tip);
         }
-        return !tip.is_empty() || !second.is_empty();
+        return !tip.is_empty() || !second_tip.is_empty();
     } else {
         canvas.set_prediction(&guide::mirrored(guide, &builder.preview(samples)));
     }
@@ -3907,6 +3922,21 @@ impl CanvasSession {
         // laid all of it again, for a big brush a tenth of a second or more
         if canvas.shows_tip() && !builder.shows_tip() {
             builder.hold_start();
+        }
+        // a dual brush's parts built up in the stroke's textures that end laying only the rest hold
+        // back what their end tapers may still change, shown in their tips meanwhile: laid as they
+        // came, a stroke keeping up with the GPU found them changed as it ended and laid all of it
+        // again, the picture held until it was (the GPU's work for the whole stroke once more). Not
+        // with a symmetry's copies, which its end lays again anyway.
+        if let Some(second) = second_builder.as_mut()
+            && st.doc.stroke_guide().copies(Vec2::ZERO).is_empty()
+        {
+            if canvas.holds_end(false) {
+                builder.hold_end();
+            }
+            if canvas.holds_end(true) {
+                second.hold_end();
+            }
         }
         // (paint laid in place keeps marks to go back to only if its end may lay it again)
         canvas.may_lay_again(builder.end_may_change_laid());

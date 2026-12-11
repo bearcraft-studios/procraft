@@ -821,3 +821,130 @@ fn brush_stamp_digests() {
     }
     println!("digest of all {count} strokes: {all:016x}");
 }
+
+/// How a dual brush's parts hold back what their ends may change (see [`dual_tip_costs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndHold {
+    /// Not at all: the stroke's end lays again what it changes.
+    Off,
+    /// Held back, shown in its tip laid anew each frame.
+    Anew,
+    /// Held back, shown in its tip laid over what was put aside, staying from frame to frame.
+    Stays,
+}
+
+/// A dual brush built up by its rule (Ironwood) given a reporter's brush's spacing (a stamp every
+/// 1% of its size, its second's every 2%) and end taper (a fifth of the longest), its pressure not
+/// faded into it, drawn 120 px across in the audit's stroke with its tips on, its parts holding
+/// back what their ends may change as `hold` says: `thinning` its end taper (so its end changes
+/// the stamps it reaches back over), else neither thinning nor fading it, as the reporter's. The
+/// cheapest of `rounds` strokes, and the layer the last left: each on a canvas of its own, as the
+/// strokes' scatter goes on from stroke to stroke.
+fn dual_tip_costs(thinning: bool, hold: EndHold, rounds: usize) -> Option<(Run, Vec<u8>)> {
+    use procraft_engine::brush::Taper;
+    let bench = Bench::new((2048, 2048))?;
+    let (set, index) = {
+        let st = bench.s.shared.lock();
+        st.library
+            .iter()
+            .enumerate()
+            .find_map(|(i, set)| Some((i as u32, set.brushes.iter().position(|b| b.name == "Ironwood")? as u32)))?
+    };
+    if !bench.s.select_brush(set, index) {
+        return None;
+    }
+    {
+        let mut st = bench.s.shared.lock();
+        let brush = st.brush_mut(ToolKind::Paint)?;
+        let taper = Taper { start: 0.15, end: 0.2, size: if thinning { 0.6 } else { 0.0 }, opacity: 0.0 };
+        let given = |part: &mut Brush, spacing: f32| {
+            part.spacing = spacing;
+            part.pen_taper = taper.clone();
+            part.set_setting("pen_taper_pressure", 0.0);
+        };
+        given(brush, 0.01);
+        if let Some(second) = brush.secondary.as_deref_mut() {
+            given(second, 0.02);
+        }
+        st.load_brush_pictures();
+    }
+    crate::big_pictures::wait_for_big_pictures(std::time::Duration::from_secs(120));
+    let brush = bench.s.shared.lock().brush(ToolKind::Paint).clone();
+    bench.s.set_brush_size(slider_for(&brush, 120.0));
+    bench.s.set_color(0.2, 0.3, 0.8);
+    let mut best: Option<Run> = None;
+    let mut layer = Vec::new();
+    for _ in 0..rounds {
+        if let Some(c) = bench.s.shared.lock().canvas.as_mut() {
+            c.set_tips_ahead(true);
+            c.set_holds_ends(hold != EndHold::Off);
+            c.set_held_tips_stay(hold == EndHold::Stays);
+        }
+        let run = bench.stroke(120);
+        let current = bench.s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
+        layer = bench.s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current))?;
+        bench.s.undo();
+        bench.frame();
+        if best.is_none_or(|b| run.gpu < b.gpu) {
+            best = Some(run);
+        }
+    }
+    Some((best?, layer))
+}
+
+/// A dual brush whose parts hold back what their ends may change shows those in its tip without
+/// laying them again every frame. Held back, a reporter's brush's held stamps were laid in its tip
+/// every frame: a tablet laid 4.8 times the tip's stamps (5.8 at 30 px), its GPU time up by half.
+/// And that brush's end taper neither thinned nor faded it, so nothing was held for: its parts no
+/// longer hold back where their ends change no stamp. Where they do, the held stamps' tip stays
+/// laid from frame to frame over what was put aside under it, only those held since laid anew.
+/// With tips on, a stroke of each (Ironwood given the reporter's spacing and end taper, thinning
+/// it or not; see [`dual_tip_costs`]), held back or not: the reporter's lays no more stamps held
+/// back than not (bound 2% over), the thinning one fewer than 1.15 times (its end laying the
+/// stroke again whole when not), its GPU time within 1.4 times and 20 ms, and its lift less than
+/// half the stamps; both come out bit for bit as not held. Printed: each stroke's stamps, tips,
+/// GPU time and lift, held back anew each frame too (before), against which no bound holds.
+#[test]
+fn a_dual_brush_s_held_back_stamps_aren_t_laid_again_every_frame() {
+    let rounds = 2;
+    let shown = |r: &Run| {
+        format!(
+            "{} stamps ({} kept, {} its second's), {} tips, gpu {:.0} ms, lift {} stamps in {:.0} ms",
+            r.stamps, r.kept, r.second_kept, r.tips_given, r.gpu, r.lift_stamps, r.lift
+        )
+    };
+    for thinning in [false, true] {
+        let name = if thinning { "thinning" } else { "the reporter's" };
+        let Some((off, off_layer)) = dual_tip_costs(thinning, EndHold::Off, rounds) else {
+            return eprintln!("skipped: no GPU (or no Ironwood)");
+        };
+        let Some((anew, _)) = dual_tip_costs(thinning, EndHold::Anew, rounds) else { return };
+        let Some((on, on_layer)) = dual_tip_costs(thinning, EndHold::Stays, rounds) else { return };
+        println!("{name}, not held: {}", shown(&off));
+        println!("{name}, held, laid anew each frame: {}", shown(&anew));
+        println!("{name}, held, staying: {}", shown(&on));
+        let stamps = on.stamps as f64 / off.stamps.max(1) as f64;
+        println!(
+            "{name}: {:.2} times the stamps not held ({:.2} laid anew), {:.2} times the GPU time ({:.2})",
+            stamps,
+            anew.stamps as f64 / off.stamps.max(1) as f64,
+            on.gpu / off.gpu.max(1e-3),
+            anew.gpu / off.gpu.max(1e-3)
+        );
+        assert!(off_layer.iter().skip(3).step_by(4).any(|&a| a > 0), "{name}: the stroke laid nothing");
+        let apart = on_layer.iter().zip(&off_layer).filter(|(a, b)| a != b).count();
+        assert_eq!(apart, 0, "{name}: {apart} channels apart from the stroke not held");
+        if !thinning {
+            assert!(stamps <= 1.02, "{name}: {stamps:.2} times the stamps not held");
+            continue;
+        }
+        assert!(stamps < 1.15, "{name}: {stamps:.2} times the stamps not held");
+        assert!(on.gpu < off.gpu * 1.4 + 20.0, "{name}: gpu {:.0} ms against {:.0} not held", on.gpu, off.gpu);
+        assert!(
+            (on.lift_stamps as f64) < off.lift_stamps as f64 * 0.5,
+            "{name}: its lift laid {} stamps, {} not held",
+            on.lift_stamps,
+            off.lift_stamps
+        );
+    }
+}
