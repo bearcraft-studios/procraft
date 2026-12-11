@@ -495,7 +495,7 @@ fun SideBar(
                 Modifier.size(Pc.ModifySize).drawBehind {
                     val w = Pc.ModifyStroke.toPx()
                     drawRoundRect(
-                        if (vm.pickNext) Pc.Accent else Pc.SideGlyph,
+                        if (vm.modifyLit) Pc.Accent else Pc.SideGlyph,
                         topLeft = Offset(w / 2f, w / 2f),
                         size = Size(size.width - w, size.height - w),
                         cornerRadius = CornerRadius(Pc.ModifyCorner.toPx() - w / 2f),

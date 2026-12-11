@@ -31080,3 +31080,22 @@ fn an_undo_with_nothing_left_to_undo_names_no_step() {
     // the history as it was: the stroke undone once more, by name
     assert_eq!(s.undo(), undone);
 }
+
+/// A tap on the modify button set to drawing assist turns the current layer's over and back, a
+/// step each, and says which (the apps' taps knew no such page, so it did nothing).
+#[test]
+fn tapping_the_modify_button_set_to_assist_turns_the_layers_drawing_assist_over() {
+    let Some(s) = session(100, 100) else { return };
+    let current = |s: &CanvasSession| s.layers().into_iter().find(|l| l.current).map(|l| l.assisted);
+    assert_eq!(current(&s), Some(false));
+    assert_eq!(s.toggle_layer_assist(), "Drawing Assist on");
+    assert_eq!(current(&s), Some(true));
+    assert!(s.guide().assisted);
+    assert_eq!(s.toggle_layer_assist(), "Drawing Assist off");
+    assert_eq!(current(&s), Some(false));
+    // each its own step, named as measured
+    assert_eq!(s.undo().as_deref(), Some("Drawing Assist off"));
+    assert_eq!(current(&s), Some(true));
+    assert_eq!(s.undo().as_deref(), Some("Drawing Assist on"));
+    assert_eq!(current(&s), Some(false));
+}

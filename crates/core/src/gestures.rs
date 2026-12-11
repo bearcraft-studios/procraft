@@ -43,6 +43,41 @@ pub enum Trigger {
     Scrub,
 }
 
+/// What tapping the modify button does, by the page Tap □ is switched on in (none: nothing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ModifyTap {
+    Nothing,
+    /// The eyedropper opens, or closes if it is open.
+    Eyedropper,
+    /// The current layer's drawing assist turns on, or off if it is on.
+    Assist,
+    /// The last stroke turns into a shape.
+    QuickShape,
+    /// The quick menu opens, or closes if it is open.
+    QuickMenu,
+    /// The copy and paste menu opens.
+    CopyPaste,
+}
+
+/// What a tap on the modify button does with Tap □ switched on in page `purpose`.
+fn modify_tap_does(purpose: Option<GesturePurpose>) -> ModifyTap {
+    match purpose {
+        Some(GesturePurpose::Eyedropper) => ModifyTap::Eyedropper,
+        Some(GesturePurpose::Assisted) => ModifyTap::Assist,
+        Some(GesturePurpose::Quickshape) => ModifyTap::QuickShape,
+        Some(GesturePurpose::Quickmenu) => ModifyTap::QuickMenu,
+        Some(GesturePurpose::CopyPaste) => ModifyTap::CopyPaste,
+        _ => ModifyTap::Nothing,
+    }
+}
+
+/// Whether the modify button shows lit (the accent): while the eyedropper its tap opened waits for
+/// a touch (`picking`), and, Tap □ set to drawing assist, while the current layer is assisted.
+#[uniffi::export]
+pub fn modify_lit(tap: ModifyTap, picking: bool, layer_assisted: bool) -> bool {
+    picking || (tap == ModifyTap::Assist && layer_assisted)
+}
+
 /// One switch on a page: its name (a trigger's, or a setting of its own), what it says and does,
 /// whether it starts on, whether it has a delay slider under it, whether it needs a pen's button
 /// held down (an app whose pen only taps, as a double-tap does, leaves that switch out), and whether
@@ -403,6 +438,11 @@ impl GestureSettings {
         changed
     }
 
+    /// What a tap on the modify button does, as Tap □ is set.
+    pub fn modify_tap(&self) -> ModifyTap {
+        modify_tap_does(self.purpose_of(Trigger::TapModify))
+    }
+
     /// The page a trigger is set to, if any.
     pub fn purpose_of(&self, trigger: Trigger) -> Option<GesturePurpose> {
         let st = self.st();
@@ -509,6 +549,43 @@ fn name(p: GesturePurpose, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tap □ does what each page that offers it says: switched on in Assisted Drawing it turns the
+    /// layer's drawing assist over (it did nothing: the apps' taps knew no such page).
+    #[test]
+    fn tap_modify_does_what_its_page_says() {
+        let g = GestureSettings::new(KeptGestures::default());
+        assert_eq!(g.modify_tap(), ModifyTap::Eyedropper, "as shipped");
+        let mut offered = Vec::new();
+        for p in gesture_purposes() {
+            if !gesture_options(p).iter().any(|o| o.trigger == Some(Trigger::TapModify)) {
+                continue;
+            }
+            g.set(p, "TAP_MODIFY".to_owned(), true);
+            let does = g.modify_tap();
+            println!("Tap □ on {p:?}: {does:?}");
+            assert_ne!(does, ModifyTap::Nothing, "{p:?} offers Tap □ but its tap does nothing");
+            offered.push((p, does));
+        }
+        assert!(offered.contains(&(GesturePurpose::Assisted, ModifyTap::Assist)), "{offered:?}");
+        assert_eq!(offered.len(), 5, "{offered:?}");
+        // switched off everywhere, it does nothing
+        g.set(GesturePurpose::CopyPaste, "TAP_MODIFY".to_owned(), false);
+        assert_eq!(g.modify_tap(), ModifyTap::Nothing);
+    }
+
+    /// The modify button is lit while the eyedropper waits, and, Tap □ set to drawing assist,
+    /// while the current layer is assisted (the reporter: "supposed to be blue"); never for an
+    /// assisted layer when Tap □ does something else.
+    #[test]
+    fn the_modify_button_is_lit_while_what_its_tap_turned_on_is_on() {
+        use ModifyTap as M;
+        for tap in [M::Nothing, M::Eyedropper, M::Assist, M::QuickShape, M::QuickMenu, M::CopyPaste] {
+            assert!(modify_lit(tap, true, false), "{tap:?} picking");
+            assert!(!modify_lit(tap, false, false), "{tap:?} idle");
+            assert_eq!(modify_lit(tap, false, true), tap == M::Assist, "{tap:?} on an assisted layer");
+        }
+    }
 
     #[test]
     fn as_shipped_the_touches_get_their_defaults() {

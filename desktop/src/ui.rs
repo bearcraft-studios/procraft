@@ -8,7 +8,7 @@ use std::time::Instant;
 use egui::{Color32, Key, Modifiers, Rect, Stroke, Ui, vec2};
 use procraft_core::{
     Blocked, CanvasInfo, CanvasSession, GesturePurpose, KeyCombo, KeyShortcut, ModeButton, ModeSwitch, Modes,
-    QuickAction, ToolKind, TouchCommand, Trigger, mode_switch, mode_switch_deselects,
+    ModifyTap, QuickAction, ToolKind, TouchCommand, Trigger, mode_switch, mode_switch_deselects,
 };
 
 use crate::actions::{Act, Actions};
@@ -958,7 +958,8 @@ impl Interface {
         let at_edge = side_home && !side_gone;
         crate::panel::side_bar_at(&ctx, self.side_bar_shown && at_edge, self.prefs.right_handed, side_bar_centre);
         let taps = if side_bar {
-            let modify_lit = session.pick_next();
+            let modify_lit =
+                procraft_core::modify_lit(self.gestures.modify_tap(), session.pick_next(), session.guide().assisted);
             let right = self.prefs.right_handed;
             // its tracks as the plugins have them look
             self.side_bar.slider_look = self.prefs.plugins.slider_look();
@@ -1557,16 +1558,17 @@ impl Interface {
 
     /// The modify button tapped: what Tap □ is set to do, as the Android app does it.
     fn tap_modify(&mut self, ctx: &egui::Context, session: &CanvasSession) {
-        match self.gestures.purpose_of(Trigger::TapModify) {
-            Some(GesturePurpose::Eyedropper) => session.set_pick_next(!session.pick_next()),
-            Some(GesturePurpose::Quickmenu) => self.quick_menu.toggle(ctx.content_rect().center()),
-            Some(GesturePurpose::CopyPaste) => self.copy_paste = true,
-            Some(GesturePurpose::Quickshape) => {
+        match self.gestures.modify_tap() {
+            ModifyTap::Eyedropper => session.set_pick_next(!session.pick_next()),
+            ModifyTap::Assist => self.overlays.notice(session.toggle_layer_assist(), false),
+            ModifyTap::QuickMenu => self.quick_menu.toggle(ctx.content_rect().center()),
+            ModifyTap::CopyPaste => self.copy_paste = true,
+            ModifyTap::QuickShape => {
                 if let Some(info) = session.quickshape_last() {
                     self.snapped(info);
                 }
             }
-            _ => {}
+            ModifyTap::Nothing => {}
         }
     }
 

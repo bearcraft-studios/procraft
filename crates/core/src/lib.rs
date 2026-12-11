@@ -318,8 +318,9 @@ pub use gallery::{
     gallery_pick, gallery_pick_ending, gallery_spring_ms, zip_file_kind,
 };
 pub use gestures::{
-    GestureOption, GesturePurpose, GestureSettings, KeptGestures, MAX_DELAY_S, MIN_DELAY_S, Trigger, gesture_options,
-    gesture_purpose_heading, gesture_purpose_title, gesture_purposes, gesture_trigger_label,
+    GestureOption, GesturePurpose, GestureSettings, KeptGestures, MAX_DELAY_S, MIN_DELAY_S, ModifyTap, Trigger,
+    gesture_options, gesture_purpose_heading, gesture_purpose_title, gesture_purposes, gesture_trigger_label,
+    modify_lit,
 };
 pub use gradients::{GradientInfo, GradientStop, Gradients};
 pub use guide::{GuideInfo, GuideType, GuideUnit, SymmetryType};

@@ -57,6 +57,9 @@ class GestureSettings(private val prefs: SharedPreferences) {
     /** What [t] does, if anything. */
     fun purposeOf(t: Trigger): GesturePurpose? = changes.let { core.purposeOf(t) }
 
+    /** What a tap on the modify button does, as Tap □ is set (read again as the settings change). */
+    fun modifyTap(): io.github.artcraftandroid.procraft.core.ModifyTap = changes.let { core.modifyTap() }
+
     /** A page's delay, seconds. */
     fun delay(p: GesturePurpose): Float = changes.let { core.delay(p) }
 

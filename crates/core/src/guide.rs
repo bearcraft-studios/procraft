@@ -469,6 +469,14 @@ impl CanvasSession {
         st.guide_info()
     }
 
+    /// The current layer's drawing assist turned over, as a tap on the modify button set to it
+    /// does: one step, named as measured. What to say of it under the top bar.
+    pub fn toggle_layer_assist(&self) -> String {
+        let on = !self.shared.lock().guide_info().assisted;
+        let now = self.set_guide_assisted(on).assisted;
+        if now { "Drawing Assist on" } else { "Drawing Assist off" }.to_owned()
+    }
+
     /// The guide's centre dragged to window point (`x`, `y`).
     pub fn move_guide_centre(&self, x: f32, y: f32) -> GuideInfo {
         let to = self.shared.lock().to_canvas_point(x, y);

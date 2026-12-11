@@ -4544,14 +4544,30 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The modify button tapped: what Tap □ is set to do (open or close the eyedropper at first). */
     fun tapModify() {
-        when (gestures.purposeOf(Trigger.TAP_MODIFY)) {
-            GesturePurpose.EYEDROPPER -> pickNext = !pickNext
-            GesturePurpose.QUICKMENU -> toggleQuickMenu(Offset(screenCentre.x, screenCentre.y))
-            GesturePurpose.COPY_PASTE -> copyPasteOpen = true
-            GesturePurpose.QUICKSHAPE -> quickShapeLast()
-            else -> Unit
+        when (gestures.modifyTap()) {
+            io.github.artcraftandroid.procraft.core.ModifyTap.EYEDROPPER -> pickNext = !pickNext
+            io.github.artcraftandroid.procraft.core.ModifyTap.ASSIST -> toggleLayerAssist()
+            io.github.artcraftandroid.procraft.core.ModifyTap.QUICK_MENU -> toggleQuickMenu(Offset(screenCentre.x, screenCentre.y))
+            io.github.artcraftandroid.procraft.core.ModifyTap.COPY_PASTE -> copyPasteOpen = true
+            io.github.artcraftandroid.procraft.core.ModifyTap.QUICK_SHAPE -> quickShapeLast()
+            io.github.artcraftandroid.procraft.core.ModifyTap.NOTHING -> Unit
         }
     }
+
+    /** The current layer's drawing assist turned over (Tap □ set to it), said under the top bar. */
+    private fun toggleLayerAssist() {
+        val s = session ?: return
+        showDone(s.toggleLayerAssist())
+        guide = s.guide()
+        refresh()
+    }
+
+    /**
+     * Whether the modify button shows lit: while the eyedropper its tap opened waits, and, Tap □ set
+     * to drawing assist, while the current layer is assisted.
+     */
+    val modifyLit: Boolean
+        get() = io.github.artcraftandroid.procraft.core.modifyLit(gestures.modifyTap(), pickNext, layers.any { it.current && it.assisted })
 
     /** □ is held down: a canvas touch now does what □ + Touch (or □ + Pen) is set to. */
     var modifyHeld = false
