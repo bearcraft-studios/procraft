@@ -41,8 +41,9 @@ internal fun rememberScrollFling(): FlingBehavior {
     return remember(density) { ScrollFling(density) }
 }
 
-private class ScrollFling(private val density: Float) : FlingBehavior {
+internal class ScrollFling(private val density: Float) : FlingBehavior {
     override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
+        if (initialVelocity == 0f) return 0f
         val velocity = initialVelocity / density
         var travelled = 0f
         val start = withFrameNanos { it }

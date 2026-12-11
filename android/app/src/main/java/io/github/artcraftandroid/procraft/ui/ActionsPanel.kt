@@ -1359,7 +1359,7 @@ internal fun PrivateSwipe(label: String, onPrivate: (() -> Unit)?, content: @Com
     }
     Box(
         Modifier.fillMaxWidth().height(44.dp).clipToBounds()
-            .pointerInput(Unit) {
+            .pointerInput(full) {
                 detectRowSwipe(
                     onDragEnd = { settle(slide.value > full / 2f) },
                     onDragCancel = { settle(false) },
