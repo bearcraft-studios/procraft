@@ -10328,9 +10328,14 @@ fn the_eyedropper_reads_the_whole_stroke_however_long_its_recording_takes() {
 }
 
 /// A time-lapse frame asked for while the frames lay one stroke's end, the pen already on the
-/// next, is taken once that end is laid: the open stroke's work, which comes as the pen moves,
-/// isn't waited for (a read waited for that stroke to end, up to three seconds, and then took part
-/// of it). Bound: kept within a second, while the next stroke is still being drawn (for 2.5 s).
+/// next, is taken by the frame that lays the last of that end: the open stroke's work, which comes
+/// as the pen moves, isn't waited for (a read waited for that stroke to end, up to three seconds,
+/// and then took part of it), nor is the frame taken before that end is laid. Counted in frames,
+/// not time: laid a piece a frame here, the end's pieces are as small as the GPU's pace seen, which
+/// a busy machine slows (with frames of 16 ms it took 79 frames, 1.75 s, against 35 frames and a
+/// quarter of a second on a quiet one, and a check run beside a build failed a bound of a second).
+/// Bound: taken by the frame that lays the end, or the one after, and kept, the next stroke still
+/// being drawn.
 #[test]
 fn a_time_lapse_frame_waits_for_an_ended_strokes_end_not_the_stroke_begun_after_it() {
     use std::time::{Duration, Instant};
@@ -10370,13 +10375,23 @@ fn a_time_lapse_frame_waits_for_an_ended_strokes_end_not_the_stroke_begun_after_
     let lapse = crate::TimeLapse::new(dir.to_string_lossy().into_owned());
     assert!(s.record_time_lapse(std::sync::Arc::clone(&lapse)));
     let started = Instant::now();
-    let (mut events, mut kept_at) = (0, None);
-    while started.elapsed() < Duration::from_millis(2500) {
+    let (mut frames, mut end_laid, mut taken, mut kept_at) = (0, None, None, None);
+    // the pen goes on as each frame is drawn (the open stroke always has work queued) until the
+    // frame is kept, for a while at most
+    while kept_at.is_none() && started.elapsed() < Duration::from_secs(30) {
         frame();
-        // the pen goes on as each frame is drawn: the open stroke always has work queued
-        events += 1;
-        s.stroke_add(vec![at(events, 350.0)]);
-        if kept_at.is_none() && lapse.count() > 0 {
+        frames += 1;
+        {
+            let st = s.shared.lock();
+            if end_laid.is_none() && !st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames) {
+                end_laid = Some(frames);
+            }
+            if taken.is_none() && st.lapse_wanted.is_none() {
+                taken = Some(frames);
+            }
+        }
+        s.stroke_add(vec![at(frames, 350.0)]);
+        if lapse.count() > 0 {
             kept_at = Some(started.elapsed());
         }
         std::thread::sleep(Duration::from_millis(4));
@@ -10386,10 +10401,148 @@ fn a_time_lapse_frame_waits_for_an_ended_strokes_end_not_the_stroke_begun_after_
         frame();
     }
     let _ = std::fs::remove_dir_all(&dir);
-    println!("the time-lapse frame kept after {kept_at:?} of the next stroke's 2.5 s ({events} pen events)");
-    let kept_at = kept_at.expect("the frame kept while the next stroke was being drawn");
-    assert!(kept_at < Duration::from_secs(1), "{kept_at:?}");
+    println!(
+        "the end laid by the next stroke's frame {end_laid:?}, the time-lapse frame taken by frame {taken:?} and \
+         kept after {kept_at:?} ({frames} frames)"
+    );
+    let end_laid = end_laid.expect("the end laid while the next stroke was being drawn");
+    let taken = taken.expect("the frame taken while the next stroke was being drawn");
+    assert!(kept_at.is_some(), "the frame kept while the next stroke was being drawn");
+    assert!(taken >= end_laid, "taken by frame {taken}, before the end was laid (frame {end_laid})");
+    assert!(taken <= end_laid + 1, "taken by frame {taken}, the end laid by frame {end_laid}");
     assert_eq!(gpu.errors(), 0);
+}
+
+/// A time-lapse frame asked for as a stroke ends whose parts hold back what their end tapers
+/// change (see `StrokeBuilder::hold_end`), the pen already on the next, shows that stroke's whole
+/// end, its held stamps among it, as it is once all is laid; and is taken by the frame that lays
+/// it, the next stroke still being drawn. Its end laid only as the rest of it (its held stamps,
+/// staying in their tip until then, laid for good as it ends), and laid whole again a piece a
+/// frame. A dual brush built up by its rule (Ironwood) given a thinning end taper, 60 px across;
+/// the frame's rows above the next stroke against a frame taken once both strokes are laid.
+#[test]
+fn a_time_lapse_frame_shows_a_held_end_whole_and_never_waits_for_the_next_stroke() {
+    use std::time::{Duration, Instant};
+    for whole in [false, true] {
+        let Some(s) = session(512, 512) else { return };
+        let Some((set, index)) = library_brush(&s, |b| b.name == "Ironwood") else { return };
+        assert!(s.select_brush(set, index));
+        {
+            let mut st = s.shared.lock();
+            let Some(brush) = st.brush_mut(ToolKind::Paint) else { return };
+            let taper = procraft_engine::brush::Taper { start: 0.0, end: 0.2, size: 0.6, opacity: 0.0 };
+            let given = |part: &mut procraft_engine::brush::Brush| {
+                part.pen_taper = taper.clone();
+                part.set_setting("pen_taper_pressure", 0.0);
+            };
+            given(brush);
+            if let Some(second) = brush.secondary.as_deref_mut() {
+                given(second);
+            }
+            st.load_brush_pictures();
+        }
+        crate::big_pictures::wait_for_big_pictures(Duration::from_secs(60));
+        let brush = s.shared.lock().brush(ToolKind::Paint).clone();
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if brush.diameter(mid) < 60.0 { lo = mid } else { hi = mid }
+        }
+        s.set_brush_size(hi);
+        s.set_color(0.2, 0.3, 0.8);
+        {
+            let mut st = s.shared.lock();
+            let c = st.canvas.as_mut().unwrap();
+            c.set_relay_at_once(Duration::ZERO);
+            c.lay_ends_whole(whole);
+        }
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let view = window_view(&s, 512);
+        let frame = || {
+            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+            gpu.flush();
+        };
+        let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
+        let at = |i: usize, y: f32| {
+            let x = 60.0 + (i % 56) as f32 * 7.0;
+            PenSample { pressure: 0.6, ..sample(x, y + (x / 50.0).sin() * 30.0, i as f64 * 8.0) }
+        };
+        s.stroke_begin(PointerKind::Stylus, vec![at(0, 110.0)]);
+        let holds = s.shared.lock().canvas.as_deref().is_some_and(|c| c.holds_end(false) && c.holds_end(true));
+        if !holds {
+            return eprintln!("skipped: no end held back on this GPU");
+        }
+        for i in 1..56 {
+            s.stroke_add(vec![at(i, 110.0)]);
+            if i % 2 == 0 {
+                frame();
+            }
+        }
+        s.stroke_end(vec![]);
+        // the next stroke begun at once, below it, a time-lapse frame asked for meanwhile
+        s.stroke_begin(PointerKind::Stylus, vec![at(0, 400.0)]);
+        let dir = std::env::temp_dir().join(format!("procraft-lapse-held-{whole}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lapse = crate::TimeLapse::new(dir.to_string_lossy().into_owned());
+        assert!(s.record_time_lapse(std::sync::Arc::clone(&lapse)));
+        let started = Instant::now();
+        let (mut frames, mut end_laid, mut taken) = (0, None, None);
+        while lapse.count() == 0 && started.elapsed() < Duration::from_secs(30) {
+            frame();
+            frames += 1;
+            {
+                let st = s.shared.lock();
+                if end_laid.is_none() && !st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames) {
+                    end_laid = Some(frames);
+                }
+                if taken.is_none() && st.lapse_wanted.is_none() {
+                    taken = Some(frames);
+                }
+            }
+            s.stroke_add(vec![at(frames, 400.0)]);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let kept = lapse.count();
+        s.stroke_end(vec![]);
+        while lays() {
+            frame();
+        }
+        frame();
+        // once all is laid, a frame of a time-lapse of its own
+        let later = std::env::temp_dir().join(format!("procraft-lapse-held-{whole}-laid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&later);
+        let laid = crate::TimeLapse::new(later.to_string_lossy().into_owned());
+        assert!(s.record_time_lapse(std::sync::Arc::clone(&laid)));
+        let again = Instant::now();
+        while laid.count() == 0 && again.elapsed() < Duration::from_secs(30) {
+            frame();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let (asked, done) = (lapse.frame(0), laid.frame(0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&later);
+        println!(
+            "laid {}: the end laid by the next stroke's frame {end_laid:?}, the time-lapse frame taken by frame \
+             {taken:?} ({frames} frames)",
+            if whole { "whole again" } else { "as the rest" }
+        );
+        assert_eq!(kept, 1, "the frame kept while the next stroke was being drawn");
+        let (end_laid, taken) = (end_laid.expect("the end laid"), taken.expect("the frame taken"));
+        assert!(taken >= end_laid, "taken by frame {taken}, before the end was laid (frame {end_laid})");
+        assert!(taken <= end_laid + 1, "taken by frame {taken}, the end laid by frame {end_laid}");
+        let (asked, done) = (asked.expect("the frame asked for"), done.expect("the frame once all was laid"));
+        assert_eq!((asked.width, asked.height), (done.width, done.height));
+        // the rows the first stroke reaches and the next doesn't (it lies below 330 px)
+        let rows = (asked.width * 4) as usize * (224 * asked.height / 512) as usize;
+        let (a, d) = (&asked.rgba[..rows], &done.rgba[..rows]);
+        let inked = d.as_chunks::<4>().0.iter().filter(|p| p[..3].iter().any(|&v| v < 200)).count();
+        let apart = a.iter().zip(d).filter(|(x, y)| x != y).count();
+        println!("  the first stroke's rows: {inked} pixels inked, {apart} channels apart from once all was laid");
+        assert!(inked > 1000, "the first stroke shows ({inked} pixels inked)");
+        assert_eq!(apart, 0, "the frame asked for shows the first stroke as it is once all is laid");
+        assert_eq!(gpu.errors(), 0);
+    }
 }
 
 /// A time-lapse frame asked for while frames were being drawn, and not taken when they stopped
