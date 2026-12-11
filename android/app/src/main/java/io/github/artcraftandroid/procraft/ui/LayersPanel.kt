@@ -12,7 +12,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -266,7 +265,8 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
         }
         // a layer added at the top of what shows comes in there, the rows under it sliding down,
         // rather than the list holding its place and leaving the new row out of sight above
-        val list = rememberLazyListState()
+        val list = vm.layerScroll.rememberListState()
+        val listInput = rememberPanelScroll(list)
         val ids = vm.layers.filter { !vm.hidden(it) }.map { it.id }
         val lastIds = remember { arrayOfNulls<List<ULong>>(1) }
         val before = lastIds[0]
@@ -322,12 +322,12 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                 // two rows pinched together merge with every layer between
                 .pinchRows({ listAt }, { y -> rows.entries.firstOrNull { y >= it.value.top && y <= it.value.bottom }?.key }, { squeeze = it }) { a, b ->
                     vm.mergeBetween(a, b)
-                },
+                }.then(listInput.input),
             state = list,
             verticalArrangement = Arrangement.spacedBy(RowGap),
             contentPadding = PaddingValues(bottom = 12.dp),
             flingBehavior = rememberScrollFling(),
-            overscrollEffect = rememberScrollEdges(),
+            overscrollEffect = listInput.edges,
         ) {
             // a closed group's layers are left out
             val shown = vm.layers.filter { !vm.hidden(it) }
@@ -467,7 +467,9 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                         // held over long enough to go onto it: its thumbnail (a group's line) outlined
                         val held = (dropAt as? RowDrop.Onto)?.target == l.id
                         if (l.kind == LayerType.GROUP) {
-                            GroupRow(vm, l, shape, name, onTap, indent, held) { vm.toggleCollapsed(l) }
+                            GroupRow(vm, l, shape, name, onTap, indent, held, listInput, catchTap = renaming != l.id) {
+                                vm.toggleCollapsed(l)
+                            }
                         } else LayerRow(
                             vm,
                             l,
@@ -478,6 +480,8 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                                 it.current && (it.kind == LayerType.MASK && it.parent == l.id || l.kind == LayerType.MASK && l.parent == it.id)
                             },
                             onTap = onTap,
+                            listInput = listInput,
+                            catchTap = renaming != l.id,
                             onBlend = {
                                 changeBlend(if (blendFor == l.id) null else l.id)
                                 options = null
@@ -531,6 +535,7 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                                 m,
                                 info.name,
                                 open = layersUnder,
+                                listInput = listInput,
                                 shape = RoundedCornerShape(
                                     topStart = if (k == 0) ListCorner else 0.dp,
                                     topEnd = if (k == 0) ListCorner else 0.dp,
@@ -748,20 +753,24 @@ private fun SwipeRow(
                 if (!enabled) return@pointerInput
                 // where the row lay as the drag began
                 var start = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = { start = offset.value },
-                    onHorizontalDrag = { change, amount ->
-                        change.consume()
-                        // closed, it goes right as far as picking takes
-                        scope.launch { offset.snapTo((offset.value + amount).coerceIn(-reach, if (open) 0f else pickReach)) }
+                var slide = 0f
+                detectRowSwipe(
+                    onDragStart = {
+                        start = offset.value
+                        slide = start
+                    },
+                    onDrag = { amount ->
+                        val at = (slide + amount).coerceIn(-reach, if (open) 0f else pickReach)
+                        slide = at
+                        scope.launch { offset.snapTo(at) }
                     },
                     onDragEnd = {
-                        if (offset.value > pickReach / 2f) {
+                        if (slide > pickReach / 2f) {
                             onPick()
                             scope.launch { offset.animateTo(0f, Motion.swipeSettle()) }
-                            return@detectHorizontalDragGestures
+                            return@detectRowSwipe
                         }
-                        val moved = layerSwipeMoved(offset.value, start, viewConfiguration.touchSlop, density)
+                        val moved = (slide - start) / density
                         val opened = io.github.artcraftandroid.procraft.core.layerRowOpens(moved, open)
                         if (opened == open) scope.launch { offset.animateTo(if (open) -reach else 0f, Motion.swipeSettle()) } else onOpen(opened)
                     },
@@ -770,16 +779,6 @@ private fun SwipeRow(
             },
         ) { content() }
     }
-}
-
-/**
- * How far (points, left negative) the finger went across a layer's row that lay at [start] and slid to [at]
- * (pixels, [density] a point): the drag's moves leave out its touch slop ([slop] pixels), added back here, so the
- * core's slight swipe (`layerRowOpens`) is the finger's whole way.
- */
-internal fun layerSwipeMoved(at: Float, start: Float, slop: Float, density: Float): Float {
-    val slid = at - start
-    return (slid + Math.copySign(slop, slid)) / density
 }
 
 @Composable
@@ -851,6 +850,8 @@ private fun GroupRow(
     onTap: () -> Unit,
     indent: Dp,
     held: Boolean,
+    listInput: PanelScroll,
+    catchTap: Boolean,
     onToggle: () -> Unit,
 ) {
     val height by androidx.compose.animation.core.animateDpAsState(
@@ -866,7 +867,7 @@ private fun GroupRow(
         Modifier.fillMaxWidth().height(height).clip(shape)
             .background(if (l.current) Pc.RowSelected else if (l.picked) PickedRow else Pc.LayerRow)
             .labelled(l)
-            .clickable(onClick = onTap)
+            .panelClickable(listInput, catchTap, onClick = onTap)
             .padding(start = indent + GroupIndent * l.depth.toInt()),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -878,10 +879,10 @@ private fun GroupRow(
             if (closed > 0f) GroupContents(vm, l)
         }
         LockedName(l, ink, name, Modifier.weight(1f))
-        Box(Modifier.offset(x = 8.dp).size(44.dp, GroupHeight).clickable(onClick = onToggle), contentAlignment = Alignment.Center) {
+        Box(Modifier.offset(x = 8.dp).size(44.dp, GroupHeight).panelClickable(listInput, onClick = onToggle), contentAlignment = Alignment.Center) {
             Icon(if (l.collapsed) PcIcons.ChevronRight else PcIcons.ChevronDown, contentDescription = if (l.collapsed) "Open" else "Close", tint = ink, modifier = Modifier.size(16.dp))
         }
-        Box(Modifier.size(44.dp, GroupHeight).visibilityTouch(vm, l), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(44.dp, GroupHeight).tapDuringScroll(listInput) { vm.toggleVisible(l) }.visibilityTouch(vm, l), contentAlignment = Alignment.Center) {
             CheckBox(l.visible && !l.soloedOut, if (l.current || l.picked) Color.White else Pc.CheckFill)
         }
         Spacer(Modifier.width(8.dp))
@@ -969,6 +970,8 @@ private fun LayerRow(
     owner: Boolean,
     onTap: () -> Unit,
     onBlend: () -> Unit,
+    listInput: PanelScroll,
+    catchTap: Boolean,
     indent: Dp = 0.dp,
     subtitle: String? = null,
     onCube: (() -> Unit)? = null,
@@ -983,7 +986,7 @@ private fun LayerRow(
             // the layer a selected mask belongs to shows a darker blue
             .background(if (selected) Pc.RowSelected else if (l.picked) PickedRow else if (owner) MaskOwnerRow else Pc.LayerRow)
             .labelled(l)
-            .clickable(onClick = onTap)
+            .panelClickable(listInput, catchTap, onClick = onTap)
             .padding(start = indent + (if (l.clipped) 18.dp else 0.dp) + GroupIndent * l.depth.toInt()),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1024,7 +1027,7 @@ private fun LayerRow(
         if (onCube != null) {
             Spacer(Modifier.width(10.dp))
             Box(Modifier.width(12.dp).height(47.dp), contentAlignment = Alignment.Center) {
-                Box(Modifier.requiredSize(44.dp, 47.dp).clickable(onClick = onCube), contentAlignment = Alignment.Center) {
+                Box(Modifier.requiredSize(44.dp, 47.dp).panelClickable(listInput, onClick = onCube), contentAlignment = Alignment.Center) {
                     Icon(PcIcons.Tab3D, contentDescription = "Channels", tint = if (cubeLit) Pc.Accent else ink, modifier = Modifier.requiredSize(48.dp))
                 }
             }
@@ -1033,13 +1036,13 @@ private fun LayerRow(
         if (mask) {
             Spacer(Modifier.width(36.dp))
         } else {
-            Box(Modifier.offset(x = 8.dp).size(44.dp, 47.dp).clickable(onClick = onBlend), contentAlignment = Alignment.Center) {
+            Box(Modifier.offset(x = 8.dp).size(44.dp, 47.dp).panelClickable(listInput, onClick = onBlend), contentAlignment = Alignment.Center) {
                 // a locked layer's mode is greyed
                 val letter = if (l.locked && !l.current && !l.picked) LockedLetter else ink
                 Text(blendCode(vm, l.blend), color = letter, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
         }
-        Box(Modifier.size(44.dp, 47.dp).visibilityTouch(vm, l), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(44.dp, 47.dp).tapDuringScroll(listInput) { vm.toggleVisible(l) }.visibilityTouch(vm, l), contentAlignment = Alignment.Center) {
             CheckBox(l.visible && !l.soloedOut, if (selected || l.picked) Color.White else Pc.CheckFill)
         }
         Spacer(Modifier.width(8.dp))
@@ -1534,7 +1537,7 @@ private val SubmeshTile = Color(0xFF434246)
  * layers under it) and its box (shown or hidden). A tap anywhere but the box opens or closes it.
  */
 @Composable
-private fun SubmeshRow(vm: CanvasViewModel, index: Int, name: String, open: Boolean, shape: Shape) {
+private fun SubmeshRow(vm: CanvasViewModel, index: Int, name: String, open: Boolean, listInput: PanelScroll, shape: Shape) {
     val hidden = vm.submeshesHidden.getOrNull(index) == true
     val locked = vm.submeshesLocked.getOrNull(index) == true
     val picked = index in vm.activeSubmeshes
@@ -1557,17 +1560,20 @@ private fun SubmeshRow(vm: CanvasViewModel, index: Int, name: String, open: Bool
     Row(
         Modifier.offset { IntOffset(offset.value.roundToInt(), 0) }
             .pointerInput(index, opened, reach) {
-                detectHorizontalDragGestures(
-                    onHorizontalDrag = { change, amount ->
-                        change.consume()
-                        scope.launch { offset.snapTo((offset.value + amount).coerceIn(-reach, if (opened) 0f else pickReach)) }
+                var slide = 0f
+                detectRowSwipe(
+                    onDragStart = { slide = offset.value },
+                    onDrag = { amount ->
+                        val at = (slide + amount).coerceIn(-reach, if (opened) 0f else pickReach)
+                        slide = at
+                        scope.launch { offset.snapTo(at) }
                     },
                     onDragEnd = {
-                        if (offset.value > pickReach / 2f) {
+                        if (slide > pickReach / 2f) {
                             vm.pickMoreSubmeshes(index)
                             opened = false
                         } else {
-                            opened = offset.value < -reach / 2f
+                            opened = slide < -reach / 2f
                         }
                         scope.launch { offset.animateTo(if (opened) -reach else 0f, Motion.swipeSettle()) }
                     },
@@ -1575,7 +1581,7 @@ private fun SubmeshRow(vm: CanvasViewModel, index: Int, name: String, open: Bool
                 )
             }
             .fillMaxWidth().height(RowHeight).clip(shape).background(if (open || picked) SubmeshOpen else Pc.LayerRow)
-            .clickable { vm.openSubmesh(index) },
+            .panelClickable(listInput) { vm.openSubmesh(index) },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.padding(start = 4.dp).size(93.dp, 61.dp).clip(RoundedCornerShape(4.dp)).background(SubmeshTile), contentAlignment = Alignment.Center) {
@@ -1583,7 +1589,7 @@ private fun SubmeshRow(vm: CanvasViewModel, index: Int, name: String, open: Bool
         }
         Text(name, color = Pc.PanelTitle, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 29.dp, end = 6.dp))
         if (locked) Icon(PcIcons.PageLocked, contentDescription = "Locked", tint = Pc.PanelTitle, modifier = Modifier.size(16.dp))
-        Box(Modifier.offset(x = 8.dp).size(44.dp, 51.dp).clickable { vm.openSubmesh(index) }, contentAlignment = Alignment.Center) {
+        Box(Modifier.offset(x = 8.dp).size(44.dp, 51.dp).panelClickable(listInput) { vm.openSubmesh(index) }, contentAlignment = Alignment.Center) {
             Icon(if (open) PcIcons.ChevronDown else PcIcons.ChevronRight, contentDescription = if (open) "Close" else "Open", tint = Pc.PanelTitle, modifier = Modifier.size(16.dp))
         }
         Box(Modifier.size(44.dp, 47.dp).clickable { vm.toggleSubmeshHidden(index) }, contentAlignment = Alignment.Center) {

@@ -2371,6 +2371,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The pixels' version each thumbnail was read at: it is read again only once its layer's is new. */
     private val thumbnailVersions = HashMap<ULong, ULong>()
 
+    internal var layerScroll = io.github.artcraftandroid.procraft.ui.ListBookmark()
+        private set
+    internal var brushScroll by mutableStateOf(io.github.artcraftandroid.procraft.ui.BrushScroll())
+        private set
+
     var brushSets by mutableStateOf<List<BrushSetInfo>>(emptyList())
         private set
     var currentBrush by mutableStateOf<BrushInfo?>(null)
@@ -2454,15 +2459,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         previewLooks.clear()
     }
 
-    /**
-     * The library closed, its lists standing as [scroll] says (kept for when it opens again on the same set): the core
-     * lets go of the canvas its sample strokes are drawn on (100 MB and more of the GPU's memory after a heavy set),
-     * made again for the next. The pictures stay, so it opens again at once.
-     */
-    fun libraryClosed(scroll: io.github.artcraftandroid.procraft.core.LibraryScroll?) {
+    /** The preview canvas can be freed while the library is closed. */
+    fun libraryClosed() {
         val s = session ?: return
-        scroll?.let { s.libraryClosed(it) }
-        // in the log with the core's own (#526): whether the library's pictures were what the memory went to
         val memory = android.app.ActivityManager.MemoryInfo()
         getApplication<Application>().getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
         val held = previews.values.sumOf { it.width.toLong() * it.height * 4 }
@@ -2474,11 +2473,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.Default) { s.letGoOfPreviews() }
     }
 
-    /**
-     * Where the library's lists start as it opens: as they stood when it last closed, if it closed on the set it
-     * shows now; else none, and the shown set and the brush in use are scrolled into sight.
-     */
-    fun libraryStart(): io.github.artcraftandroid.procraft.core.LibraryScroll? = session?.libraryOpens(shownSet)
 
     /** Counts the library's changes: a sample stroke asked for before the last one isn't kept. */
     var previewRound by androidx.compose.runtime.mutableIntStateOf(0)
@@ -4771,6 +4765,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (!brushesLoaded) loadBrushes(s)
         s.useColourHistory(colourHistory)
+        layerScroll = io.github.artcraftandroid.procraft.ui.ListBookmark()
+        brushScroll = io.github.artcraftandroid.procraft.ui.BrushScroll()
         session = s
         reopenedSeen = s.reopenedAfterLoss()
         val model = s.modelInfo()
@@ -7054,7 +7050,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * After a change to the library: read it again, keep it, and draw previews again (they go by place); or, with the
      * core's [moved] places of a drop, keep each sample stroke with its brush (a copy its original's), drawing none again.
      */
-    private fun libraryChanged(moved: List<io.github.artcraftandroid.procraft.core.BrushPlaceChange>? = null) {
+    private fun libraryChanged(
+        moved: List<io.github.artcraftandroid.procraft.core.BrushPlaceChange>? = null,
+        addedSetsAtTop: Boolean = false,
+    ) {
         val s = session ?: return
         // the strokes going with their brushes, taken before they are let go
         val key = { p: io.github.artcraftandroid.procraft.core.BrushPlace -> "${p.set}-${p.index}" }
@@ -7066,7 +7065,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // picks go by place, which may hold another brush now, and so do sample strokes being drawn
         pickedBrushes.clear()
         previewRound++
-        brushSets = s.brushLibrary()
+        val sets = s.brushLibrary()
+        if (addedSetsAtTop && sets.size > brushSets.size) {
+            val added = sets.size - brushSets.size
+            brushScroll.remapSets { it + added }
+        }
+        brushSets = sets
         readLibraries()
         currentBrush = s.currentBrush()
         if (shownSet != RECENT_SET) shownSet = shownSet.coerceIn(0, (brushSets.size - 1).coerceAtLeast(0))
@@ -7228,7 +7232,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) { brushLibraryWrites.withLock { runCatching { work(s) }.getOrDefault(false) } }
             if (!ok) message = failure
-            if (ok && changed) {
+            if (ok && changed && session === s) {
+                brushScroll = io.github.artcraftandroid.procraft.ui.BrushScroll()
                 libraryChanged()
                 shownSet = currentBrush?.set?.toInt()?.coerceIn(0, (brushSets.size - 1).coerceAtLeast(0)) ?: 0
             }
@@ -7265,6 +7270,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun newBrushSet() {
         val s = session ?: return
         shownSet = s.newBrushSet().toInt()
+        brushScroll.insertSet(shownSet)
         libraryChanged()
         renamingSet = shownSet
     }
@@ -7287,6 +7293,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // past the end is the last place, as the core takes it
         val at = to.coerceAtMost(brushSets.lastIndex)
         val moved = { set: Int -> placeAfterSetMove(set, from, at) }
+        brushScroll.remapSets(moved)
         if (shownSet != RECENT_SET) shownSet = moved(shownSet)
         lastBrush = lastBrush?.let { (set, index) -> moved(set.toInt()).toUInt() to index }
         swipedBrush = null
@@ -7301,11 +7308,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun duplicateBrushSet(i: Int) {
         shownSet = session?.duplicateBrushSet(i.toUInt())?.toInt() ?: return
+        brushScroll.insertSet(shownSet)
         libraryChanged()
     }
 
     fun deleteBrushSet(i: Int) {
         if (session?.deleteBrushSet(i.toUInt()) != true) return
+        brushScroll.remapSets { set -> if (set == i) null else if (set > i) set - 1 else set }
         if (shownSet >= i) shownSet = (shownSet - 1).coerceAtLeast(0)
         libraryChanged()
     }
@@ -7552,7 +7561,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             s.addBrushesRead(read, shownSet.toUInt())?.let { shownSet = it.toInt() }
         }
         brushesRead.clear()
-        libraryChanged()
+        libraryChanged(addedSetsAtTop = true)
     }
 
     /** Whether a file named [name] holds another app's brushes (see [OTHER_BRUSH_EXTENSIONS]). */

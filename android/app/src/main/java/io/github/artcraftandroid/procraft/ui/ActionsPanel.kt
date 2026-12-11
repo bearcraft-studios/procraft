@@ -1358,14 +1358,18 @@ private fun PrivateSwipe(row: Act, content: @Composable () -> Unit) {
     }
     Box(
         Modifier.fillMaxWidth().height(44.dp).clipToBounds()
-            .pointerInput(Unit) {
-                detectHorizontalDragGestures(
-                    onDragEnd = { settle(slide.value > full / 2f) },
+            .pointerInput(full) {
+                var dragged = 0f
+                detectRowSwipe(
+                    onDragStart = { dragged = slide.value },
+                    onDrag = { dx ->
+                        val at = (dragged - dx).coerceIn(0f, full)
+                        dragged = at
+                        scope.launch { slide.snapTo(at) }
+                    },
+                    onDragEnd = { settle(dragged > full / 2f) },
                     onDragCancel = { settle(false) },
-                ) { c, dx ->
-                    c.consume()
-                    scope.launch { slide.snapTo((slide.value - dx).coerceIn(0f, full)) }
-                }
+                )
             },
     ) {
         Box(Modifier.fillMaxSize().graphicsLayer { translationX = -slide.value }) { content() }

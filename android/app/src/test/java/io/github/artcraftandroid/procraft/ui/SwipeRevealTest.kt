@@ -1,7 +1,12 @@
 package io.github.artcraftandroid.procraft.ui
 
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerId
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -58,7 +63,6 @@ class SwipeRevealTest {
  */
 class LayerSwipeTest {
     private val width = 360
-    private val reach = 3 * 82f * 2.625f + 2 * 2f * 2.625f + 6f * 2.625f
 
     @Test
     fun aLayersButtonsShowOnlyWhereItsRowHasSlidAndDeleteNotFirst() {
@@ -91,12 +95,39 @@ class LayerSwipeTest {
     }
 
     @Test
-    fun aSwipeIsTheFingersWholeWayInPoints() {
-        // at 2.625 pixels a point with an 8-point slop: a row slid 35 pixels left went 21.3 points, the slop's
-        // 21 pixels added back (the core opens it past 21); one open slid 10 back, 11.8 points back
-        val (density, slop) = 2.625f to 8f * 2.625f
-        assertEquals(-56f / density, layerSwipeMoved(-35f, 0f, slop, density), 1e-4f)
-        assertEquals(31f / density, layerSwipeMoved(-reach + 10f, -reach, slop, density), 1e-4f)
-        assertTrue(layerSwipeMoved(-reach - 3f, -reach, slop, density) < 0f)
+    fun aRowSwipeNeedsClearSidewaysMovement() {
+        assertTrue(rowSwipeStarts(Offset(-14f, 7f), 14f))
+        assertTrue(rowSwipeStarts(Offset(20f, -9f), 14f))
+        assertFalse(rowSwipeStarts(Offset(-13f, 0f), 14f))
+        assertFalse(rowSwipeStarts(Offset(-15f, 9f), 14f))
+        assertFalse(rowSwipeStarts(Offset(-16f, 25f), 14f))
+    }
+
+    @Test
+    fun aCaughtPenTapAllowsJitterButNeverBecomesATapAfterADrag() {
+        val tap = PenPress(PointerId(0), 0L, Offset(10f, 10f), 8f)
+        tap.update(Offset(12f, 11f), true, false)
+        tap.update(Offset(10f, 12f), false, false)
+        assertFalse(tap.moved)
+        assertFalse(tap.pressed)
+
+        val drag = PenPress(PointerId(0), 0L, Offset.Zero, 8f)
+        drag.update(Offset(0f, 9f), true, false)
+        drag.update(Offset.Zero, false, false)
+        assertTrue(drag.moved)
+    }
+
+    @Test
+    fun brushScrollBookmarksFollowGroupsWhenTheirIndicesChange() {
+        val scroll = BrushScroll()
+        val first = scroll.brushes(0)
+        val second = scroll.brushes(1)
+        scroll.insertSet(0)
+        assertNotSame(first, scroll.brushes(0))
+        assertSame(first, scroll.brushes(1))
+        assertSame(second, scroll.brushes(2))
+        scroll.remapSets { if (it == 0) null else it - 1 }
+        assertSame(first, scroll.brushes(0))
+        assertSame(second, scroll.brushes(1))
     }
 }

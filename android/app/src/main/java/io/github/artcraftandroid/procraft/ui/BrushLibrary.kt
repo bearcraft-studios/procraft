@@ -12,7 +12,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,8 +35,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.runtime.saveable.rememberSaveable
 import kotlinx.coroutines.flow.first
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -277,10 +274,8 @@ private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo
  */
 @Composable
 fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, floating: FloatingFrame? = null) {
-    // where its lists stand, kept as it closes for it to open again so on the same set; closed, hanging from its button
-    // or floating, the core lets go of what its strokes are drawn on
-    val spot = remember { LibrarySpot() }
-    androidx.compose.runtime.DisposableEffect(vm) { onDispose { vm.libraryClosed(spot.now(vm.shownSet)) } }
+    val scroll = vm.brushScroll
+    androidx.compose.runtime.DisposableEffect(vm) { onDispose { vm.libraryClosed() } }
     val sets = vm.brushSets
     val tints = remember(vm.colorRgb(), vm.pluginLooks) { vm.previewTints() }
     // the Recent set, or one of the library's
@@ -409,11 +404,10 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     fun share(b: BrushInfo?) {
         scope.launch { vm.brushFileToShare(b)?.let { shareFile(context, it, "application/octet-stream") } }
     }
-    // how far the search field (and the lists under it) has scrolled up out of sight: all of it
-    // when the library opens
     val searchBlock = with(density) { SearchBlock.toPx() }
-    var searchAway by remember { mutableFloatStateOf(searchBlock) }
-    val searchScroll = remember(searchBlock) {
+    var searchAway by remember(scroll, searchBlock) { mutableFloatStateOf(searchBlock * scroll.searchHidden) }
+    androidx.compose.runtime.SideEffect { scroll.searchHidden = searchAway / searchBlock }
+    val searchScroll = remember(scroll, searchBlock) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 // scrolling up, the field goes first
@@ -560,23 +554,11 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
             }
         } else {
         Row(Modifier.fillMaxSize()) {
-            // the lists as they stood when it last closed on this set, else the shown set and the brush in use scrolled
-            // into sight, as little as it takes (asked as the lists first show: it may open on the libraries' cards)
-            if (!spot.asked) {
-                spot.asked = true
-                spot.start = vm.libraryStart()
-            }
-            val setsState = rememberSaveable(saver = LazyListState.Saver) {
-                val from = spot.start.takeIf { !spot.setsTaken }
-                spot.setsTaken = true
-                LazyListState(from?.setsFirst?.toInt() ?: 0, from?.setsOffset?.roundToInt() ?: 0)
-            }
-            androidx.compose.runtime.SideEffect { spot.sets = setsState }
+            val revealSet = remember(scroll) { scroll.sets.position == null }
+            val setsState = scroll.sets.rememberListState()
+            val setsInput = rememberPanelScroll(setsState)
             LaunchedEffect(setsState) {
-                if (spot.start == null && !spot.setsRevealed) {
-                    spot.setsRevealed = true
-                    revealRow(setsState, vm.shownSet + 1)
-                }
+                if (revealSet) revealRow(setsState, vm.shownSet + 1)
             }
             // a brush found (from the search, or the Recent set) shows its set (the Recent row first)
             val found = vm.foundBrush
@@ -588,12 +570,12 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                 }
             }
             LazyColumn(
-                Modifier.width(SetsWidth).fillMaxHeight().background(Pc.SetColumn),
+                Modifier.width(SetsWidth).fillMaxHeight().background(Pc.SetColumn).then(setsInput.input),
                 state = setsState,
                 contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 flingBehavior = rememberScrollFling(),
-                overscrollEffect = rememberScrollEdges(),
+                overscrollEffect = setsInput.edges,
             ) {
                 // the brushes last painted with, and those pinned there, above the sets
                 item {
@@ -606,7 +588,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         Row(
                             Modifier.fillMaxWidth().height(50.dp).clip(RoundedCornerShape(12.dp))
                                 .background(if (recent) Pc.RowSelected else Pc.SetCell)
-                                .clickable {
+                                .panelClickable(setsInput) {
                                     if (recent) {
                                         menuAsked[0] = android.os.SystemClock.uptimeMillis()
                                         recentMenu = true
@@ -658,7 +640,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                 }
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (overSet == i) Pc.Accent else if (selected) Pc.RowSelected else Pc.SetCell)
-                                .clickable {
+                                .panelClickable(setsInput, catchTap = vm.renamingSet != i) {
                                     if (selected) {
                                         menuAsked[0] = android.os.SystemClock.uptimeMillis()
                                         setMenu = i
@@ -734,22 +716,16 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                     }
                 }
             }
-            // another set's brushes replace these at once (rows fade only as brushes come and go)
-            androidx.compose.runtime.key(vm.shownSet) {
-                // from its top, but the set it opens on: as it stood, or with the brush in use brought into sight (another
-                // set opened meanwhile starts at its top, as there)
-                val opening = !spot.brushesTaken
-                val listState = rememberSaveable(saver = LazyListState.Saver) {
-                    val from = spot.start?.takeIf { opening && it.shownSet == vm.shownSet }
-                    spot.brushesTaken = true
-                    LazyListState(from?.brushesFirst?.toInt() ?: 0, from?.brushesOffset?.roundToInt() ?: 0)
-                }
-                androidx.compose.runtime.SideEffect { spot.brushes = listState }
+            val spot = scroll.brushes(vm.shownSet)
+            androidx.compose.runtime.key(spot) {
+                val listState = spot.rememberListState()
+                val brushesInput = rememberPanelScroll(listState)
+                val revealBrush = remember(spot) { spot.position == null }
                 // a brush found from the Recent set is scrolled to in its own
                 LaunchedEffect(vm.foundBrush) {
                     val found = vm.foundBrush
                     if (found == null) {
-                        if (opening && spot.start?.shownSet != vm.shownSet) revealRow(listState, listed.indexOfFirst { (b, _) -> vm.highlighted(b) })
+                        if (revealBrush) revealRow(listState, listed.indexOfFirst { (b, _) -> vm.highlighted(b) })
                         return@LaunchedEffect
                     }
                     vm.foundBrush = null
@@ -782,12 +758,13 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                     }
                 }
                 LazyColumn(
-                    Modifier.weight(1f).fillMaxHeight().background(Pc.BrushColumn).onGloballyPositioned { brushListBounds = it.boundsInWindow() },
+                    Modifier.weight(1f).fillMaxHeight().background(Pc.BrushColumn).then(brushesInput.input)
+                        .onGloballyPositioned { brushListBounds = it.boundsInWindow() },
                     state = listState,
                     contentPadding = PaddingValues(start = 12.dp, top = 9.75.dp, end = 12.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(BrushGap),
                     flingBehavior = rememberScrollFling(),
-                    overscrollEffect = rememberScrollEdges(),
+                    overscrollEffect = brushesInput.edges,
                 ) {
                     items(listed, key = { (b, _) -> "${b.set}-${b.index}" }) { (b, pinned) ->
                         val key = "${b.set}-${b.index}"
@@ -910,16 +887,16 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                         }
                                         .clip(RoundedCornerShape(12.dp))
                                         .background(if (selected) Pc.RowSelected else if (picked) PickedBrush else Color.Transparent)
-                                        .clickable {
+                                        .panelClickable(brushesInput, catchTap = vm.renamingBrush != key) {
                                             // with a brush swiped open, a tap only closes it
                                             if (vm.swipedBrush != null) {
                                                 vm.swipedBrush = null
-                                                return@clickable
+                                                return@panelClickable
                                             }
                                             // and with brushes picked, only lets them go
                                             if (vm.pickedBrushes.isNotEmpty()) {
                                                 vm.pickedBrushes.clear()
-                                                return@clickable
+                                                return@panelClickable
                                             }
                                             // the brush in use opens in the studio; another becomes the brush
                                             val inUse = vm.highlighted(b)
@@ -1143,29 +1120,22 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
 /** A button a swiped brush shows: its icon and label, its colours, and what it does. */
 private class SwipeAction(val icon: ImageVector, val label: String, val fill: Color = SwipeFill, val ink: Color = SwipeInk, val onClick: () -> Unit)
 
-/**
- * Where the library's lists stand (for when it closes), and where they start as it opens (see
- * [CanvasViewModel.libraryStart]): asked once, as the lists first show, and each list started from it once.
- */
-private class LibrarySpot {
-    var asked = false
-    var start: io.github.artcraftandroid.procraft.core.LibraryScroll? = null
-    var setsTaken = false
-    var setsRevealed = false
-    var brushesTaken = false
-    var sets: LazyListState? = null
-    var brushes: LazyListState? = null
+internal class BrushScroll {
+    var searchHidden = 1f
+    val sets = ListBookmark()
+    private val recent = ListBookmark()
+    private var groups = mutableMapOf<Int, ListBookmark>()
 
-    /** The lists as they stand, showing set [shownSet]; none if they never showed. */
-    fun now(shownSet: Int): io.github.artcraftandroid.procraft.core.LibraryScroll? {
-        val sets = sets ?: return null
-        return io.github.artcraftandroid.procraft.core.LibraryScroll(
-            shownSet = shownSet,
-            setsFirst = sets.firstVisibleItemIndex.toUInt(),
-            setsOffset = sets.firstVisibleItemScrollOffset.toFloat(),
-            brushesFirst = (brushes?.firstVisibleItemIndex ?: 0).toUInt(),
-            brushesOffset = (brushes?.firstVisibleItemScrollOffset ?: 0).toFloat(),
-        )
+    fun brushes(set: Int): ListBookmark = if (set == RECENT_SET) recent else groups.getOrPut(set) { ListBookmark() }
+
+    fun insertSet(at: Int) = remapSets { if (it >= at) it + 1 else it }
+
+    fun remapSets(place: (Int) -> Int?) {
+        val moved = mutableMapOf<Int, ListBookmark>()
+        for ((set, bookmark) in groups) {
+            place(set)?.let { moved[it] = bookmark }
+        }
+        groups = moved
     }
 }
 
@@ -1243,15 +1213,20 @@ private fun SwipeBrush(
                 // a press held to the brush's menu isn't followed from then on (nor taken from the
                 // list, which scrolls with it)
                 if (!slides) return@pointerInput
-                detectHorizontalDragGestures(
-                    onDragStart = { fromPick = false },
-                    onHorizontalDrag = { change, amount ->
-                        if (!slidesNow) return@detectHorizontalDragGestures
-                        change.consume()
-                        scope.launch { offset.snapTo(brushSlide(offset.value, amount, width.toFloat(), reach, open)) }
+                var slide = 0f
+                detectRowSwipe(
+                    canSwipe = { slidesNow },
+                    onDragStart = {
+                        fromPick = false
+                        slide = offset.value
+                    },
+                    onDrag = { amount ->
+                        val at = brushSlide(slide, amount, width.toFloat(), reach, open)
+                        slide = at
+                        scope.launch { offset.snapTo(at) }
                     },
                     onDragEnd = {
-                        val (pick, opened) = brushSlideEnd(offset.value, width.toFloat(), reach, open, slidesNow)
+                        val (pick, opened) = brushSlideEnd(slide, width.toFloat(), reach, open, slidesNow)
                         if (pick) onPick?.invoke()
                         if (opened == open) settle() else onOpen(opened)
                     },

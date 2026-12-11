@@ -28,7 +28,6 @@ import io.github.artcraftandroid.procraft.canvas.label
 import io.github.artcraftandroid.procraft.core.BrushInfo
 import io.github.artcraftandroid.procraft.core.BrushSetInfo
 import io.github.artcraftandroid.procraft.core.QuickAction
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -384,7 +383,12 @@ private fun MenusPopover(
                         .pointerInput(i, menus.size) {
                             if (menus.size < 2) return@pointerInput
                             val widthPx = size.width.toFloat()
-                            detectHorizontalDragGestures(
+                            detectRowSwipe(
+                                onDragStart = {},
+                                onDrag = { dx ->
+                                    val at = swipe?.takeIf { it.first == i }?.second ?: 0f
+                                    swipe = i to (at + dx).coerceIn(-widthPx, 0f)
+                                },
                                 onDragEnd = {
                                     val o = swipe?.takeIf { it.first == i }?.second ?: 0f
                                     // past most of the row it goes; past half the Delete it stays open
@@ -398,11 +402,7 @@ private fun MenusPopover(
                                     }
                                 },
                                 onDragCancel = { swipe = null },
-                            ) { change, dx ->
-                                change.consume()
-                                val o = swipe?.takeIf { it.first == i }?.second ?: 0f
-                                swipe = i to (o + dx).coerceIn(-widthPx, 0f)
-                            }
+                            )
                         }
                         .pointerInput(i) {
                             // a tap closes a row left open, renames the active menu, else chooses the menu
