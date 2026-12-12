@@ -85,12 +85,17 @@ def pack(folder, out_path):
     with open(os.path.join(folder, MANIFEST), 'rb') as f:
         manifest_bytes = f.read()
     manifest = json.loads(manifest_bytes)
+    locales = manifest.pop('locales', None)
     module = built(folder)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with zipfile.ZipFile(out_path, 'w') as z:
-        z.writestr(entry(MANIFEST), manifest_bytes)
+        z.writestr(entry(MANIFEST), json.dumps(manifest, ensure_ascii=False, separators=(',', ':')))
         z.writestr(entry(MODULE), module)
+        if locales:
+            z.writestr(entry('assets/procraft-locales.json'), json.dumps(locales, ensure_ascii=False, separators=(',', ':')))
         for inside, path in files_of(folder):
+            if locales and inside == 'assets/procraft-locales.json':
+                raise ValueError(f'{inside} is already provided by the manifest')
             with open(path, 'rb') as f:
                 z.writestr(entry(inside), f.read())
     print(f'{out_path}: {os.path.getsize(out_path)} bytes, module {len(module)} bytes')

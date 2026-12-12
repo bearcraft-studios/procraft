@@ -60,7 +60,12 @@ const VIDEO_NAMED: &str = "time-lapse";
 const TIME_LAPSE: &str = "time-lapse";
 const VIDEO_KINDS: [&str; 2] = [TIME_LAPSE, "video"];
 /// What it says, once, when its folder can't be reached, until it can be again.
-const UNREACHABLE: &str = "The storage folder can't be reached. Pick the folder again on its card to keep using it.";
+const fn message(source: &'static str) -> &'static str {
+    source
+}
+
+const UNREACHABLE: &str =
+    message("The storage folder can't be reached. Pick the folder again on its card to keep using it.");
 
 /// A document saved since it was last written there: the timers any of which writes it (its
 /// last save's, its first's at the longest, its leaving's, a try again's), and how many times it
@@ -149,7 +154,7 @@ impl StorageFolder {
                 Some(listed)
             }
             Err(e) => {
-                self.failed("listing the folder", &e);
+                self.failed("listing the folder", &e); // i18n: literal
                 None
             }
         }
@@ -284,7 +289,7 @@ impl StorageFolder {
             }
             Err(e) if e.code == "busy" => Outcome::NotNow,
             Err(e) => {
-                self.failed("writing a document into the folder", &e);
+                self.failed("writing a document into the folder", &e); // i18n: literal
                 Outcome::Failed
             }
         }
@@ -323,7 +328,7 @@ impl StorageFolder {
                 notes.files.insert(entry.name, record);
                 self.keep_notes(&notes);
             }
-            Err(e) => self.failed("putting a video in the folder", &e),
+            Err(e) => self.failed("putting a video in the folder", &e), // i18n: literal
         }
     }
 

@@ -988,7 +988,8 @@ fn a_plugin_is_told_strokes_starting_layers_chosen_and_deleted_the_selection_the
     let gpu = crate::tests::session(64, 64);
     let session = gpu.clone().unwrap_or_else(|| crate::CanvasSession::new(64, 64));
     session.use_plugins(Arc::clone(&plugins));
-    let shared = HostShared::new("jane.events".into(), "1.0.0".into(), None, Arc::downgrade(&plugins));
+    let shared =
+        HostShared::new("jane.events".into(), "1.0.0".into(), None, Arc::downgrade(&plugins), Default::default());
     let subscribed = [
         Event::StrokeStart,
         Event::LayerDelete,
@@ -1082,7 +1083,13 @@ fn a_drawn_panel_is_asked_for_its_picture_shows_the_last_good_one_and_tells_touc
     let plugins = Plugins::with_store(dir.clone());
     assert!(plugins.set_restricted(false));
     assert_eq!(plugins.install(package_with_knob(&manifest(HELLO, "Hello"), &quiet())), None);
-    let shared = HostShared::new(HELLO.into(), "1.0.0".into(), Some(PathBuf::from(&dir)), Arc::downgrade(&plugins));
+    let shared = HostShared::new(
+        HELLO.into(),
+        "1.0.0".into(),
+        Some(PathBuf::from(&dir)),
+        Arc::downgrade(&plugins),
+        Default::default(),
+    );
     plugins.hooks.put_on_v2(Arc::clone(&shared));
     let mut state = crate::plugin_host::tests::state_of(Arc::clone(&shared));
     let draw = |panel: &str, w: f32, h: f32| json!({ "type": "draw", "panel": panel, "width": w, "height": h });
@@ -1258,7 +1265,13 @@ fn a_web_panel_serves_only_its_own_assets_holds_posts_until_its_page_loads_and_t
     let mut named = manifest(HELLO, "Hello");
     named["network"] = json!(["api.example.com"]);
     assert_eq!(plugins.install(package_with_page(&named, &quiet())), None);
-    let shared = HostShared::new(HELLO.into(), "1.0.0".into(), Some(PathBuf::from(&dir)), Arc::downgrade(&plugins));
+    let shared = HostShared::new(
+        HELLO.into(),
+        "1.0.0".into(),
+        Some(PathBuf::from(&dir)),
+        Arc::downgrade(&plugins),
+        Default::default(),
+    );
     plugins.hooks.put_on_v2(Arc::clone(&shared));
     let mut state = crate::plugin_host::tests::state_of(Arc::clone(&shared));
     let origin = "https://jane.hello.plugin.invalid";

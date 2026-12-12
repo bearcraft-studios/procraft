@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.message
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -79,13 +81,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Canvas information's pages, in the rail's order. */
-enum class InfoPage(val label: String) {
-    About("About this artwork"),
-    Dimensions("Dimensions"),
-    Layers("Layers"),
-    Profile("Color profile"),
-    Video("Video settings"),
-    Statistics("Statistics"),
+enum class InfoPage(private val source: String) {
+    About(message("About this artwork")),
+    Dimensions(message("Dimensions")),
+    Layers(message("Layers")),
+    Profile(message("Color profile")),
+    Video(message("Video settings")),
+    Statistics(message("Statistics")),
+    ;
+
+    val label get() = tr(source)
 }
 
 /** Canvas information's sizes, as measured on the phone; tops are from the safe area's top (47 there). */
@@ -183,29 +188,29 @@ data class InfoFacts(
 /** A page's cards of rows (a name and its value), for the pages that are only rows. */
 fun infoGroups(page: InfoPage, f: InfoFacts): List<List<Pair<String, String>>> = when (page) {
     InfoPage.Dimensions -> listOf(
-        listOf("Pixel width" to "${f.width}px", "Pixel height" to "${f.height}px"),
-        listOf("Physical width" to inchesText(f.width, f.dpi), "Physical height" to inchesText(f.height, f.dpi)),
+        listOf(tr("Pixel width") to "${f.width}px", tr("Pixel height") to "${f.height}px"),
+        listOf(tr("Physical width") to inchesText(f.width, f.dpi), tr("Physical height") to inchesText(f.height, f.dpi)),
         listOf("DPI" to dpiText(f.dpi)),
     )
     InfoPage.Layers -> listOf(
-        listOf("Maximum layers" to "${f.layers.maximum}"),
-        listOf("Layers used" to "${f.layers.used}", "Layers available" to "${(f.layers.maximum.toLong() - f.layers.used.toLong()).coerceAtLeast(0)}"),
+        listOf(tr("Maximum layers") to "${f.layers.maximum}"),
+        listOf(tr("Layers used") to "${f.layers.used}", tr("Layers available") to "${(f.layers.maximum.toLong() - f.layers.used.toLong()).coerceAtLeast(0)}"),
         listOf(
-            "Assisted layers" to "${f.layers.assisted}", "Clipping layers" to "${f.layers.clipping}",
-            "Layer masks" to "${f.layers.masks}", "Layer groups" to "${f.layers.groups}",
+            tr("Assisted layers") to "${f.layers.assisted}", tr("Clipping layers") to "${f.layers.clipping}",
+            tr("Layer masks") to "${f.layers.masks}", tr("Layer groups") to "${f.layers.groups}",
         ),
     )
     InfoPage.Video -> listOf(
         listOf(
-            "Video length" to lengthText(f.videoSeconds),
-            "Video quality" to f.video.getOrElse(0) { "Good" },
-            "Video resolution" to f.video.getOrElse(1) { "1080p" },
-            "Video file size" to megabytesText(f.fileBytesOfVideo()),
-            "Video codec" to f.video.getOrElse(2) { "H.264" },
+            tr("Video length") to lengthText(f.videoSeconds),
+            tr("Video quality") to f.video.getOrElse(0) { tr("Good") },
+            tr("Video resolution") to f.video.getOrElse(1) { "1080p" },
+            tr("Video file size") to megabytesText(f.fileBytesOfVideo()),
+            tr("Video codec") to f.video.getOrElse(2) { "H.264" },
         ),
     )
     InfoPage.Statistics -> listOf(
-        listOf("Total strokes made" to "${f.strokes}", "Tracked time" to trackedText(f.trackedMs), "Total file size" to megabytesText(f.fileBytes)),
+        listOf(tr("Total strokes made") to "${f.strokes}", tr("Tracked time") to trackedText(f.trackedMs), tr("Total file size") to megabytesText(f.fileBytes)),
     )
     InfoPage.About, InfoPage.Profile -> emptyList()
 }
@@ -225,7 +230,7 @@ fun trackedText(ms: Long): String {
     return if (minutes >= 60) "${minutes / 60}h ${minutes % 60}m" else "${minutes}m"
 }
 
-fun megabytesText(bytes: Long): String = String.format(Locale.ROOT, "%.2f MB", bytes.coerceAtLeast(0) / 1_000_000.0)
+fun megabytesText(bytes: Long): String = tr("{0} MB", String.format("%.2f", bytes.coerceAtLeast(0) / 1_000_000.0))
 
 fun lengthText(seconds: Long): String {
     val s = seconds.coerceAtLeast(0)
@@ -338,15 +343,15 @@ fun CanvasInfoPage(vm: PocketViewModel, session: CanvasSession) {
         ) {
             if (page == InfoPage.Profile) {
                 Box(Modifier.size(InfoSize.CancelWidth, InfoSize.CancelHeight).clickable { importProfile.launch(arrayOf("*/*")) }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.TabImport, "Import", Modifier.size(24.dp), tint = if (c.light) Color.Black else k.ink)
+                    Icon(PcIcons.TabImport, tr("Import"), Modifier.size(24.dp), tint = if (c.light) Color.Black else k.ink)
                 }
             }
             Box(Modifier.size(InfoSize.CancelWidth, InfoSize.CancelHeight).clickable { close() }, contentAlignment = Alignment.Center) {
-                Icon(PcIcons.Cross, "Cancel", Modifier.size(20.dp), tint = if (c.light) Color.Black else k.ink)
+                Icon(PcIcons.Cross, tr("Cancel"), Modifier.size(20.dp), tint = if (c.light) Color.Black else k.ink)
             }
         }
         Box(Modifier.offset(doneX, safeTop)) {
-            RoundButton(PcIcons.Tick, "Done", size = InfoSize.DoneSize, fill = c.accent, tint = c.onAccent) {
+            RoundButton(PcIcons.Tick, tr("Done"), size = InfoSize.DoneSize, fill = c.accent, tint = c.onAccent) {
                 vm.keepCanvasInfo(name, author, newPhoto, signature.map { s -> s.flatMap { listOf(it.x, it.y) } }, profile.takeIf { it != session.profile() })
                 close()
             }
@@ -362,8 +367,8 @@ fun CanvasInfoPage(vm: PocketViewModel, session: CanvasSession) {
                     pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 }, signature)
                 InfoPage.Profile -> {
-                    InfoRows(k, listOf("Current color profile" to session.profile()), InfoSize.ProfileRow)
-                    Text("Available color profiles", Modifier.padding(start = InfoSize.TextInset, top = InfoSize.ListHeaderTop - InfoSize.RowsTop - InfoSize.ProfileRow, bottom = 10.dp), color = k.ink, fontSize = 17.sp)
+                    InfoRows(k, listOf(tr("Current color profile") to session.profile()), InfoSize.ProfileRow)
+                    Text(tr("Available color profiles"), Modifier.padding(start = InfoSize.TextInset, top = InfoSize.ListHeaderTop - InfoSize.RowsTop - InfoSize.ProfileRow, bottom = 10.dp), color = k.ink, fontSize = 17.sp)
                     val names = if (session.isCmyk()) io.github.artcraftandroid.procraft.core.cmykProfiles() else io.github.artcraftandroid.procraft.core.colorProfiles()
                     ProfileList(k, c, names, profile.takeIf { it != session.profile() }) { profile = it }
                 }
@@ -447,15 +452,15 @@ private fun AboutPage(
             contentAlignment = Alignment.Center,
         ) {
             if (photo != null) {
-                Image(photo, "Author photo", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                Image(photo, tr("Author photo"), Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             } else {
-                Icon(PcIcons.Person, "Import Author Photo", Modifier.size(52.dp), tint = k.photoGlyph)
+                Icon(PcIcons.Person, tr("Import Author Photo"), Modifier.size(52.dp), tint = k.photoGlyph)
             }
         }
         Row(Modifier.align(Alignment.TopCenter).offset(y = InfoSize.MadeByTop - top), verticalAlignment = Alignment.CenterVertically) {
-            Text("Made by ", color = k.ink, fontSize = 21.sp)
+            Text(tr("Made by") + " ", color = k.ink, fontSize = 21.sp)
             Box {
-                if (author.isEmpty()) Text("Name", color = k.placeholder, fontSize = 21.sp)
+                if (author.isEmpty()) Text(tr("Name"), color = k.placeholder, fontSize = 21.sp)
                 BasicTextField(
                     author,
                     onAuthor,
@@ -500,19 +505,19 @@ private fun AboutPage(
                 }
             }
             val lineStart = (maxWidth - signLine) / 2
-            Text("Sign here", Modifier.offset(x = lineStart + 2.dp, y = InfoSize.SignLineY + 6.dp), color = k.signInk, fontSize = 11.sp)
+            Text(tr("Sign here"), Modifier.offset(x = lineStart + 2.dp, y = InfoSize.SignLineY + 6.dp), color = k.signInk, fontSize = 11.sp)
             Box(
                 Modifier.offset(x = lineStart + signLine - 17.dp, y = InfoSize.SignLineY - 18.dp).size(15.dp).clip(CircleShape).background(k.ink).clickable { signature.clear() },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(PcIcons.Cross, "Clear the signature", Modifier.size(9.dp), tint = k.page)
+                Icon(PcIcons.Cross, tr("Clear the signature"), Modifier.size(9.dp), tint = k.page)
             }
         }
     }
     val modified = dir?.let { File(it, "artwork.json").lastModified() }?.takeIf { it > 0 }
     val created = createdMs.takeIf { it > 0 } ?: modified
-    DateRow(k, "Date created", created?.let(::dateText) ?: "—")
-    DateRow(k, "Date modified", (modified ?: created)?.let(::dateText) ?: "—")
+    DateRow(k, tr("Date created"), created?.let(::dateText) ?: "—")
+    DateRow(k, tr("Date modified"), (modified ?: created)?.let(::dateText) ?: "—")
 }
 
 /** A date's row: its name over it, no card. */

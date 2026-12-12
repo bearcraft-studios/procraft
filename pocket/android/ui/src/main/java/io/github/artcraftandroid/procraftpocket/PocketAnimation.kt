@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -110,7 +112,7 @@ fun assistBarFrame(width: Dp, height: Dp): CardFrame =
     CardFrame(AssistSize.BarInset, height - AssistSize.BarBottom - AssistSize.BarHeight, width - AssistSize.BarInset * 2, AssistSize.BarHeight)
 
 /** The playback kinds, as the Settings sheet lists them. */
-val PLAYBACKS = listOf(AnimationPlayback.LOOP to "Loop", AnimationPlayback.PING_PONG to "Ping-Pong", AnimationPlayback.ONE_SHOT to "One Shot")
+val PLAYBACKS by localized { listOf(AnimationPlayback.LOOP to tr("Loop"), AnimationPlayback.PING_PONG to tr("Ping-Pong"), AnimationPlayback.ONE_SHOT to tr("One Shot")) }
 
 /** The most onion skin frames, and the longest hold. */
 const val MAX_ONION = 12
@@ -123,8 +125,8 @@ fun fpsPlace(fps: Int): Float = ((fps - 1) / 59f).coerceIn(0f, 1f)
 
 /** Onion skin frames as read: None, a count, or Max. */
 fun onionText(frames: Int): String = when {
-    frames <= 0 -> "None"
-    frames >= MAX_ONION -> "Max"
+    frames <= 0 -> tr("None")
+    frames >= MAX_ONION -> tr("Max")
     else -> "$frames"
 }
 
@@ -132,7 +134,7 @@ fun onionText(frames: Int): String = when {
 fun onionOpacityText(v: Float): String = "${(v.coerceIn(0f, 1f) * 100f).roundToInt()} %"
 
 /** A hold as read: None, or the frames it is held for. */
-fun holdText(frames: Int): String = if (frames <= 0) "None" else "$frames"
+fun holdText(frames: Int): String = if (frames <= 0) tr("None") else "$frames"
 
 /**
  * The places along the strip, each a frame's (more than once while held), and the current one's
@@ -153,7 +155,7 @@ fun BoxWithConstraintsScope.AssistBar(vm: PocketViewModel) {
     val shape = SmoothCornerShape(AssistSize.BarCorner)
     Box(Modifier.offset(f.x, f.y).size(f.width, f.height).shadow(10.dp, shape).clip(shape).background(k.bar).pointerInput(Unit) { detectTapGestures { } }) {
         if (a.pages) {
-            Text("Page Assist", Modifier.offset(AssistSize.TitleX, AssistSize.PlayTop).height(AssistSize.Play).padding(top = 9.dp), color = k.barTitle, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+            Text(tr("Page Assist"), Modifier.offset(AssistSize.TitleX, AssistSize.PlayTop).height(AssistSize.Play).padding(top = 9.dp), color = k.barTitle, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
         } else {
             Box(
                 Modifier.offset(AssistSize.PlayX, AssistSize.PlayTop).size(AssistSize.Play).clip(CircleShape).background(k.barButton).clickable { vm.togglePlaying() },
@@ -161,12 +163,12 @@ fun BoxWithConstraintsScope.AssistBar(vm: PocketViewModel) {
             ) {
                 PlayGlyph(vm.playingPlace != null, k.barGlyph)
             }
-            AssistButton(PcIcons.More, "Settings", stretched(AssistSize.SettingsX, LocalWidthExtra.current), k) {
+            AssistButton(PcIcons.More, tr("Settings"), stretched(AssistSize.SettingsX, LocalWidthExtra.current), k) {
                 vm.frameOptionsOpen = false
                 vm.animationSettingsOpen = !vm.animationSettingsOpen
             }
         }
-        AssistButton(PcIcons.Add, if (a.pages) "New Page" else "Add Frame", stretched(AssistSize.AddX, LocalWidthExtra.current), k) { vm.addFrame() }
+        AssistButton(PcIcons.Add, if (a.pages) tr("New Page") else tr("Add Frame"), stretched(AssistSize.AddX, LocalWidthExtra.current), k) { vm.addFrame() }
         FrameStrip(vm, a.pages, f.width - AssistSize.StripInset * 2, k)
     }
     if (vm.animationSettingsOpen && !a.pages) {
@@ -257,7 +259,7 @@ private fun AnimationSettingsSheet(vm: PocketViewModel, a: AnimationSettings, ca
     val c = LocalPocketColors.current
     val k = settingsCardColors(card, full, c.light)
     val inset = if (full) OnionSize.FullInset else AssistSize.GroupInset
-    ToolCard(k, f, { tall -> if (tall) { onFull(true) } else if (full) { onFull(false) } else { vm.animationSettingsOpen = false } }, { SheetTitle("Settings", k) }) {
+    ToolCard(k, f, { tall -> if (tall) { onFull(true) } else if (full) { onFull(false) } else { vm.animationSettingsOpen = false } }, { SheetTitle(tr("Settings"), k) }) {
         Column(Modifier.offset(inset, AssistSize.GroupTop).width(f.width - inset * 2)) {
             Column(Modifier.fillMaxWidth().clip(SmoothCornerShape(GuideSize.RowsCorner)).background(k.guideGroup)) {
                 PLAYBACKS.forEachIndexed { i, (p, name) ->
@@ -275,23 +277,23 @@ private fun AnimationSettingsSheet(vm: PocketViewModel, a: AnimationSettings, ca
                 verticalArrangement = Arrangement.spacedBy(AssistSize.SliderGap),
             ) {
                 val fps = a.fps.toInt()
-                AssistSlider("Frames Per Second", "$fps", fpsPlace(fps), k) { t -> vm.changeAnimation { it.copy(fps = fpsAt(t).toUInt()) } }
+                AssistSlider(tr("Frames Per Second"), "$fps", fpsPlace(fps), k) { t -> vm.changeAnimation { it.copy(fps = fpsAt(t).toUInt()) } }
                 val onion = a.onionFrames.toInt()
-                AssistSlider("Onion skin frames", onionText(onion), onion / MAX_ONION.toFloat(), k) { t -> vm.changeAnimation { it.copy(onionFrames = (t * MAX_ONION).roundToInt().toUInt()) } }
-                AssistSlider("Onion skin opacity", onionOpacityText(a.onionOpacity), a.onionOpacity, k) { t -> vm.changeAnimation { it.copy(onionOpacity = t) } }
+                AssistSlider(tr("Onion skin frames"), onionText(onion), onion / MAX_ONION.toFloat(), k) { t -> vm.changeAnimation { it.copy(onionFrames = (t * MAX_ONION).roundToInt().toUInt()) } }
+                AssistSlider(tr("Onion skin opacity"), onionOpacityText(a.onionOpacity), a.onionOpacity, k) { t -> vm.changeAnimation { it.copy(onionOpacity = t) } }
             }
             Box(Modifier.height(AssistSize.GroupGap))
             // one group: Blend primary frame, then 2 under it (the sheet showing between) Onion skin
             // colors, opening its own sheet; rounded at the group's top and foot only
             val ends = GuideSize.RowsCorner
             Column(Modifier.fillMaxWidth().clip(SmoothCornerShape(topStart = ends, topEnd = ends)).background(k.guideGroup)) {
-                AssistSwitchRow("Blend primary frame", a.blendPrimary, k) { on -> vm.changeAnimation { it.copy(blendPrimary = on) } }
+                AssistSwitchRow(tr("Blend primary frame"), a.blendPrimary, k) { on -> vm.changeAnimation { it.copy(blendPrimary = on) } }
             }
             Box(Modifier.height(OnionSize.RowGap))
             Box(
                 Modifier.fillMaxWidth().height(OnionSize.Row).clip(SmoothCornerShape(bottomStart = ends, bottomEnd = ends)).background(k.guideGroup).clickable(onClick = onOnion),
             ) {
-                Text("Onion skin colors", Modifier.align(Alignment.CenterStart).padding(start = OnionSize.RowTextX), color = onionRowInk(k, c.light), fontSize = 17.sp, maxLines = 1)
+                Text(tr("Onion skin colors"), Modifier.align(Alignment.CenterStart).padding(start = OnionSize.RowTextX), color = onionRowInk(k, c.light), fontSize = 17.sp, maxLines = 1)
             }
         }
     }
@@ -420,7 +422,7 @@ private fun OnionColoursSheet(vm: PocketViewModel, a: AnimationSettings, f: Card
             },
             contentAlignment = Alignment.CenterStart,
         ) {
-            Text("Reset", color = if (c.light) Color(0xFF393939) else OnionDark.Reset, fontSize = 17.sp, maxLines = 1, softWrap = false)
+            Text(tr("Reset"), color = if (c.light) Color(0xFF393939) else OnionDark.Reset, fontSize = 17.sp, maxLines = 1, softWrap = false)
         }
         for ((i, rgb) in listOf(before, after).withIndex()) {
             val end = if (i == 0) o.FirstSwatchEnd else o.SecondSwatchEnd
@@ -450,27 +452,27 @@ private fun OnionColoursSheet(vm: PocketViewModel, a: AnimationSettings, f: Card
 @Composable
 private fun FrameOptionsSheet(vm: PocketViewModel, a: AnimationSettings, k: CardColors, f: CardFrame) {
     val c = LocalPocketColors.current
-    ToolCard(k, f, { if (!it) vm.frameOptionsOpen = false }, { SheetTitle("Frame options", k) }) {
+    ToolCard(k, f, { if (!it) vm.frameOptionsOpen = false }, { SheetTitle(tr("Frame options"), k) }) {
         Column(Modifier.offset(AssistSize.GroupInset, AssistSize.OptionsTop).width(f.width - AssistSize.GroupInset * 2)) {
             Column(Modifier.fillMaxWidth().clip(SmoothCornerShape(GuideSize.RowsCorner)).background(k.guideGroup)) {
                 val hold = vm.frameHold()
-                AssistSlider("Hold duration", holdText(hold), hold / MAX_HOLD.toFloat(), k, onEnd = { vm.endFrameHold() }) { t -> vm.changeFrameHold((t * MAX_HOLD).roundToInt()) }
+                AssistSlider(tr("Hold duration"), holdText(hold), hold / MAX_HOLD.toFloat(), k, onEnd = { vm.endFrameHold() }) { t -> vm.changeFrameHold((t * MAX_HOLD).roundToInt()) }
             }
             Box(Modifier.height(AssistSize.GroupGap))
             Column(Modifier.fillMaxWidth().clip(SmoothCornerShape(GuideSize.RowsCorner)).background(k.guideGroup)) {
                 Box(Modifier.fillMaxWidth().height(AssistSize.SwitchRow).clickable { vm.duplicateFrame() }) {
-                    Text("Duplicate", Modifier.align(Alignment.CenterStart).padding(start = GuideSize.LabelX), color = k.ink, fontSize = 17.sp)
+                    Text(tr("Duplicate"), Modifier.align(Alignment.CenterStart).padding(start = GuideSize.LabelX), color = k.ink, fontSize = 17.sp)
                 }
                 Box(Modifier.fillMaxWidth().height(GuideSize.Line).background(k.line))
                 Box(Modifier.fillMaxWidth().height(AssistSize.SwitchRow).clickable { vm.deleteFrame() }) {
-                    Text("Delete", Modifier.align(Alignment.CenterStart).padding(start = GuideSize.LabelX), color = c.danger, fontSize = 17.sp)
+                    Text(tr("Delete"), Modifier.align(Alignment.CenterStart).padding(start = GuideSize.LabelX), color = c.danger, fontSize = 17.sp)
                 }
             }
             Box(Modifier.height(AssistSize.GroupGap))
             Column(Modifier.fillMaxWidth().clip(SmoothCornerShape(GuideSize.RowsCorner)).background(k.guideGroup)) {
-                AssistSwitchRow("Foreground", a.foreground, k) { on -> vm.changeAnimation { it.copy(foreground = on) } }
+                AssistSwitchRow(tr("Foreground"), a.foreground, k) { on -> vm.changeAnimation { it.copy(foreground = on) } }
                 Box(Modifier.fillMaxWidth().height(GuideSize.Line).background(k.line))
-                AssistSwitchRow("Background", a.background, k) { on -> vm.changeAnimation { it.copy(background = on) } }
+                AssistSwitchRow(tr("Background"), a.background, k) { on -> vm.changeAnimation { it.copy(background = on) } }
             }
         }
     }

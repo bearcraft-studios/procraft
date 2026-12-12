@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -46,8 +47,8 @@ fun failuresToTell(saveFailure: String?, failure: String?, saves: SaveFailures):
     listOfNotNull(saveFailure?.let { saves.after(it) }, failure)
 
 /** The tablet's choices when an artwork being left couldn't be saved. */
-const val STAY = "Stay"
-const val LEAVE_WITHOUT_SAVING = "Leave Without Saving"
+val STAY get() = tr("Stay")
+val LEAVE_WITHOUT_SAVING get() = tr("Leave Without Saving")
 
 /**
  * What leaving the canvas does once its save to leave came to an outcome (the core's rule, as

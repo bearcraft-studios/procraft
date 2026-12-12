@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -341,14 +342,14 @@ private fun SideBar(vm: PocketViewModel, spots: List<Pair<Dp, Dp>>) {
     if (spots.isEmpty()) return
     val (size, pressure) = remember(vm.revision) { vm.sliders() }
     var dragging by remember { mutableStateOf<Int?>(null) }
-    SideSlider(size, dragging == 0, Modifier.offset(spots[0].first, spots[0].second), "Brush Size Slider", { dragging = if (it) 0 else null }) { vm.setSize(it) }
+    SideSlider(size, dragging == 0, Modifier.offset(spots[0].first, spots[0].second), tr("Brush Size Slider"), { dragging = if (it) 0 else null }) { vm.setSize(it) }
     spots.getOrNull(1)?.let { (x, y) ->
-        SideSlider(pressure, dragging == 1, Modifier.offset(x, y), "Brush Pressure Slider", { dragging = if (it) 1 else null }) { vm.setPressure(it) }
+        SideSlider(pressure, dragging == 1, Modifier.offset(x, y), tr("Brush Pressure Slider"), { dragging = if (it) 1 else null }) { vm.setPressure(it) }
     }
     val which = dragging ?: return
     val spot = spots.getOrNull(which) ?: return
     val (cx, cy) = sliderCardSpot(spot, which, vm.rightHanded)
-    val title = if (which == 0) "Size" to sizePercent(size) else "Pressure" to pressurePercent(pressure)
+    val title = if (which == 0) tr("Size") to sizePercent(size) else tr("Pressure") to pressurePercent(pressure)
     SliderCard(title, remember(vm.revision) { vm.tipOnScreen() }, Modifier.offset(cx, cy))
 }
 

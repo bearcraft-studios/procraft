@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.message
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,12 +38,15 @@ import io.github.artcraftandroid.procraft.ui.PcIcons
 import java.util.Locale
 
 /** Actions › Prefs › Delays & Timers: each setting's range and how its value reads. */
-enum class DelayRow(val label: String, val min: Float, val max: Float, val seconds: Boolean) {
-    RapidUndo("Rapid Undo Delay", 0.1f, 1.5f, true),
-    Eyedropper("Eyedropper Delay", 0.1f, 1.5f, true),
-    QuickShape("QuickShape Delay", 0.1f, 1.5f, true),
-    AutoHide("Auto-hide Interface", 0.5f, 4f, true),
-    MaskVisibility("Selection mask visibility", 0.1f, 1f, false),
+enum class DelayRow(private val source: String, val min: Float, val max: Float, val seconds: Boolean) {
+    RapidUndo(message("Rapid Undo Delay"), 0.1f, 1.5f, true),
+    Eyedropper(message("Eyedropper Delay"), 0.1f, 1.5f, true),
+    QuickShape(message("QuickShape Delay"), 0.1f, 1.5f, true),
+    AutoHide(message("Auto-hide Interface"), 0.5f, 4f, true),
+    MaskVisibility(message("Selection mask visibility"), 0.1f, 1f, false),
+    ;
+
+    val label get() = tr(source)
 }
 
 /** The delays and timers as set (seconds, or a fraction for the mask), first as the phone ships them. */
@@ -141,7 +146,7 @@ fun BrushScalingMenu(vm: PocketViewModel) {
     val s = PocketSize
     BoxWithConstraints(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { vm.brushScalingOpen = false } }) {
         CheckMenu(
-            listOf("Relative to canvas", "Relative to screen"),
+            listOf(tr("Relative to canvas"), tr("Relative to screen")),
             if (vm.brushOnScreen) 1 else 0,
             Modifier.offset(maxWidth - s.MenuRight - s.MenuWidth, s.BrushScalingMenuTop),
         ) {

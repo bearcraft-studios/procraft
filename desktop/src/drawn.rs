@@ -59,7 +59,15 @@ impl Drawn {
             let title_at = pos2(rect.left() + 24.0, rect.top() + 22.5);
             text(&painter, title_at, Align2::LEFT_TOP, &drawn.title, 22.0, Weight::Bold, argb(PANEL_TITLE));
             let done_at = pos2(rect.right() - 24.0, rect.top() + 33.0);
-            let tapped = text(&painter, done_at, Align2::RIGHT_CENTER, "Done", 17.0, Weight::Regular, argb(pc::ACCENT));
+            let tapped = text(
+                &painter,
+                done_at,
+                Align2::RIGHT_CENTER,
+                procraft_core::tr("Done"),
+                17.0,
+                Weight::Regular,
+                argb(pc::ACCENT),
+            );
             if ui.interact(tapped.expand(8.0), ui.scope_id().with("drawn panel done"), Sense::click()).clicked() {
                 done = true;
             }
@@ -226,13 +234,21 @@ pub fn web_card(
         let title_at = pos2(rect.left() + 24.0, rect.top() + 22.5);
         text(&painter, title_at, Align2::LEFT_TOP, &web.title, 22.0, Weight::Bold, argb(PANEL_TITLE));
         let done_at = pos2(rect.right() - 24.0, rect.top() + 33.0);
-        let tapped = text(&painter, done_at, Align2::RIGHT_CENTER, "Done", 17.0, Weight::Regular, argb(pc::ACCENT));
+        let tapped = text(
+            &painter,
+            done_at,
+            Align2::RIGHT_CENTER,
+            procraft_core::tr("Done"),
+            17.0,
+            Weight::Regular,
+            argb(pc::ACCENT),
+        );
         if ui.interact(tapped.expand(8.0), ui.scope_id().with("web panel done"), Sense::click()).clicked() {
             done = true;
         }
         if !viewed {
             let said_at = pos2(rect.left() + 24.0, rect.top() + BAR + 22.0);
-            let said = "This panel needs a web view";
+            let said = procraft_core::tr("This panel needs a web view");
             text(&painter, said_at, Align2::LEFT_CENTER, said, 17.0, Weight::Regular, argb(PANEL_TITLE));
         }
     });

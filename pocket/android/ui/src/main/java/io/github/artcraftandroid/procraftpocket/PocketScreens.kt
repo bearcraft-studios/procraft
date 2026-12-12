@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import io.github.artcraftandroid.procraft.core.GalleryArtwork
 import io.github.artcraftandroid.procraft.core.GalleryEntry
 import java.io.File
@@ -49,7 +50,7 @@ fun galleryItems(entries: List<GalleryEntry>): List<GalleryItem> = entries.map {
 private fun item(a: GalleryArtwork) = GalleryItem(a.dir, a.name, a.width.toInt(), a.height.toInt(), a.modifiedMs)
 
 /** A stack's line under its name, as the phone writes it: "2 artworks". */
-fun stackCount(n: Int): String = if (n == 1) "1 artwork" else "$n artworks"
+fun stackCount(n: Int): String = if (n == 1) "1 artwork" else tr("{0} artworks", n)
 
 /** The artworks [dirs] picked among [items] stand for: a stack's are its artworks, in its order. */
 fun artworksOf(items: List<GalleryItem>, dirs: Collection<String>): List<GalleryItem> =

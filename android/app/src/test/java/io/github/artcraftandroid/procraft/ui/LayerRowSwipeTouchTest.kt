@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -33,7 +34,7 @@ import org.robolectric.annotation.Config
  * that slides the layer (left to its buttons, right to pick it) and leaves the list where it was. The rows 69 high.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], application = Application::class)
 class LayerRowSwipeTouchTest {
     private val compose = createAndroidComposeRule<ComponentActivity>()
 

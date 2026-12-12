@@ -617,7 +617,7 @@ impl PluginCanvas {
 
     /// Why it stopped, in words for its card, or none while it runs.
     pub fn problem(&self) -> Option<String> {
-        self.stop().map(|stop| stop.text().to_owned())
+        self.stop().map(|stop| crate::plugin_run::stop_message(stop).to_owned())
     }
 }
 

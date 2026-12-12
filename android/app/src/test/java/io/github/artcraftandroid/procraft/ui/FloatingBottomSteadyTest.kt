@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,7 +41,7 @@ import kotlin.math.roundToInt
  * back and forth every frame, without end, at any density but whole ones at whole-dp places.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], application = Application::class)
 class FloatingBottomSteadyTest {
     private val compose = createAndroidComposeRule<ComponentActivity>()
 

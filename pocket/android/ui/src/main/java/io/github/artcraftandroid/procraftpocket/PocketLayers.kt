@@ -1,5 +1,8 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.message
+import io.github.artcraftandroid.procraft.tr
 import android.content.Context
 import android.os.SystemClock
 import androidx.compose.animation.core.animateDpAsState
@@ -73,22 +76,22 @@ import kotlinx.coroutines.withContext
 
 /** A layer's options, in the phone's order: what each does, by the core. */
 val LAYER_OPTIONS: List<Pair<String, (CanvasSession, LayerInfo) -> Unit>> = listOf(
-    "Rename" to { _, _ -> },
-    "Select" to { s, l -> s.selectLayerContents(l.id) },
-    "Copy" to { s, _ -> s.copyLayer() },
-    "Fill Layer" to { s, l -> s.fillLayer(l.id) },
-    "Clear" to { s, _ -> s.clearLayer() },
-    "Alpha Lock" to { s, l -> s.setLayerAlphaLock(l.id, !l.alphaLock) },
-    "Mask" to { s, l -> s.addMask(l.id) },
-    "Clipping Mask" to { s, l -> s.setLayerClipped(l.id, !l.clipped) },
-    "Invert" to { s, l -> s.invertLayer(l.id) },
-    "Reference" to { s, l -> s.setLayerReference(l.id, !l.reference) },
-    "Merge Down" to { s, l -> s.mergeDown(l.id) },
-    "Combine Down" to { s, l -> s.combineDown(l.id) },
+    message("Rename") to { _, _ -> },
+    message("Select") to { s, l -> s.selectLayerContents(l.id) },
+    message("Copy") to { s, _ -> s.copyLayer() },
+    message("Fill Layer") to { s, l -> s.fillLayer(l.id) },
+    message("Clear") to { s, _ -> s.clearLayer() },
+    message("Alpha Lock") to { s, l -> s.setLayerAlphaLock(l.id, !l.alphaLock) },
+    message("Mask") to { s, l -> s.addMask(l.id) },
+    message("Clipping Mask") to { s, l -> s.setLayerClipped(l.id, !l.clipped) },
+    message("Invert") to { s, l -> s.invertLayer(l.id) },
+    message("Reference") to { s, l -> s.setLayerReference(l.id, !l.reference) },
+    message("Merge Down") to { s, l -> s.mergeDown(l.id) },
+    message("Combine Down") to { s, l -> s.combineDown(l.id) },
 )
 
 /** A text layer's options, in the phone's order (Edit Text and Rasterize are the app's to do). */
-val TEXT_LAYER_OPTIONS = listOf("Rename", "Select", "Copy", "Mask", "Clipping Mask", "Edit Text", "Rasterize", "Reference", "Merge Down", "Combine Down")
+val TEXT_LAYER_OPTIONS = listOf(message("Rename"), message("Select"), message("Copy"), message("Mask"), message("Clipping Mask"), message("Edit Text"), message("Rasterize"), message("Reference"), message("Merge Down"), message("Combine Down"))
 
 /** A blend mode's letter on a layer's row (Normal shows N). */
 fun blendLetter(name: String): String = name.firstOrNull()?.uppercase() ?: "N"
@@ -167,13 +170,13 @@ fun <T> layerLines(items: List<T>, id: (T) -> ULong, parent: (T) -> ULong?, coll
 /** Layer Actions (…): one layer chosen, or several (picked through Select All). */
 fun layerActionNames(several: Boolean): List<List<String>> =
     if (several) {
-        listOf(listOf("Deselect All"), listOf("Group", "Merge"), listOf("Share", "Duplicate"), listOf("Delete"))
+        listOf(listOf(tr("Deselect All")), listOf(tr("Group"), tr("Merge")), listOf(tr("Share"), tr("Duplicate")), listOf(tr("Delete")))
     } else {
-        listOf(listOf("Select All"), listOf("Share", "Duplicate"), listOf("Delete"))
+        listOf(listOf(tr("Select All")), listOf(tr("Share"), tr("Duplicate")), listOf(tr("Delete")))
     }
 
 /** A selected group's menu. */
-val GROUP_OPTIONS = listOf("Rename", "Ungroup", "Flatten")
+val GROUP_OPTIONS by localized { listOf(tr("Rename"), tr("Ungroup"), tr("Flatten")) }
 
 /** The swiped row's buttons' colours: light as measured (grey, red); dark from the panel's own. */
 private data class SwipeColors(val grey: Color, val label: Color, val red: Color, val picked: Color, val bar: Color)
@@ -227,14 +230,14 @@ fun LayersSheet(vm: PocketViewModel, session: CanvasSession) {
     val hover = remember { Hover() }
     fun changed() = vm.changed()
     PocketSheet(detent, { detent = it }, { vm.open(null) }, fill = c.layersSheet) {
-        SheetHeader("Layers", onTitle = { blend = null }, titleX = PocketSize.SheetTitleInset) {
+        SheetHeader(tr("Layers"), onTitle = { blend = null }, titleX = PocketSize.SheetTitleInset) {
             Box(Modifier.anchored(actionsAt, density)) {
-                RoundButton(PcIcons.More, "Layer Actions", fill = if (several) c.accent else null, tint = if (several) c.onAccent else null) {
+                RoundButton(PcIcons.More, tr("Layer Actions"), fill = if (several) c.accent else null, tint = if (several) c.onAccent else null) {
                     val at = actionsAt.at ?: return@RoundButton
                     vm.menu = glassMenu(layerActions(vm, session, several, context), at, screenHeight)
                 }
             }
-            RoundButton(PcIcons.Add, "Add a Layer") { session.addLayer(); changed() }
+            RoundButton(PcIcons.Add, tr("Add a Layer")) { session.addLayer(); changed() }
         }
         val b = blend?.let { id -> layers.firstOrNull { it.id == id } }
         Column(Modifier.verticalScroll(rememberScrollState(), enabled = dragging == null).padding(start = PocketSize.LayerRowsX - PocketSize.SheetInset, end = 20.dp)) {
@@ -245,7 +248,7 @@ fun LayersSheet(vm: PocketViewModel, session: CanvasSession) {
                     val box = rowsAt.getOrPut(l.id) { AnchorBox() }
                     val group = l.kind == LayerType.GROUP
                     LayerLine(
-                        session, l, depth, rev, modes.firstOrNull { it.id == l.blend }?.name ?: "Normal",
+                        session, l, depth, rev, modes.firstOrNull { it.id == l.blend }?.name ?: tr("Normal"),
                         open = swiped == l.id, renaming = renaming == l.id,
                         lift = if (dragging == l.id) dragged else null,
                         children = if (group && l.collapsed) layers.filter { it.parent == l.id } else emptyList(),
@@ -296,14 +299,14 @@ fun LayersSheet(vm: PocketViewModel, session: CanvasSession) {
                                     val (x, y) = plainMenuOrigin(LayerListSize.RowsX, a.centreY, names.size, screenHeight, safeTop)
                                     val items = if (group) {
                                         listOf(
-                                            MenuItem("Rename") { renaming = l.id },
-                                            MenuItem("Ungroup") { session.ungroup(l.id); changed() },
-                                            MenuItem("Flatten") { session.flattenGroup(l.id); changed() },
+                                            MenuItem(tr("Rename")) { renaming = l.id },
+                                            MenuItem(tr("Ungroup")) { session.ungroup(l.id); changed() },
+                                            MenuItem(tr("Flatten")) { session.flattenGroup(l.id); changed() },
                                         )
                                     } else if (l.text) {
                                         val acts = LAYER_OPTIONS.toMap()
                                         TEXT_LAYER_OPTIONS.map { name ->
-                                            MenuItem(name) {
+                                            MenuItem(tr(name)) {
                                                 when (name) {
                                                     "Rename" -> renaming = l.id
                                                     "Edit Text" -> vm.editText(l)
@@ -320,7 +323,7 @@ fun LayersSheet(vm: PocketViewModel, session: CanvasSession) {
                                         }
                                     } else {
                                         LAYER_OPTIONS.map { (name, act) ->
-                                            MenuItem(name) { if (name == "Rename") renaming = l.id else { act(session, l); changed() } }
+                                            MenuItem(tr(name)) { if (name == "Rename") renaming = l.id else { act(session, l); changed() } }
                                         }
                                     }
                                     vm.menu = MenuShown(listOf(items), x, y, plain = true)
@@ -380,16 +383,16 @@ private fun layerActions(vm: PocketViewModel, session: CanvasSession, several: B
     val current = session.layers().firstOrNull { it.current }
     fun done() = vm.changed()
     val acts = mapOf(
-        "Select All" to MenuItem("Select All", PcIcons.MenuSelectAll) { session.pickAllLayers(); done() },
-        "Deselect All" to MenuItem("Deselect All", PcIcons.MenuSelectAll) { current?.let { session.selectLayer(it.id) }; done() },
-        "Group" to MenuItem("Group", PcIcons.MenuGroup) { session.groupPicked(); done() },
-        "Merge" to MenuItem("Merge", PcIcons.MenuMerge) { session.mergePicked(); done() },
-        "Share" to MenuItem("Share", PcIcons.MenuShare) { shareLayers(vm, session, context) },
-        "Duplicate" to MenuItem("Duplicate", PcIcons.MenuDuplicate) {
+        tr("Select All") to MenuItem(tr("Select All"), PcIcons.MenuSelectAll) { session.pickAllLayers(); done() },
+        tr("Deselect All") to MenuItem(tr("Deselect All"), PcIcons.MenuSelectAll) { current?.let { session.selectLayer(it.id) }; done() },
+        tr("Group") to MenuItem(tr("Group"), PcIcons.MenuGroup) { session.groupPicked(); done() },
+        tr("Merge") to MenuItem(tr("Merge"), PcIcons.MenuMerge) { session.mergePicked(); done() },
+        tr("Share") to MenuItem(tr("Share"), PcIcons.MenuShare) { shareLayers(vm, session, context) },
+        tr("Duplicate") to MenuItem(tr("Duplicate"), PcIcons.MenuDuplicate) {
             if (several) session.duplicatePicked() else current?.let { session.duplicateLayer(it.id) }
             done()
         },
-        "Delete" to MenuItem("Delete", PcIcons.MenuTrash, danger = true) {
+        tr("Delete") to MenuItem(tr("Delete"), PcIcons.MenuTrash, danger = true) {
             if (several) session.deletePicked() else current?.let { session.deleteLayer(it.id) }
             done()
         },
@@ -403,7 +406,7 @@ private fun shareLayers(vm: PocketViewModel, session: CanvasSession, context: Co
         val files = withContext(Dispatchers.IO) {
             runCatching { session.exportChosenPngs(freshShareFolder(context, "layers").path).map(::File) }.getOrNull()
         }
-        if (files.isNullOrEmpty()) vm.say("Share", "the layers couldn't be written") else shareFiles(context, files)
+        if (files.isNullOrEmpty()) vm.say(tr("Share"), tr("the layers couldn't be written")) else shareFiles(context, files)
     }
 }
 
@@ -411,7 +414,7 @@ private fun shareLayers(vm: PocketViewModel, session: CanvasSession, context: Co
 @Composable
 private fun BlendList(session: CanvasSession, l: LayerInfo, modes: List<io.github.artcraftandroid.procraft.core.BlendModeInfo>, changed: () -> Unit) {
     val c = LocalPocketColors.current
-    SliderRow("Opacity", l.opacity, percentText(l.opacity), Dp.Unspecified) { session.setLayerOpacity(l.id, it, true); changed() }
+    SliderRow(tr("Opacity"), l.opacity, percentText(l.opacity), Dp.Unspecified) { session.setLayerOpacity(l.id, it, true); changed() }
     for (m in modes) {
         val on = m.id == l.blend
         Row(
@@ -464,7 +467,7 @@ private fun LayerLine(
     ) {
         if (open || shift != 0.dp) {
             for ((i, x) in swipeButtonsX().withIndex()) {
-                val label = listOf(if (l.locked) "Unlock" else "Lock", "Duplicate", "Delete")[i]
+                val label = listOf(if (l.locked) tr("Unlock") else tr("Lock"), tr("Duplicate"), tr("Delete"))[i]
                 Box(
                     Modifier.offset(x = x).size(s.SwipeButton, tall).clip(SmoothCornerShape(s.SwipeCorner)).background(if (i == 2) k.red else k.grey)
                         .clickable { onSwipe(i) },
@@ -495,7 +498,7 @@ private fun LayerLine(
                 contentAlignment = Alignment.Center,
             ) {
                 if (group) {
-                    Icon(if (l.collapsed) PcIcons.ChevronRight else PcIcons.ChevronDown, if (l.collapsed) "Open group" else "Close group", Modifier.size(20.dp), tint = ink)
+                    Icon(if (l.collapsed) PcIcons.ChevronRight else PcIcons.ChevronDown, if (l.collapsed) tr("Open group") else tr("Close group"), Modifier.size(20.dp), tint = ink)
                 } else {
                     Text(blendLetter(blend), color = ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 }
@@ -528,7 +531,7 @@ private fun Miniature(children: List<LayerInfo>, modifier: Modifier) {
                 Box(Modifier.size(s.MiniThumbWidth, s.MiniThumbHeight).clip(SmoothCornerShape(2.dp)).background(c.thumb))
                 Spacer(Modifier.width(6.dp))
                 Text(child.name, Modifier.width(32.dp), color = c.rowText, fontSize = 6.sp, maxLines = 1)
-                Text("N", color = c.rowText, fontSize = 5.sp, fontWeight = FontWeight.Bold)
+                Text("N", color = c.rowText, fontSize = 5.sp, fontWeight = FontWeight.Bold) // i18n: literal
                 Spacer(Modifier.width(4.dp))
                 Box(Modifier.size(6.dp).clip(SmoothCornerShape(1.5.dp)).background(if (child.visible) c.rowText else Color.Transparent).border(0.5.dp, c.rowText, SmoothCornerShape(1.5.dp)))
             }
@@ -568,7 +571,7 @@ private fun BackgroundRow(session: CanvasSession, rev: Int, changed: () -> Unit)
     ) {
         Box(Modifier.padding(start = 8.dp).size(PocketSize.LayerThumbWidth - 8.dp, 34.dp).clip(SmoothCornerShape(8.dp)).background(Color(bg.r, bg.g, bg.b)))
         Spacer(Modifier.width(12.dp))
-        Text("Background color", Modifier.weight(1f), color = c.rowText, fontSize = 17.sp)
+        Text(tr("Background color"), Modifier.weight(1f), color = c.rowText, fontSize = 17.sp)
         CheckBox(bg.visible, c.rowText) { session.setBackgroundVisible(!bg.visible); changed() }
     }
 }

@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -164,7 +165,7 @@ private fun Grab(k: CardColors, width: Dp, height: Dp, barWidth: Dp, barHeight: 
 @Composable
 fun CardButton(k: CardColors, done: Boolean, side: Dp, fill: Color, onClick: () -> Unit) {
     Box(Modifier.size(side).clip(CircleShape).background(if (done) k.done else fill).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
-        Icon(if (done) PcIcons.Tick else PcIcons.Cross, if (done) "Done" else "Cancel", Modifier.size(side * 0.55f), tint = if (done) Color.White else k.cross)
+        Icon(if (done) PcIcons.Tick else PcIcons.Cross, if (done) tr("Done") else tr("Cancel"), Modifier.size(side * 0.55f), tint = if (done) Color.White else k.cross)
     }
 }
 

@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.tr
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -56,7 +58,7 @@ object BrushSwipe {
 }
 
 /** The swiped row's buttons, left to right. */
-val BRUSH_SWIPE_ACTIONS = listOf("Share", "Duplicate", "Delete")
+val BRUSH_SWIPE_ACTIONS by localized { listOf(tr("Share"), tr("Duplicate"), tr("Delete")) }
 
 /** Each of the three buttons' width on a row [width] across. */
 fun brushSwipeButtonWidth(width: Dp): Dp = (width - BrushSwipe.Gap * 2 - BrushSwipe.RightShort) / 3
@@ -69,14 +71,14 @@ fun brushSwipeButtonsX(width: Dp): List<Dp> = List(3) { (brushSwipeButtonWidth(w
 
 /** A brush called [name] as the file it is shared in: its letters and digits, spaces, _ and - (anything else _). */
 fun brushShareName(name: String): String =
-    name.map { if (it.isLetterOrDigit() || it in " _-") it else '_' }.joinToString("").trim().ifEmpty { "Brush" } + ".brush"
+    name.map { if (it.isLetterOrDigit() || it in " _-") it else '_' }.joinToString("").trim().ifEmpty { tr("Brush") } + ".brush"
 
 /** The library in use, called [name], as the file it is shared in. */
 fun libraryShareName(name: String): String =
-    name.map { if (it.isLetterOrDigit() || it in " _-") it else '_' }.joinToString("").trim().ifEmpty { "Brush Library" } + ".brushlibrary"
+    name.map { if (it.isLetterOrDigit() || it in " _-") it else '_' }.joinToString("").trim().ifEmpty { tr("Brush Library") } + ".brushlibrary"
 
 /** The alert before a brush goes: its own words, Cancel and Delete. */
-fun deleteBrushAlert(onDelete: () -> Unit) = deleteAlert("Delete this brush?", "It goes from this set. You can't undo this.", onDelete)
+fun deleteBrushAlert(onDelete: () -> Unit) = deleteAlert(tr("Delete this brush?"), tr("It goes from this set. You can't undo this."), onDelete)
 
 /** A swiped row's three buttons, [width] × [tall], [onAct] with the one tapped (0 Share, 1 Duplicate, 2 Delete). */
 @Composable
@@ -118,8 +120,8 @@ suspend fun shareBrush(context: Context, session: CanvasSession, set: UInt, inde
  * Share library, a gap, then Show all libraries (the half sheet's cards).
  */
 fun libraryMenu(showAll: () -> Unit, rename: () -> Unit, share: () -> Unit): List<List<MenuItem>> = listOf(
-    listOf(MenuItem("Rename library", PcIcons.MenuRename, act = rename), MenuItem("Share library", PcIcons.MenuShare, act = share)),
-    listOf(MenuItem("Show all libraries", PcIcons.MenuLibraries, act = showAll)),
+    listOf(MenuItem(tr("Rename library"), PcIcons.MenuRename, act = rename), MenuItem(tr("Share library"), PcIcons.MenuShare, act = share)),
+    listOf(MenuItem(tr("Show all libraries"), PcIcons.MenuLibraries, act = showAll)),
 )
 
 /** A row dragged [dx] across let go: open (left past [opens]), closed (right past it), or as it was (null). */

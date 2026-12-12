@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.message
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,7 +33,11 @@ import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.ui.PcIcons
 
 /** The Copy & Paste panel's buttons, row by row, as the phone lays them out. */
-enum class CopyPasteButton(val label: String) { Cut("Cut"), Copy("Copy"), Paste("Paste"), CopyAll("Copy All"), Duplicate("Duplicate"), CutAndPaste("Cut & Paste") }
+enum class CopyPasteButton(private val source: String) {
+    Cut(message("Cut")), Copy(message("Copy")), Paste(message("Paste")), CopyAll(message("Copy All")), Duplicate(message("Duplicate")), CutAndPaste(message("Cut & Paste"));
+
+    val label get() = tr(source)
+}
 
 /** Where a Copy & Paste button's centre sits from the panel's top left: three columns, two rows. */
 fun copyPasteSpot(b: CopyPasteButton): Pair<Dp, Dp> {
@@ -56,7 +62,7 @@ fun CopyPastePanel(vm: PocketViewModel) {
             Modifier.offset((maxWidth - s.CopyPasteWidth) / 2, (maxHeight - s.CopyPasteHeight) / 2).size(s.CopyPasteWidth, s.CopyPasteHeight)
                 .shadow(16.dp, shape).clip(shape).background(c.popup).pointerInput(Unit) { detectTapGestures { } },
         ) {
-            Text("Copy & Paste", Modifier.offset(s.CopyPasteTitleX, s.CopyPasteTitleY), color = c.title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking)
+            Text(tr("Copy & Paste"), Modifier.offset(s.CopyPasteTitleX, s.CopyPasteTitleY), color = c.title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking)
             for (b in CopyPasteButton.entries) {
                 val enabled = b != CopyPasteButton.Paste || vm.clipboard != null
                 val (x, y) = copyPasteSpot(b)

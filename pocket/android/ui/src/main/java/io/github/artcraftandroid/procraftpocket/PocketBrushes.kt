@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -107,7 +109,7 @@ fun BrushLibrarySheet(vm: PocketViewModel, session: CanvasSession) {
     PocketSheet(detent, { detent = it }, { vm.open(null) }) {
         if (detent == Detent.Half) {
             val libraries = remember(rev) { session.brushLibraries() }
-            SheetHeader("Brush Libraries", titleX = PocketSize.LibrariesTitleX) { RoundButton(PcIcons.Add, "Add") { session.newBrushLibrary(); vm.changed() } }
+            SheetHeader(tr("Brush Libraries"), titleX = PocketSize.LibrariesTitleX) { RoundButton(PcIcons.Add, tr("Add")) { session.newBrushLibrary(); vm.changed() } }
             val inUse = remember(rev) { session.currentBrush() }
             Row(
                 Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = LibraryCardSize.Inset),
@@ -338,7 +340,7 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, s
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
     val moreAt = remember { AnchorBox() }
     val inUse = libraries.indexOfFirst { it.current }
-    val libraryName = libraries.getOrNull(inUse)?.name ?: "Brushes"
+    val libraryName = libraries.getOrNull(inUse)?.name ?: tr("Brushes")
     if (renaming) {
         LibraryNameField(libraryName) { name ->
             renaming = false
@@ -350,7 +352,7 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, s
     } else {
         SheetHeader(libraryName, titleX = PocketSize.LibraryTitleX) {
             Box(Modifier.anchored(moreAt, density)) {
-                RoundButton(PcIcons.More, "More", size = 44.dp) {
+                RoundButton(PcIcons.More, tr("More"), size = 44.dp) {
                     val at = moreAt.at ?: return@RoundButton
                     vm.menu = glassMenu(
                         libraryMenu(
@@ -362,7 +364,7 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, s
                     )
                 }
             }
-            RoundButton(PcIcons.Add, "Add", size = 44.dp) { session.newBrush(shown.toUInt()); vm.changed() }
+            RoundButton(PcIcons.Add, tr("Add"), size = 44.dp) { session.newBrush(shown.toUInt()); vm.changed() }
         }
     }
     Row(
@@ -374,7 +376,7 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, s
         Magnifier(b.Glyph, if (c.light) b.GlyphLight else c.secondaryText)
         Spacer(Modifier.width(b.WordX - b.GlyphX - b.Glyph))
         Box(Modifier.weight(1f).padding(end = 12.dp), contentAlignment = Alignment.CenterStart) {
-            if (query.isEmpty()) Text("Search", color = if (c.light) b.WordLight else c.secondaryText, fontSize = 17.sp, maxLines = 1)
+            if (query.isEmpty()) Text(tr("Search"), color = if (c.light) b.WordLight else c.secondaryText, fontSize = 17.sp, maxLines = 1)
             BasicTextField(
                 query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
                 textStyle = TextStyle(color = c.title, fontSize = 17.sp), cursorBrush = SolidColor(c.accent),
@@ -416,7 +418,7 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, s
                     onAct = { i ->
                         swiped = null
                         when (i) {
-                            0 -> scope.launch { if (!shareBrush(context, session, b.set, b.index, b.name)) vm.say(b.name, "couldn't be shared") }
+                            0 -> scope.launch { if (!shareBrush(context, session, b.set, b.index, b.name)) vm.say(b.name, tr("couldn't be shared")) }
                             1 -> {
                                 session.duplicateBrush(b.set, b.index)
                                 vm.changed()
@@ -689,18 +691,18 @@ fun studioText(v: Float, shown: Shown): String {
     val belowTop = "${(v * 100f).roundToInt().coerceAtMost(99)}%"
     return when (shown) {
         Shown.Percent -> percentText(v)
-        Shown.Both -> if (v >= 1f) "Max" else belowTop
-        Shown.Follow -> if (v >= 1f) "Follow stroke" else belowTop
-        Shown.Grade -> if (v >= 1f) "Smooth" else belowTop
+        Shown.Both -> if (v >= 1f) tr("Max") else belowTop
+        Shown.Follow -> if (v >= 1f) tr("Follow stroke") else belowTop
+        Shown.Grade -> if (v >= 1f) tr("Smooth") else belowTop
         Shown.Count -> "${1 + (v * 15f).roundToInt()}"
-        Shown.Tip -> if (v <= 0f) "Sharp" else if (v >= 1f) "Blunt" else between
-        Shown.Movement -> if (v <= 0f) "Stamp" else if (v >= 1f) "Rolling" else between
-        Shown.Zoom -> if (v <= 0f) "Follow size" else if (v >= 1f) "Cropped" else between
-        Shown.Charge -> if (v <= 0f) "Disabled" else if (v >= 1f) "Max" else between
+        Shown.Tip -> if (v <= 0f) tr("Sharp") else if (v >= 1f) tr("Blunt") else between
+        Shown.Movement -> if (v <= 0f) tr("Stamp") else if (v >= 1f) tr("Rolling") else between
+        Shown.Zoom -> if (v <= 0f) tr("Follow size") else if (v >= 1f) tr("Cropped") else between
+        Shown.Charge -> if (v <= 0f) tr("Disabled") else if (v >= 1f) tr("Max") else between
         // up to 16 times the brush's own size, on a curve
         Shown.Size -> {
             val size = 16f * v.coerceIn(0f, 1f).toDouble().pow(2.2).toFloat()
-            if (v >= 1f) "Max" else if (size <= 0f) "None" else "${(size * 100f).roundToInt()}%"
+            if (v >= 1f) tr("Max") else if (size <= 0f) tr("None") else "${(size * 100f).roundToInt()}%"
         }
     }
 }
@@ -712,59 +714,59 @@ class StudioPage(val name: String, val sections: List<StudioSection>)
 private fun sl(key: String, label: String, shown: Shown = Shown.Percent) = StudioRow.Slider(key, label, shown)
 
 /** The phone's brush studio pages, in order, with what each lists (the core's setting keys). */
-val POCKET_STUDIO: List<StudioPage> = listOf(
-    StudioPage("Stroke path", listOf(StudioSection("Stroke properties", listOf(
-        sl("spacing", "Spacing"), sl("spacing_jitter", "Spacing Jitter"), sl("jitter_lateral", "Jitter Lateral"),
-        sl("jitter_linear", "Jitter Linear"), sl("falloff", "Fall off"),
+val POCKET_STUDIO: List<StudioPage> by localized { listOf(
+    StudioPage(tr("Stroke path"), listOf(StudioSection(tr("Stroke properties"), listOf(
+        sl("spacing", tr("Spacing")), sl("spacing_jitter", tr("Spacing Jitter")), sl("jitter_lateral", tr("Jitter Lateral")),
+        sl("jitter_linear", tr("Jitter Linear")), sl("falloff", tr("Fall off")),
     )))),
-    StudioPage("Stabilization", listOf(
-        StudioSection("StreamLine", listOf(sl("streamline", "Amount"), sl("streamline_pressure", "Pressure"))),
-        StudioSection("Stabilization", listOf(sl("stabilization", "Amount"))),
-        StudioSection("Motion filtering", listOf(sl("motion_filtering", "Amount"), sl("motion_expression", "Expression"))),
+    StudioPage(tr("Stabilization"), listOf(
+        StudioSection("StreamLine", listOf(sl("streamline", tr("Amount")), sl("streamline_pressure", tr("Pressure")))),
+        StudioSection(tr("Stabilization"), listOf(sl("stabilization", tr("Amount")))),
+        StudioSection(tr("Motion filtering"), listOf(sl("motion_filtering", tr("Amount")), sl("motion_expression", tr("Expression")))),
     )),
-    StudioPage("Taper", listOf(StudioSection("Pressure taper", listOf(
-        StudioRow.TaperBar("pen_taper_start", "pen_taper_end", "pen_taper_link"), StudioRow.Toggle("pen_taper_link", "Link tip sizes"), sl("pen_taper_size", "Size"), sl("pen_taper_opacity", "Opacity"),
-        sl("pen_taper_pressure", "Pressure"), sl("pen_taper_tip", "Tip", Shown.Tip),
+    StudioPage(tr("Taper"), listOf(StudioSection(tr("Pressure taper"), listOf(
+        StudioRow.TaperBar("pen_taper_start", "pen_taper_end", "pen_taper_link"), StudioRow.Toggle("pen_taper_link", tr("Link tip sizes")), sl("pen_taper_size", tr("Size")), sl("pen_taper_opacity", tr("Opacity")),
+        sl("pen_taper_pressure", tr("Pressure")), sl("pen_taper_tip", tr("Tip"), Shown.Tip),
     )))),
-    StudioPage("Shape", listOf(
-        StudioSection(null, listOf(StudioRow.Source("Shape Source", SourceKind.SHAPE))),
-        StudioSection("Touch properties", listOf(sl("shape_rotation", "Rotation", Shown.Follow))),
-        StudioSection("Shape properties", listOf(sl("scatter", "Scatter"), sl("count", "Count", Shown.Count), sl("count_jitter", "Count jitter"))),
+    StudioPage(tr("Shape"), listOf(
+        StudioSection(null, listOf(StudioRow.Source(tr("Shape Source"), SourceKind.SHAPE))),
+        StudioSection(tr("Touch properties"), listOf(sl("shape_rotation", tr("Rotation"), Shown.Follow))),
+        StudioSection(tr("Shape properties"), listOf(sl("scatter", tr("Scatter")), sl("count", tr("Count"), Shown.Count), sl("count_jitter", tr("Count jitter")))),
     )),
-    StudioPage("Grain", listOf(
-        StudioSection(null, listOf(StudioRow.Source("Grain Source", SourceKind.GRAIN))),
-        StudioSection("Grain behavior", listOf(
-            StudioRow.Kinds(GRAIN_BEHAVIOR, listOf(PcIcons.GrainMoving to "Moving", PcIcons.GrainTexturized to "Texturized")),
-            sl("grain_movement", "Movement", Shown.Movement), sl("grain_scale", "Scale"), sl("grain_zoom", "Zoom", Shown.Zoom), sl("grain_rotation", "Rotation", Shown.Follow),
+    StudioPage(tr("Grain"), listOf(
+        StudioSection(null, listOf(StudioRow.Source(tr("Grain Source"), SourceKind.GRAIN))),
+        StudioSection(tr("Grain behavior"), listOf(
+            StudioRow.Kinds(GRAIN_BEHAVIOR, listOf(PcIcons.GrainMoving to tr("Moving"), PcIcons.GrainTexturized to tr("Texturized"))),
+            sl("grain_movement", tr("Movement"), Shown.Movement), sl("grain_scale", tr("Scale")), sl("grain_zoom", tr("Zoom"), Shown.Zoom), sl("grain_rotation", tr("Rotation"), Shown.Follow),
         )),
     )),
-    StudioPage("Rendering", listOf(
-        StudioSection("Rendering mode", listOf(StudioRow.Choice("rendering_mode", listOf("Light Glaze", "Uniformed Glaze", "Intense Glaze", "Heavy Glaze", "Uniform Blending", "Intense Blending")))),
-        StudioSection("Blending", listOf(sl("flow", "Flow"))),
+    StudioPage(tr("Rendering"), listOf(
+        StudioSection(tr("Rendering mode"), listOf(StudioRow.Choice("rendering_mode", listOf(tr("Light Glaze"), tr("Uniformed Glaze"), tr("Intense Glaze"), tr("Heavy Glaze"), tr("Uniform Blending"), tr("Intense Blending"))))),
+        StudioSection(tr("Blending"), listOf(sl("flow", tr("Flow")))),
     )),
-    StudioPage("Wet Mix", listOf(StudioSection("Wet mix", listOf(
-        sl("wet_dilution", "Dilution"), sl("wet_charge", "Charge", Shown.Charge), sl("wet_attack", "Attack"), sl("wet_pull", "Pull"), sl("wet_grade", "Grade", Shown.Grade), sl("wet_blur", "Blur"),
+    StudioPage(tr("Wet Mix"), listOf(StudioSection(tr("Wet mix"), listOf(
+        sl("wet_dilution", tr("Dilution")), sl("wet_charge", tr("Charge"), Shown.Charge), sl("wet_attack", tr("Attack")), sl("wet_pull", tr("Pull")), sl("wet_grade", tr("Grade"), Shown.Grade), sl("wet_blur", tr("Blur")),
     )))),
-    StudioPage("Color dynamics", listOf("stamp" to "Stamp color jitter", "stroke" to "Stroke color jitter").map { (p, title) ->
-        StudioSection(title, listOf(sl("${p}_hue", "Hue"), sl("${p}_saturation", "Saturation"), sl("${p}_lightness", "Lightness"), sl("${p}_darkness", "Darkness"), sl("${p}_secondary", "Secondary color")))
+    StudioPage(tr("Color dynamics"), listOf("stamp" to tr("Stamp color jitter"), "stroke" to tr("Stroke color jitter")).map { (p, title) ->
+        StudioSection(title, listOf(sl("${p}_hue", tr("Hue")), sl("${p}_saturation", tr("Saturation")), sl("${p}_lightness", tr("Lightness")), sl("${p}_darkness", tr("Darkness")), sl("${p}_secondary", tr("Secondary color"))))
     }),
-    StudioPage("Dynamics", listOf(
-        StudioSection("Speed", listOf(sl("speed_size", "Size", Shown.Both), sl("speed_opacity", "Opacity", Shown.Both), sl("speed_spacing", "Spacing"))),
-        StudioSection("Jitter", listOf(sl("jitter_size", "Size"), sl("jitter_opacity", "Opacity"))),
+    StudioPage(tr("Dynamics"), listOf(
+        StudioSection(tr("Speed"), listOf(sl("speed_size", tr("Size"), Shown.Both), sl("speed_opacity", tr("Opacity"), Shown.Both), sl("speed_spacing", tr("Spacing")))),
+        StudioSection(tr("Jitter"), listOf(sl("jitter_size", tr("Size")), sl("jitter_opacity", tr("Opacity")))),
     )),
-    StudioPage("Pressure", listOf(StudioSection("Pressure", listOf(
-        StudioRow.Curve, sl("pressure_size", "Size", Shown.Both), sl("pressure_flow", "Opacity"), sl("pressure_opacity", "Flow", Shown.Both), sl("pressure_bleed", "Bleed"),
+    StudioPage(tr("Pressure"), listOf(StudioSection(tr("Pressure"), listOf(
+        StudioRow.Curve, sl("pressure_size", tr("Size"), Shown.Both), sl("pressure_flow", tr("Opacity")), sl("pressure_opacity", tr("Flow"), Shown.Both), sl("pressure_bleed", tr("Bleed")),
     )))),
-    StudioPage("Properties", listOf(
-        StudioSection("Brush properties", listOf(StudioRow.Toggle("orient_to_screen", "Orient to screen"), sl("smudge_pull", "Smudge Pull"))),
-        StudioSection("Brush behavior", listOf(sl("max_size", "Maximum size", Shown.Size), sl("min_size", "Minimum size"), sl("max_opacity", "Maximum opacity"))),
+    StudioPage(tr("Properties"), listOf(
+        StudioSection(tr("Brush properties"), listOf(StudioRow.Toggle("orient_to_screen", tr("Orient to screen")), sl("smudge_pull", tr("Smudge Pull")))),
+        StudioSection(tr("Brush behavior"), listOf(sl("max_size", tr("Maximum size"), Shown.Size), sl("min_size", tr("Minimum size")), sl("max_opacity", tr("Maximum opacity")))),
     )),
-    StudioPage("Preview", listOf(StudioSection("Preview properties", listOf(
-        StudioRow.Toggle("preview_stamp", "Use stamp preview"), sl("preview_size", "Size"), sl("preview_pressure_min", "Pressure Minimum"),
-        sl("preview_pressure_scale", "Pressure Scale"),
+    StudioPage(tr("Preview"), listOf(StudioSection(tr("Preview properties"), listOf(
+        StudioRow.Toggle("preview_stamp", tr("Use stamp preview")), sl("preview_size", tr("Size")), sl("preview_pressure_min", tr("Pressure Minimum")),
+        sl("preview_pressure_scale", tr("Pressure Scale")),
     )))),
-    StudioPage("About this brush", listOf(StudioSection(null, listOf(StudioRow.About)))),
-)
+    StudioPage(tr("About this brush"), listOf(StudioSection(null, listOf(StudioRow.About)))),
+) }
 
 private val STUDIO_ICONS = listOf(
     PcIcons.StudioStroke, PcIcons.StudioStabilize, PcIcons.StudioTaper, PcIcons.StudioShape, PcIcons.StudioGrain, PcIcons.StudioRendering,
@@ -831,11 +833,11 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
                 Modifier.padding(top = 2.dp).height(40.dp).clip(CircleShape).background(c.capsule).padding(horizontal = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(11.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.size(41.dp, 40.dp), contentAlignment = Alignment.Center) { Icon(PcIcons.StudioPad, "Drawing Pad", Modifier.size(24.dp), tint = c.glyph) }
-                Box(Modifier.size(41.dp, 40.dp).clickable { close(false) }, contentAlignment = Alignment.Center) { Icon(PcIcons.Cross, "Cancel", Modifier.size(20.dp), tint = c.glyph) }
+                Box(Modifier.size(41.dp, 40.dp), contentAlignment = Alignment.Center) { Icon(PcIcons.StudioPad, tr("Drawing Pad"), Modifier.size(24.dp), tint = c.glyph) }
+                Box(Modifier.size(41.dp, 40.dp).clickable { close(false) }, contentAlignment = Alignment.Center) { Icon(PcIcons.Cross, tr("Cancel"), Modifier.size(20.dp), tint = c.glyph) }
             }
             Spacer(Modifier.width(9.dp))
-            RoundButton(PcIcons.Tick, "Done", size = PocketSize.StudioDone, fill = c.accent, tint = c.onAccent) { close(true) }
+            RoundButton(PcIcons.Tick, tr("Done"), size = PocketSize.StudioDone, fill = c.accent, tint = c.onAccent) { close(true) }
         }
         // the brush's two places above the pages (44 × 61 at 46 and 110): a dual brush's parts, the
         // one the pages show marked at its left, a tap showing the other; a plain brush fills the first
@@ -1030,7 +1032,7 @@ private fun AboutBrush(vm: PocketViewModel, session: CanvasSession, tick: Int, t
                 else Icon(PcIcons.Brush, null, Modifier.size(52.dp), tint = c.glyph)
             }
             Text(
-                "Made by ${about.author.takeIf { it.isNotBlank() } ?: "ProCraft"}", Modifier.align(Alignment.TopCenter).paddingFromBaseline(top = a.MadeByBaseline).padding(horizontal = 12.dp),
+                tr("Made by {0}", about.author.takeIf { it.isNotBlank() } ?: "ProCraft"), Modifier.align(Alignment.TopCenter).paddingFromBaseline(top = a.MadeByBaseline).padding(horizontal = 12.dp),
                 color = maker, fontSize = 22.sp, maxLines = 1,
             )
             signature?.let {
@@ -1043,21 +1045,21 @@ private fun AboutBrush(vm: PocketViewModel, session: CanvasSession, tick: Int, t
         Spacer(Modifier.height(a.CardToButtons))
         Box(
             Modifier.offset(x = a.CardX).size(stretched(a.CardWidth, extra), a.NewPoint).clip(shape).background(button).clickable {
-                vm.alert = AlertShown("New reset point?", "Reset brush will bring it back to how it is now. You can't undo this.", "Make", danger = false) { session.studioNewResetPoint(); changed() }
+                vm.alert = AlertShown(tr("New reset point?"), tr("Reset brush will bring it back to how it is now. You can't undo this."), tr("Make"), danger = false) { session.studioNewResetPoint(); changed() }
             }.padding(start = a.WordsX),
             contentAlignment = Alignment.CenterStart,
         ) {
-            Text("Create new reset point", color = ink, fontSize = 17.sp, maxLines = 1)
+            Text(tr("Create new reset point"), color = ink, fontSize = 17.sp, maxLines = 1)
         }
         Spacer(Modifier.height(a.ButtonGap))
         val made = about.resetMade
         Column(
             Modifier.offset(x = a.CardX).size(stretched(a.CardWidth, extra), if (made != null) a.ResetTall else a.NewPoint).clip(shape).background(button).clickable {
-                vm.alert = AlertShown("Reset this brush?", "It goes back to its last reset point, or to how it came. You can't undo this.", "Reset") { session.studioReset(); changed() }
+                vm.alert = AlertShown(tr("Reset this brush?"), tr("It goes back to its last reset point, or to how it came. You can't undo this."), tr("Reset")) { session.studioReset(); changed() }
             }.padding(start = a.WordsX),
             verticalArrangement = Arrangement.Center,
         ) {
-            Text("Reset brush", color = ink, fontSize = 17.sp, maxLines = 1)
+            Text(tr("Reset brush"), color = ink, fontSize = 17.sp, maxLines = 1)
             if (made != null) {
                 Spacer(Modifier.height(5.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1065,7 +1067,7 @@ private fun AboutBrush(vm: PocketViewModel, session: CanvasSession, tick: Int, t
                         Icon(PcIcons.Tick, null, Modifier.size(11.dp), tint = androidx.compose.ui.graphics.Color.White)
                     }
                     Spacer(Modifier.width(9.dp))
-                    Text("Last reset point: ${resetPointText(made)}", color = ink, fontSize = 13.sp, maxLines = 1)
+                    Text(tr("Last reset point: {0}", resetPointText(made)), color = ink, fontSize = 13.sp, maxLines = 1)
                 }
             }
         }

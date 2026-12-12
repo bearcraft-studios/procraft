@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -242,12 +243,12 @@ fun SourceEditor(session: CanvasSession, kind: SourceKind, close: (Boolean) -> U
     BoxWithConstraints(Modifier.fillMaxSize().background(c.sheet).clickable(enabled = false) {}) {
         val side = maxWidth - 32.dp
         Row(Modifier.offset(16.dp, top + 4.dp).width(maxWidth - 32.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (grain) "Grain Editor" else "Shape Editor", Modifier.weight(1f), color = c.title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+            Text(if (grain) tr("Grain Editor") else tr("Shape Editor"), Modifier.weight(1f), color = c.title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
             Box(Modifier.height(40.dp).clip(CircleShape).background(c.capsule).clickable { close(false) }.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
-                Text("Cancel", color = c.title, fontSize = 15.sp, maxLines = 1)
+                Text(tr("Cancel"), color = c.title, fontSize = 15.sp, maxLines = 1)
             }
             Box(Modifier.width(9.dp))
-            RoundButton(PcIcons.Tick, "Done", size = PocketSize.StudioDone, fill = c.accent, tint = c.onAccent) {
+            RoundButton(PcIcons.Tick, tr("Done"), size = PocketSize.StudioDone, fill = c.accent, tint = c.onAccent) {
                 session.setStudioSource(kind, working)
                 close(true)
             }
@@ -278,9 +279,9 @@ fun SourceEditor(session: CanvasSession, kind: SourceKind, close: (Boolean) -> U
         } else {
             Row(Modifier.offset(16.dp, below).width(side), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for ((label, act) in listOf<Pair<String, () -> Unit>>(
-                    "Import a photo" to { photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                    "Source Library" to { library = true },
-                    "Invert" to { working = invertGrey(working) },
+                    tr("Import a photo") to { photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    tr("Source Library") to { library = true },
+                    tr("Invert") to { working = invertGrey(working) },
                 )) {
                     Box(Modifier.weight(1f).height(40.dp).clip(CircleShape).background(c.capsule).clickable(onClick = act), contentAlignment = Alignment.Center) {
                         Text(label, color = c.title, fontSize = 14.sp, maxLines = 1)

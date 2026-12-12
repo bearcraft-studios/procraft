@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
@@ -33,7 +34,7 @@ import org.robolectric.annotation.Config
  * The rows 44 high; the list scrolls as Compose's own does (the app's coasting and edges ask the engine, not here).
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], application = Application::class)
 class PresetRowSwipeTouchTest {
     private val compose = createAndroidComposeRule<ComponentActivity>()
 

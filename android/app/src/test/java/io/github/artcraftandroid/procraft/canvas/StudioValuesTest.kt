@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.canvas
 
+import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Text
@@ -25,7 +26,7 @@ import org.robolectric.annotation.Config
  * recompositions the drag cost each way.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], application = Application::class)
 class StudioValuesTest {
     private val compose = createAndroidComposeRule<ComponentActivity>()
 

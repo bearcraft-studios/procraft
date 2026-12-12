@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.tr
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -139,11 +141,11 @@ enum class CustomUnit(val key: String, val unit: String, val mark: String) {
 enum class CustomField { Width, Height, Dpi }
 
 /** The tabs of the rail, in order. */
-val CUSTOM_TABS = listOf("Dimensions", "Color profile", "Time-lapse settings", "Canvas properties")
+val CUSTOM_TABS by localized { listOf(tr("Dimensions"), tr("Color profile"), tr("Time-lapse settings"), tr("Canvas properties")) }
 
 /** The time-lapse's resolutions (with their sizes) and qualities, as the page lists them. */
 val CUSTOM_RESOLUTIONS = listOf("1080p" to "1920 × 1080px", "2K" to "2732 × 2048px", "4K" to "3840 × 2160px")
-val CUSTOM_QUALITIES = listOf("Low quality", "Good quality", "Studio quality", "Lossless")
+val CUSTOM_QUALITIES by localized { listOf(tr("Low quality"), tr("Good quality"), tr("Studio quality"), tr("Lossless")) }
 
 /**
  * A key pressed on the keypad, on what has been typed so far: a digit or the point added (one
@@ -264,7 +266,7 @@ fun CustomCanvasPage(vm: PocketViewModel) {
         }
     }
     fun preset() = CanvasPreset(
-        name.trim().ifEmpty { "Untitled Canvas" }, unit.unit, width, height, dpi, background, hidden,
+        name.trim().ifEmpty { tr("Untitled Canvas") }, unit.unit, width, height, dpi, background, hidden,
         resolution.toUInt(), quality.toUInt(), hevc, profile,
     )
     // what has been typed goes into its field as it is left
@@ -323,15 +325,15 @@ fun CustomCanvasPage(vm: PocketViewModel) {
         ) {
             if (tab == 1) {
                 Box(Modifier.size(InfoSize.CancelWidth, InfoSize.CancelHeight).clickable { importer.launch(arrayOf("*/*")) }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.TabImport, "Import", Modifier.size(24.dp), tint = if (c.light) Color.Black else k.ink)
+                    Icon(PcIcons.TabImport, tr("Import"), Modifier.size(24.dp), tint = if (c.light) Color.Black else k.ink)
                 }
             }
             Box(Modifier.size(InfoSize.CancelWidth, InfoSize.CancelHeight).clickable { vm.closeCustomCanvas() }, contentAlignment = Alignment.Center) {
-                Icon(PcIcons.Cross, "Cancel", Modifier.size(30.dp), tint = if (c.light) Color.Black else k.ink)
+                Icon(PcIcons.Cross, tr("Cancel"), Modifier.size(30.dp), tint = if (c.light) Color.Black else k.ink)
             }
         }
         Box(Modifier.offset(doneX, safeTop)) {
-            RoundButton(PcIcons.Tick, "Done", size = InfoSize.DoneSize, fill = c.accent, tint = c.onAccent) {
+            RoundButton(PcIcons.Tick, tr("Done"), size = InfoSize.DoneSize, fill = c.accent, tint = c.onAccent) {
                 commit()
                 vm.finishCustomCanvas(preset())
             }
@@ -346,9 +348,9 @@ fun CustomCanvasPage(vm: PocketViewModel) {
             when (tab) {
                 0 -> {
                     Card(k) {
-                        SizeRow(k, c.accent, "Width", if (field == CustomField.Width && typed.isNotEmpty()) typed else io.github.artcraftandroid.procraft.core.presetNumber(width), unit.mark, field == CustomField.Width) { focus(CustomField.Width) }
+                        SizeRow(k, c.accent, tr("Width"), if (field == CustomField.Width && typed.isNotEmpty()) typed else io.github.artcraftandroid.procraft.core.presetNumber(width), unit.mark, field == CustomField.Width) { focus(CustomField.Width) }
                         RowLine(k)
-                        SizeRow(k, c.accent, "Height", if (field == CustomField.Height && typed.isNotEmpty()) typed else io.github.artcraftandroid.procraft.core.presetNumber(height), unit.mark, field == CustomField.Height) { focus(CustomField.Height) }
+                        SizeRow(k, c.accent, tr("Height"), if (field == CustomField.Height && typed.isNotEmpty()) typed else io.github.artcraftandroid.procraft.core.presetNumber(height), unit.mark, field == CustomField.Height) { focus(CustomField.Height) }
                     }
                     Box(Modifier.height(s.SizeGap))
                     Card(k) {
@@ -358,7 +360,7 @@ fun CustomCanvasPage(vm: PocketViewModel) {
                         val layers = io.github.artcraftandroid.procraft.core.layersFor(
                             io.github.artcraftandroid.procraft.core.presetWidth(p).coerceAtLeast(1u), io.github.artcraftandroid.procraft.core.presetHeight(p).coerceAtLeast(1u),
                         )
-                        SizeRow(k, c.accent, "Maximum Layers", "$layers", "", false) {}
+                        SizeRow(k, c.accent, tr("Maximum Layers"), "$layers", "", false) {}
                     }
                 }
                 1 -> {
@@ -405,7 +407,7 @@ fun CustomCanvasPage(vm: PocketViewModel) {
                 else -> {
                     Card(k) {
                         Box(Modifier.fillMaxWidth().height(s.Row)) {
-                            Text("Background color", Modifier.align(Alignment.CenterStart).padding(start = s.LabelX), color = k.ink, fontSize = 15.sp, maxLines = 1)
+                            Text(tr("Background color"), Modifier.align(Alignment.CenterStart).padding(start = s.LabelX), color = k.ink, fontSize = 15.sp, maxLines = 1)
                             Box(
                                 Modifier.align(Alignment.CenterEnd).padding(end = 12.dp).size(s.Swatch).clip(CircleShape)
                                     .background(rgbColour(background.toInt())).border(2.dp, k.swatchRing, CircleShape),
@@ -413,7 +415,7 @@ fun CustomCanvasPage(vm: PocketViewModel) {
                         }
                     }
                     Box(Modifier.height(s.PropsGap))
-                    Card(k) { SwitchRow(k, "Background hidden", hidden) { hidden = it } }
+                    Card(k) { SwitchRow(k, tr("Background hidden"), hidden) { hidden = it } }
                 }
             }
         }
@@ -489,8 +491,8 @@ private fun Keypad(
         at(1, 3).let { (x, y) -> Key("0", k.digit, k.ink, 24.sp, x, y, s.KeyWidth + s.KeyPitchX, s.KeyHeight) { onKey("0") } }
         at(3, 3).let { (x, y) -> Key(".", k.digit, k.ink, 24.sp, x, y, s.KeyWidth, s.KeyHeight) { onKey(".") } }
         at(4, 0).let { (x, y) -> Key("⌫", k.key, k.ink, 20.sp, x, y, s.KeyWidth, s.KeyHeight) { onKey("⌫") } }
-        at(4, 1).let { (x, y) -> Key("Next", k.key, k.ink, 15.sp, x, y, s.KeyWidth, s.KeyHeight) { onNext() } }
-        at(4, 2).let { (x, y) -> Key("Done", k.key, k.ink, 15.sp, x, y, s.KeyWidth, s.KeyHeight + s.KeyPitchY) { onDone() } }
+        at(4, 1).let { (x, y) -> Key(tr("Next"), k.key, k.ink, 15.sp, x, y, s.KeyWidth, s.KeyHeight) { onNext() } }
+        at(4, 2).let { (x, y) -> Key(tr("Done"), k.key, k.ink, 15.sp, x, y, s.KeyWidth, s.KeyHeight + s.KeyPitchY) { onDone() } }
     }
 }
 

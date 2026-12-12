@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -32,7 +33,7 @@ import org.robolectric.annotation.Config
  * high; each drag starts on fresh rows (they keep their own open state).
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], application = Application::class)
 class SubmeshRowSwipeTouchTest {
     private val compose = createAndroidComposeRule<ComponentActivity>()
 

@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.tr
 import android.app.Application
 import android.net.Uri
 import androidx.compose.runtime.getValue
@@ -268,7 +270,7 @@ class PocketTextEdit(private val scope: CoroutineScope, private val app: Applica
         val part = v.text.substring(sel.min, sel.max)
         menu = false
         if (part.isEmpty()) return
-        if (runCatching { clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Text", part)) }.isFailure) return
+        if (runCatching { clipboard?.setPrimaryClip(android.content.ClipData.newPlainText(tr("Text"), part)) }.isFailure) return
         if (cut) changeField(TextFieldValue(v.text.removeRange(sel.min, sel.max), TextRange(sel.min)))
     }
 
@@ -300,7 +302,7 @@ class PocketTextEdit(private val scope: CoroutineScope, private val app: Applica
             refreshFamilies()
             val family = got.firstOrNull()
             if (family == null) {
-                said("Import", "this font can't be read")
+                said(tr("Import"), tr("this font can't be read"))
                 return@launch
             }
             if (info != null) restyle(TextStyleChange.Font(family))
@@ -524,7 +526,7 @@ fun textToggleWidth(sheetWidth: Dp): Dp {
 }
 
 /** The edit menu's items (Edit style, Cut, Copy, Paste) and their pitch, as measured (each its words and 16 either side). */
-val TEXT_MENU_ITEMS = listOf("Edit style", "Cut", "Copy", "Paste")
+val TEXT_MENU_ITEMS by localized { listOf(tr("Edit style"), tr("Cut"), tr("Copy"), tr("Paste")) }
 val TEXT_MENU_WIDTHS = listOf(95.dp, 56.dp, 68.dp, 68.dp)
 
 /** The edit menu's height, the padding at its ends, its forward disc and how far above the text's box it stands. */

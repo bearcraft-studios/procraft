@@ -284,7 +284,7 @@ impl CanvasSession {
                 let name = if name.trim().is_empty() { IMPORTED.to_owned() } else { name.trim().to_owned() };
                 let origins = vec![None; brushes.len()];
                 let icon = crate::brush_library::IMPORTED_ICON;
-                st.library.insert(0, LibrarySet { name, brushes, origins, icon, plugin: None });
+                st.library.insert(0, LibrarySet { name, stock_name: None, brushes, origins, icon, plugin: None });
                 st.move_brush_refs(|(rs, ri)| Some((rs + 1, ri)));
                 Some(0)
             }
@@ -299,6 +299,7 @@ impl CanvasSession {
                             0,
                             LibrarySet {
                                 name: IMPORTED.to_owned(),
+                                stock_name: Some(false),
                                 brushes: Vec::new(),
                                 origins: Vec::new(),
                                 icon: crate::brush_library::IMPORTED_ICON,
@@ -373,7 +374,7 @@ impl BrushEngines {
                     let cancelled = reading.cancelled()
                         || trouble.as_ref().is_some_and(|(_, t)| *t == crate::plugin_brushes::ImportTrouble::Cancelled);
                     reading.told(Some(if cancelled {
-                        (None, IMPORT_CANCELLED.to_owned())
+                        (None, crate::tr(IMPORT_CANCELLED).to_owned())
                     } else {
                         match trouble {
                             Some((label, why)) => trouble_notice(&label, why, made.pack),
@@ -396,15 +397,16 @@ impl BrushEngines {
 }
 
 /// What an import stopped with Cancel says.
-pub const IMPORT_CANCELLED: &str = "Import cancelled. No brushes were added.";
+pub const IMPORT_CANCELLED: &str = crate::message!("Import cancelled. No brushes were added.");
 
 /// What a plugin's brush engine having made a file's brushes says: how many came in, and how many
 /// of them the app's own reading draws.
 fn brushes_notice(all: usize, built_in: usize) -> String {
-    let brushes = if all == 1 { "brush" } else { "brushes" };
-    match built_in {
-        0 => format!("{all} {brushes} imported."),
-        _ => format!("{all} {brushes} imported, {built_in} drawn by the built-in reader."),
+    match (all, built_in) {
+        (1, 0) => crate::tr("1 brush imported.").to_owned(),
+        (_, 0) => crate::trf("{0} brushes imported.", &[("0", &all)]),
+        (1, _) => crate::trf("1 brush imported, {0} drawn by the built-in reader.", &[("0", &built_in)]),
+        _ => crate::trf("{0} brushes imported, {1} drawn by the built-in reader.", &[("0", &all), ("1", &built_in)]),
     }
 }
 
@@ -412,23 +414,29 @@ fn brushes_notice(all: usize, built_in: usize) -> String {
 /// why, that they came in as the app read them, and that it is still on.
 fn trouble_notice(label: &str, why: crate::plugin_brushes::ImportTrouble, pack: bool) -> (Option<String>, String) {
     use crate::plugin_brushes::ImportTrouble;
-    let what = if pack { "pack" } else { "file" };
-    let (title, happened) = match why {
-        ImportTrouble::TooBig => (
-            format!("{} too big for {label}", if pack { "Pack" } else { "File" }),
-            format!("This {what} is too big for {label} on this device."),
-        ),
-        ImportTrouble::TooSlow => {
-            (format!("{label} took too long"), format!("{label} took too long with this {what}."))
+    use crate::{message, trf};
+    let (title, happened) = match (why, pack) {
+        (ImportTrouble::TooBig, true) => {
+            (message!("Pack too big for {0}"), message!("This pack is too big for {0} on this device."))
         }
-        ImportTrouble::Failed | ImportTrouble::Cancelled => {
-            (format!("{label} couldn't read this {what}"), format!("{label} couldn't read this {what}."))
+        (ImportTrouble::TooBig, false) => {
+            (message!("File too big for {0}"), message!("This file is too big for {0} on this device."))
         }
+        (ImportTrouble::TooSlow, true) => {
+            (message!("{0} took too long"), message!("{0} took too long with this pack."))
+        }
+        (ImportTrouble::TooSlow, false) => {
+            (message!("{0} took too long"), message!("{0} took too long with this file."))
+        }
+        (_, true) => (message!("{0} couldn't read this pack"), message!("{0} couldn't read this pack.")),
+        (_, false) => (message!("{0} couldn't read this file"), message!("{0} couldn't read this file.")),
     };
-    let text = format!(
-        "{happened} Its brushes came in with the built-in reader instead, so they may look a little different. {label} is still on."
+    let happened = trf(happened, &[("0", &label)]);
+    let text = trf(
+        "{0} Its brushes came in with the built-in reader instead, so they may look a little different. {1} is still on.",
+        &[("0", &happened), ("1", &label)],
     );
-    (Some(title), text)
+    (Some(trf(title, &[("0", &label)])), text)
 }
 
 impl CanvasSession {
@@ -674,7 +682,7 @@ pub fn read_brushes_from(
     let Some(read) = read_any_brushes(&bytes, file_name) else {
         // a picture none of whose codes could be read (or that shows none) says so
         if is_picture(&bytes) {
-            reading.told(Some((None, NO_QR_CODES.to_owned())));
+            reading.told(Some((None, crate::tr(NO_QR_CODES).to_owned())));
         }
         return None;
     };
@@ -791,7 +799,7 @@ impl CanvasSession {
         path: String,
         writing: Option<std::sync::Arc<BrushFileWriting>>,
     ) -> Result<(), MobileError> {
-        let (name, count) = self.set_name_and_count(set).ok_or_else(|| file_error("no such set"))?;
+        let (name, count) = self.set_name_and_count(set).ok_or_else(|| file_error(crate::tr("no such set")))?;
         let writing = writing.unwrap_or_default();
         let seed = now_seed();
         write_file(&path, |out| {
@@ -878,7 +886,7 @@ fn now_seed() -> u64 {
 }
 
 fn file_error(why: impl std::fmt::Display) -> MobileError {
-    crate::project::file_error("writing the brush file", why)
+    crate::project::file_error(crate::message!("writing the brush file"), why)
 }
 
 /// The file at `path` written whole through a buffer by `write`, or not at all (what was begun is
@@ -1118,7 +1126,7 @@ fn other_brushes(bytes: &[u8], name: String) -> Option<(String, Vec<Brush>, Opti
 }
 
 /// What a picture none of whose QR codes could be read as a brush says.
-pub const NO_QR_CODES: &str = "No brush QR codes could be read in this picture.";
+pub const NO_QR_CODES: &str = crate::message!("No brush QR codes could be read in this picture.");
 
 /// Whether `bytes` are a picture the app reads codes in (a PNG or a JPEG), by how they start.
 fn is_picture(bytes: &[u8]) -> bool {
@@ -1127,7 +1135,7 @@ fn is_picture(bytes: &[u8]) -> bool {
 
 /// What an ibisPaint brush without a name of its own is called (in the app, its base brush's name,
 /// which isn't in its code).
-const IBIS_UNNAMED: &str = "Untitled Brush";
+const IBIS_UNNAMED: &str = crate::message!("Untitled Brush");
 
 /// The brushes in a picture of ibisPaint brushes' QR codes (see [`procraft_engine::ibis`]), in the
 /// order the codes are read, and what to say of what they use that our engine leaves out (see
@@ -1147,15 +1155,15 @@ fn ibis_left_out(i: &procraft_engine::ibis::IbisBrush) -> Vec<&'static str> {
     let ends = [i.start_thickness, i.end_thickness, i.start_opacity, i.end_opacity];
     let blurs = [i.blur[0], i.blur[1], i.blur[2], i.blur_degree, i.jitter_blur, i.speed_blur, i.pressure_blur];
     [
-        (i.kind == IbisKind::Water, "Watercolor"),
-        (i.kind == IbisKind::Double, "Double"),
-        (matches!(i.kind, IbisKind::Colour | IbisKind::Other(_)), "colour patterns"),
-        (ends.iter().any(|e| (e - 1.0).abs() > IBIS_LEAST_END), "timed ends"),
-        (i.speed_opacity != 0.0, "opacity by speed"),
-        (blurs.iter().any(|b| *b != 0.0), "blur"),
-        (i.switches & IBIS_SCATTER != 0, "particles"),
-        (i.blend != 0, "blend modes"),
-        (i.pattern.is_some() || i.texture.is_some() || i.third_picture.is_some(), "pictures"),
+        (i.kind == IbisKind::Water, crate::tr("Watercolor")),
+        (i.kind == IbisKind::Double, crate::tr("Double brush")),
+        (matches!(i.kind, IbisKind::Colour | IbisKind::Other(_)), crate::tr("color patterns")),
+        (ends.iter().any(|e| (e - 1.0).abs() > IBIS_LEAST_END), crate::tr("timed taper")),
+        (i.speed_opacity != 0.0, crate::tr("opacity by speed")),
+        (blurs.iter().any(|b| *b != 0.0), crate::tr("blur")),
+        (i.switches & IBIS_SCATTER != 0, crate::tr("particles")),
+        (i.blend != 0, crate::tr("blend modes")),
+        (i.pattern.is_some() || i.texture.is_some() || i.third_picture.is_some(), crate::tr("pictures")),
     ]
     .into_iter()
     .filter_map(|(uses, what)| uses.then_some(what))
@@ -1176,17 +1184,28 @@ fn ibis_note(brushes: &[procraft_engine::ibis::IbisBrush]) -> Option<String> {
             all.push(what);
         }
     }
-    let who = match (using, brushes.len()) {
+    let features = all.join(", ");
+    let note = match (using, brushes.len()) {
         (0, _) => return None,
-        (1, 1) => "This brush uses".to_owned(),
-        (n, all) if n == all => "These brushes use".to_owned(),
-        (1, all) => format!("1 of these {all} brushes uses"),
-        (n, all) => format!("{n} of these {all} brushes use"),
+        (1, 1) => {
+            crate::trf("The built-in reader only approximates these settings in this brush: {0}.", &[("0", &features)])
+        }
+        (n, all) if n == all => crate::trf(
+            "The built-in reader only approximates these settings in these brushes: {0}.",
+            &[("0", &features)],
+        ),
+        (1, all) => crate::trf(
+            "The built-in reader only approximates these settings in 1 of these {0} brushes: {1}.",
+            &[("0", &all), ("1", &features)],
+        ),
+        (n, all) => crate::trf(
+            "The built-in reader only approximates these settings in {0} of these {1} brushes: {2}.",
+            &[("0", &n), ("1", &all), ("2", &features)],
+        ),
     };
-    let them = if brushes.len() == 1 { "it" } else { "them" };
     Some(format!(
-        "{who} what the built-in reader draws only roughly: {}. Turn on ibisPaint brushes in Prefs › Plugins to draw {them} as made.",
-        all.join(", ")
+        "{note} {}",
+        crate::tr("Turn on ibisPaint brushes in Prefs › Plugins to use their original settings.")
     ))
 }
 
@@ -1216,7 +1235,7 @@ fn lightness_on_white(px: &[u8]) -> u8 {
 fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
     use procraft_engine::brush::{SIZE_CURVE, Taper};
     use procraft_engine::geom::Vec2;
-    let name = if i.name.trim().is_empty() { IBIS_UNNAMED.to_owned() } else { i.name.trim().to_owned() };
+    let name = if i.name.trim().is_empty() { crate::tr(IBIS_UNNAMED).to_owned() } else { i.name.trim().to_owned() };
     let mut b = Brush { name, ..Brush::round_pen() };
     // (the spacing first: it sets how big it may be)
     b.spacing = Brush::spacing_within_reach(i.spacing);
@@ -5490,9 +5509,9 @@ mod tests {
             ibis_left_out(&i)
         };
         assert_eq!(moved(&|i| i.kind = IbisKind::Water), ["Watercolor"]);
-        assert_eq!(moved(&|i| i.kind = IbisKind::Double), ["Double"]);
-        assert_eq!(moved(&|i| i.start_thickness = 0.0), ["timed ends"]);
-        assert_eq!(moved(&|i| i.end_opacity = 2.0), ["timed ends"]);
+        assert_eq!(moved(&|i| i.kind = IbisKind::Double), ["Double brush"]);
+        assert_eq!(moved(&|i| i.start_thickness = 0.0), ["timed taper"]);
+        assert_eq!(moved(&|i| i.end_opacity = 2.0), ["timed taper"]);
         assert_eq!(moved(&|i| i.speed_opacity = -1.04), ["opacity by speed"]);
         assert_eq!(moved(&|i| i.blur[1] = 0.5), ["blur"]);
         assert_eq!(moved(&|i| i.switches |= IBIS_SCATTER), ["particles"]);
@@ -5511,10 +5530,15 @@ mod tests {
             panic!("no note")
         };
         assert!(
-            note.starts_with("1 of these 2 brushes uses what the built-in reader draws only roughly: timed ends"),
+            note.starts_with(
+                "The built-in reader only approximates these settings in 1 of these 2 brushes: timed taper, pictures."
+            ),
             "{note}"
         );
-        assert!(note.ends_with("Turn on ibisPaint brushes in Prefs › Plugins to draw them as made."), "{note}");
+        assert!(
+            note.ends_with("Turn on ibisPaint brushes in Prefs › Plugins to use their original settings."),
+            "{note}"
+        );
         // no engine reading it: said when the brushes come in
         let reading = BrushFileReading::default();
         let made = BrushEngines::of(None).make_following(read, &reading);

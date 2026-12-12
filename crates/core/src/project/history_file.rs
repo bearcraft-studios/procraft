@@ -34,10 +34,11 @@ struct ReadFile {
 /// Writes `history` whole into `path`, as saved with the artwork file naming `save`.
 pub(super) fn write(path: &Path, save: &str, history: &ProjectHistory) -> Result<(), MobileError> {
     use std::io::Write;
-    let out = crate::storage::create(path).map_err(|e| file_error("writing undo history", e))?;
+    let out = crate::storage::create(path).map_err(|e| file_error(crate::message!("writing undo history"), e))?;
     let mut out = std::io::BufWriter::new(out);
-    serde_json::to_writer(&mut out, &WriteFile { save, history }).map_err(|e| file_error("writing undo history", e))?;
-    out.flush().map_err(|e| file_error("writing undo history", e))
+    serde_json::to_writer(&mut out, &WriteFile { save, history })
+        .map_err(|e| file_error(crate::message!("writing undo history"), e))?;
+    out.flush().map_err(|e| file_error(crate::message!("writing undo history"), e))
 }
 
 /// The undo history saved in `dir` with the artwork file naming `save`. None if it is missing,
@@ -98,8 +99,9 @@ impl Capture {
             Self::Opened(history) => Ok(Arc::unwrap_or_clone(history)),
             Self::Reading(reads) => {
                 let HistoryReads { canvas, crop } = *reads;
-                let read =
-                    |history: PendingHistory| history.finish().map_err(|e| file_error("reading undo history", e));
+                let read = |history: PendingHistory| {
+                    history.finish().map_err(|e| file_error(crate::message!("reading undo history"), e))
+                };
                 let crop = match crop {
                     Some(CropCapture::Opened(crop)) => Some(crop),
                     Some(CropCapture::Reading(document, canvas, redo_after)) => {
@@ -122,7 +124,7 @@ impl State {
             return Ok(None);
         }
         let read = |canvas: &Canvas, doc: &Document, whole| {
-            canvas.start_history(gpu, doc, whole).map_err(|e| file_error("reading undo history", e))
+            canvas.start_history(gpu, doc, whole).map_err(|e| file_error(crate::message!("reading undo history"), e))
         };
         let crop = if let Some((canvas, doc)) = &self.crop_undo {
             Some(CropCapture::Reading(Box::new(doc.clone()), read(canvas, doc, true)?, None))

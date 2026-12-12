@@ -151,6 +151,7 @@ fn a_brush_changed_or_another_build_draws_anew() {
         panic!("drawn the same: {e}");
     }
     assert_eq!(counts(&s), (0, 1, 0), "another build draws it again");
+    drawn_previews::written();
     let gone = Instant::now();
     while old.exists() && gone.elapsed().as_secs() < 10 {
         std::thread::sleep(std::time::Duration::from_millis(20));

@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -348,23 +350,23 @@ fun adjustSubtitle(a: Adjustment): String? = when (a) {
 }
 
 /** What the bar says under an adjustment's name: the canvas changes it. */
-const val ADJUST_HINT = "Slide on the canvas to adjust"
+val ADJUST_HINT get() = tr("Slide on the canvas to adjust")
 
 /** What Clone's bar says: where it copies from stays put once its puck is held. */
-const val CLONE_HINT = "Hold the puck to keep where it copies from"
+val CLONE_HINT get() = tr("Hold the puck to keep where it copies from")
 
 /** Whether a bar's [subtitle] is grey (Clone's, as measured), not blue as the others' are. */
 fun adjustSubtitleGrey(subtitle: String?): Boolean = subtitle == CLONE_HINT
 
 /** The card's kinds, in order. */
 fun adjustKinds(a: Adjustment, curveChannels: Int = 4): List<String> = when (a) {
-    Adjustment.COLOR_BALANCE -> listOf("Shadows", "Midtones", "Highlights")
-    Adjustment.CURVES -> listOf("Gamma", "Red", "Green", "Blue", "Alpha").take(curveChannels.coerceIn(1, 5))
-    Adjustment.GLITCH -> listOf("Artifact", "Wave", "Signal", "Diverge")
-    Adjustment.CHROMATIC_ABERRATION -> listOf("Perspective", "Displace")
-    Adjustment.NOISE -> listOf("Clouds", "Billows", "Ridges")
-    Adjustment.PERSPECTIVE_BLUR -> listOf("Positional", "Directional")
-    Adjustment.HALFTONE -> listOf("Full Color", "Screen Print", "Newspaper")
+    Adjustment.COLOR_BALANCE -> listOf(tr("Shadows"), tr("Midtones"), tr("Highlights"))
+    Adjustment.CURVES -> listOf(tr("Gamma"), tr("Red"), tr("Green"), tr("Blue"), tr("Alpha")).take(curveChannels.coerceIn(1, 5))
+    Adjustment.GLITCH -> listOf(tr("Artifact"), tr("Wave"), tr("Signal"), tr("Diverge"))
+    Adjustment.CHROMATIC_ABERRATION -> listOf(tr("Perspective"), tr("Displace"))
+    Adjustment.NOISE -> listOf(tr("Clouds"), tr("Billows"), tr("Ridges"))
+    Adjustment.PERSPECTIVE_BLUR -> listOf(tr("Positional"), tr("Directional"))
+    Adjustment.HALFTONE -> listOf(tr("Full Color"), tr("Screen Print"), tr("Newspaper"))
     else -> emptyList()
 }
 
@@ -376,25 +378,25 @@ val HALFTONE_KINDS = listOf(HalftoneKind.FULL_COLOR, HalftoneKind.SCREEN_PRINT, 
 
 /** A glitch kind's sliders (Diverge's shifts run both ways). */
 fun glitchRows(kind: GlitchKind): List<String> = when (kind) {
-    GlitchKind.ARTIFACT, GlitchKind.SIGNAL -> listOf("Amount", "Block Size", "Zoom")
-    GlitchKind.WAVE -> listOf("Amplitude", "Frequency", "Zoom")
-    GlitchKind.DIVERGE -> listOf("Red shift", "Green shift", "Blue shift", "Zoom")
+    GlitchKind.ARTIFACT, GlitchKind.SIGNAL -> listOf(tr("Amount"), tr("Block Size"), tr("Zoom"))
+    GlitchKind.WAVE -> listOf(tr("Amplitude"), tr("Frequency"), tr("Zoom"))
+    GlitchKind.DIVERGE -> listOf(tr("Red shift"), tr("Green shift"), tr("Blue shift"), tr("Zoom"))
 }
 
 /** Colour balance's rows: the colour at each end. */
-val BALANCE_ROWS = listOf("Yellow" to "Blue", "Magenta" to "Green", "Cyan" to "Red")
+val BALANCE_ROWS by localized { listOf(tr("Yellow") to tr("Blue"), tr("Magenta") to tr("Green"), tr("Cyan") to tr("Red")) }
 
 /** The ways Liquify works, in its Mode page's order. */
-val LIQUIFY_WAYS = listOf(
-    LiquifyKind.PUSH to "Push", LiquifyKind.TWIRL_RIGHT to "Twirl Right", LiquifyKind.TWIRL_LEFT to "Twirl Left",
-    LiquifyKind.PINCH to "Pinch", LiquifyKind.EXPAND to "Expand", LiquifyKind.CRYSTALS to "Crystals",
-    LiquifyKind.EDGE to "Edge", LiquifyKind.RECONSTRUCT to "Reconstruct",
-)
+val LIQUIFY_WAYS by localized { listOf(
+    LiquifyKind.PUSH to tr("Push"), LiquifyKind.TWIRL_RIGHT to tr("Twirl Right"), LiquifyKind.TWIRL_LEFT to tr("Twirl Left"),
+    LiquifyKind.PINCH to tr("Pinch"), LiquifyKind.EXPAND to tr("Expand"), LiquifyKind.CRYSTALS to tr("Crystals"),
+    LiquifyKind.EDGE to tr("Edge"), LiquifyKind.RECONSTRUCT to tr("Reconstruct"),
+) }
 
 /** A both-ways value (−1..1) as the card shows it: "None" at nothing, else a signed percentage. */
 fun signedPercentText(v: Float): String {
     val p = (v.coerceIn(-1f, 1f) * 100f).roundToInt()
-    return if (p == 0) "None" else "$p%"
+    return if (p == 0) tr("None") else "$p%"
 }
 
 /**
@@ -565,7 +567,7 @@ private fun AdjustBar(title: String, subtitle: String?, k: CardColors, a: Adjust
 @Composable
 private fun DoneDisc(side: Dp, fill: Color, tick: Color, done: () -> Unit) {
     Box(Modifier.size(side).clip(CircleShape).background(fill).clickable(onClick = done), contentAlignment = Alignment.Center) {
-        Icon(PcIcons.Tick, "Done", Modifier.size(side * 0.55f), tint = tick)
+        Icon(PcIcons.Tick, tr("Done"), Modifier.size(side * 0.55f), tint = tick)
     }
 }
 
@@ -701,7 +703,7 @@ private fun AdjustControls(
     when (kind) {
         Adjustment.HSB -> RowsCard(rowsTop ?: 0.dp, f, k, sliders(3)) { i ->
             val v = shown.hsb.getOrElse(i) { 0.5f }
-            AdjustSlider(listOf("Hue", "Saturation", "Brightness")[i], v, percentText(v), k, a) { x ->
+            AdjustSlider(listOf(tr("Hue"), tr("Saturation"), tr("Brightness"))[i], v, percentText(v), k, a) { x ->
                 val hsb = List(3) { j -> if (j == i) x else shown.hsb.getOrElse(j) { 0.5f } }
                 session.adjustmentHsb(hsb[0], hsb[1], hsb[2])
                 read()
@@ -733,11 +735,11 @@ private fun AdjustControls(
         }
         Adjustment.BLOOM -> RowsCard(rowsTop ?: 0.dp, f, k, sliders(3)) { i ->
             val v = shown.bloom.getOrElse(i) { 0f }
-            AdjustSlider(listOf("Transition", "Size", "Burn")[i], v, percentText(v), k, a) { x -> session.adjustmentBloomValue(i.toUInt(), x); read() }
+            AdjustSlider(listOf(tr("Transition"), tr("Size"), tr("Burn"))[i], v, percentText(v), k, a) { x -> session.adjustmentBloomValue(i.toUInt(), x); read() }
         }
         Adjustment.CHROMATIC_ABERRATION -> {
             AdjustKinds(adjustKinds(kind), CHROMA_KINDS.indexOf(shown.chromaKind), kindsTop ?: 0.dp, f, a) { session.adjustmentChromaKind(CHROMA_KINDS[it]); read() }
-            val names = if (shown.chromaKind == ChromaticKind.PERSPECTIVE) listOf("Transition", "Fall off") else listOf("Blur", "Transparency")
+            val names = if (shown.chromaKind == ChromaticKind.PERSPECTIVE) listOf(tr("Transition"), tr("Fall off")) else listOf(tr("Blur"), tr("Transparency"))
             RowsCard(rowsTop ?: 0.dp, f, k, sliders(2)) { i ->
                 val v = shown.chroma.getOrElse(i) { 0f }
                 AdjustSlider(names[i], v, percentText(v), k, a) { x -> session.adjustmentChromaValue(i.toUInt(), x); read() }
@@ -749,9 +751,9 @@ private fun AdjustControls(
             RowsCard(top, f, k, sliders(3) + AdjustSize.SwitchRow) { i ->
                 if (i < 3) {
                     val v = shown.noise.getOrElse(i) { 0f }
-                    AdjustSlider(listOf("Scale", "Octaves", "Turbulence")[i], v, percentText(v), k, a) { x -> session.adjustmentNoiseValue(i.toUInt(), x); read() }
+                    AdjustSlider(listOf(tr("Scale"), tr("Octaves"), tr("Turbulence"))[i], v, percentText(v), k, a) { x -> session.adjustmentNoiseValue(i.toUInt(), x); read() }
                 } else {
-                    Text("Additive", Modifier.align(Alignment.CenterStart).padding(start = GuideSize.LabelX), color = k.ink, fontSize = 17.sp, maxLines = 1)
+                    Text(tr("Additive"), Modifier.align(Alignment.CenterStart).padding(start = GuideSize.LabelX), color = k.ink, fontSize = 17.sp, maxLines = 1)
                     Box(Modifier.align(Alignment.CenterEnd).padding(end = GuideSize.SwitchEnd)) {
                         PocketSwitch(shown.noiseAdded) { session.adjustmentNoiseWays(shown.noiseMulti, it); read() }
                     }
@@ -760,7 +762,7 @@ private fun AdjustControls(
             RowsCard(top + pitch * 3 + AdjustSize.SwitchRow + AdjustSize.ListGap, f, k, List(2) { AdjustSize.ListRow }) { i ->
                 val multi = i == 1
                 Box(Modifier.matchParentSize().clickable { session.adjustmentNoiseWays(multi, shown.noiseAdded); read() })
-                Text(if (multi) "Multi" else "Single", Modifier.align(Alignment.CenterStart).padding(start = GuideSize.LabelX), color = k.ink, fontSize = 17.sp, maxLines = 1)
+                Text(if (multi) tr("Multi") else tr("Single"), Modifier.align(Alignment.CenterStart).padding(start = GuideSize.LabelX), color = k.ink, fontSize = 17.sp, maxLines = 1)
                 if (shown.noiseMulti == multi) {
                     Icon(PcIcons.Tick, null, Modifier.align(Alignment.CenterEnd).padding(end = GuideSize.TickEnd).size(15.dp), tint = LocalPocketColors.current.accent)
                 }
@@ -775,13 +777,13 @@ private fun AdjustControls(
             RowsCard(rowsTop ?: 0.dp, f, k, sliders(5)) { i ->
                 if (i == 0) {
                     // how much of what it did shows: only once it has done something
-                    AdjustSlider("Amount", shown.liquifyAmount, percentText(shown.liquifyAmount), k, a, enabled = shown.liquified, onLet = { session.adjustmentLiquifyAmountEnd() }) { x ->
+                    AdjustSlider(tr("Amount"), shown.liquifyAmount, percentText(shown.liquifyAmount), k, a, enabled = shown.liquified, onLet = { session.adjustmentLiquifyAmountEnd() }) { x ->
                         session.adjustmentLiquifyAmount(x)
                         read()
                     }
                 } else {
                     val v = shown.liquify.getOrElse(i - 1) { 0f }
-                    AdjustSlider(listOf("Size", "Pressure", "Distortion", "Momentum")[i - 1], v, percentText(v), k, a) { x -> session.adjustmentLiquifyValue((i - 1).toUInt(), x); read() }
+                    AdjustSlider(listOf(tr("Size"), tr("Pressure"), tr("Distortion"), tr("Momentum"))[i - 1], v, percentText(v), k, a) { x -> session.adjustmentLiquifyValue((i - 1).toUInt(), x); read() }
                 }
             }
         }
@@ -814,7 +816,7 @@ private fun LiquifyButtons(session: CanvasSession, shown: AdjustShown, k: CardCo
             .clickable(enabled = can) { session.adjustmentLiquifyReset(); read() },
         contentAlignment = Alignment.Center,
     ) {
-        Text("Reset", color = if (can) k.ink else k.ink.copy(alpha = 0.45f), fontSize = 17.sp, maxLines = 1)
+        Text(tr("Reset"), color = if (can) k.ink else k.ink.copy(alpha = 0.45f), fontSize = 17.sp, maxLines = 1)
     }
 }
 
@@ -838,9 +840,9 @@ private fun BoxScope.LiquifyModes(session: CanvasSession, shown: AdjustShown, k:
             Modifier.offset(x = GuideSize.BackX).size(CardSize.HeadButton).clip(CircleShape).background(k.headCancel).clickable(onClick = back),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(PcIcons.ChevronLeft, "Back", Modifier.size(22.dp), tint = k.cross)
+            Icon(PcIcons.ChevronLeft, tr("Back"), Modifier.size(22.dp), tint = k.cross)
         }
-        Text("Liquify Mode", Modifier.align(Alignment.Center), color = k.ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(tr("Liquify Mode"), Modifier.align(Alignment.Center), color = k.ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
     Column(
         Modifier.offset(GuideSize.RowsInset, AdjustSize.ModesTop).width(f.width - GuideSize.RowsInset * 2).clip(SmoothCornerShape(GuideSize.RowsCorner)).background(k.guideGroup)
@@ -941,7 +943,7 @@ private fun CurvesGraph(vm: PocketViewModel, session: CanvasSession, shown: Adju
                         val anchor = with(density) { Anchor(x.toDp(), y.toDp(), x.toDp(), y.toDp()) }
                         val which = index
                         val channelNow = ch
-                        vm.menu = glassMenu(listOf(listOf(MenuItem("Delete", danger = true) {
+                        vm.menu = glassMenu(listOf(listOf(MenuItem(tr("Delete"), danger = true) {
                             session.adjustmentCurveChannel(channelNow.toUInt())
                             session.adjustmentCurveDelete(which.toUInt())
                             read()
@@ -1014,8 +1016,8 @@ fun gradientCardMenuOrigin(centreX: Dp, cardTop: Dp, screenWidth: Dp): Pair<Dp, 
 /** A held gradient card's rows: Delete (red; none when it is the library's last) then Duplicate, neither asking first. */
 fun gradientCardMenu(count: Int, delete: () -> Unit, duplicate: () -> Unit): List<List<MenuItem>> = listOf(
     listOfNotNull(
-        if (count > 1) MenuItem("Delete", PcIcons.MenuTrash, danger = true, act = delete) else null,
-        MenuItem("Duplicate", PcIcons.MenuDuplicate, act = duplicate),
+        if (count > 1) MenuItem(tr("Delete"), PcIcons.MenuTrash, danger = true, act = delete) else null,
+        MenuItem(tr("Duplicate"), PcIcons.MenuDuplicate, act = duplicate),
     ),
 )
 
@@ -1134,7 +1136,7 @@ private fun GradientLibrary(vm: PocketViewModel, session: CanvasSession, shown: 
             .border(if (light) AdjustSize.LibraryEdge else 1.dp, if (light) Color(0xFFD9D9D9) else GradientDark.Rim, shape)
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
-        Text(if (editing) "Gradient Map" else "Gradient Library", Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibraryTitleBaseline), color = if (light) k.ink else GradientDark.Title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+        Text(if (editing) tr("Gradient Map") else tr("Gradient Library"), Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibraryTitleBaseline), color = if (light) k.ink else GradientDark.Title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
         Text(ADJUST_HINT, Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibrarySubtitleBaseline), color = LocalPocketColors.current.accent, fontSize = 14.sp, maxLines = 1)
         if (!editing) {
             Box(Modifier.offset(stretched(AdjustSize.LibraryAddX, extra), AdjustSize.LibraryButtonTop)) {
@@ -1149,7 +1151,7 @@ private fun GradientLibrary(vm: PocketViewModel, session: CanvasSession, shown: 
                     },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(PcIcons.Add, "Add", Modifier.size(22.dp), tint = glyph)
+                    Icon(PcIcons.Add, tr("Add"), Modifier.size(22.dp), tint = glyph)
                 }
             }
         }
@@ -1298,7 +1300,7 @@ private fun GradientEditor(vm: PocketViewModel, index: Int, g: GradientInfo, a: 
                         // with two stops a hold shows nothing; with more, any stop can go
                         if (hit != null && bar != null && stopDeletable(g0.stops.size)) {
                             val (mx, my) = stopMenuOrigin(bar.left + stopCentre(positions[hit], width), bar.top, screenWidth)
-                            vm.menu = MenuShown(listOf(listOf(MenuItem("Delete", PcIcons.MenuTrash, danger = true) {
+                            vm.menu = MenuShown(listOf(listOf(MenuItem(tr("Delete"), PcIcons.MenuTrash, danger = true) {
                                 vm.gradients.deleteStop(index.toUInt(), hit.toUInt())
                                 changedNow()
                             })), mx, my)
@@ -1368,7 +1370,7 @@ private fun StopColours(vm: PocketViewModel, rgb: Int, top: Dp, stopX: Dp, onPic
         Modifier.offset(left, top).size(s.PopWidth, s.PopHeight).shadow(14.dp, shape).clip(shape).background(fill)
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
-        Text("Colors", Modifier.padding(start = s.PopTitleX).paddingFromBaseline(top = s.PopTitleBaseline), color = if (c.light) Color.Black else GradientDark.PopTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+        Text(tr("Colors"), Modifier.padding(start = s.PopTitleX).paddingFromBaseline(top = s.PopTitleBaseline), color = if (c.light) Color.Black else GradientDark.PopTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
         OwnColourPickers(vm, rgb, tab, Modifier.offset(s.PopDiscX, s.PopDiscTop).size(s.PopDisc, s.PopTabsTop - s.PopDiscTop - 4.dp), onPick)
         // dark, the tabs stand on a bar of their own along the foot
         if (!c.light) Box(Modifier.offset(y = s.PopTabsTop).fillMaxWidth().height(s.PopHeight - s.PopTabsTop).background(GradientDark.PopTabs))

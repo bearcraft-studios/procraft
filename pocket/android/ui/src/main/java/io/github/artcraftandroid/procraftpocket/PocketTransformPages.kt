@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -59,10 +61,10 @@ fun snapVelocityAt(fraction: Float): Float = (fraction.coerceIn(0f, 1f) * SNAP_V
 /** A Snapping slider's value as the page shows it: the distance in points ("3"), the velocity's most as Max. */
 fun snapDistanceText(distance: Float): String = "${distance.roundToInt()}"
 
-fun snapVelocityText(velocity: Float): String = if (velocity >= SNAP_VELOCITY_MOST) "Max" else "${velocity.roundToInt()}"
+fun snapVelocityText(velocity: Float): String = if (velocity >= SNAP_VELOCITY_MOST) tr("Max") else "${velocity.roundToInt()}"
 
 /** The interpolations in Interpolation's page's order, with their names. */
-val INTERPOLATIONS = listOf(Interpolation.NEAREST to "Nearest neighbor", Interpolation.BILINEAR to "Bilinear", Interpolation.BICUBIC to "Bicubic")
+val INTERPOLATIONS by localized { listOf(Interpolation.NEAREST to tr("Nearest neighbor"), Interpolation.BILINEAR to tr("Bilinear"), Interpolation.BICUBIC to tr("Bicubic")) }
 
 /** Interpolation's row on the tall sheet: "Interpolation: Bilinear". */
 fun interpolationRowText(i: Interpolation): String = "Interpolation: ${INTERPOLATIONS.first { it.first == i }.second}"
@@ -122,7 +124,7 @@ private fun BoxScope.PageTop(title: String, titleTop: Dp, font: Float, weight: F
         Modifier.offset(k.BackX, k.BackTop - k.Grabber).size(k.Back).clip(CircleShape).background(if (c.light) c.pill else c.roundButton).clickable(onClick = onBack),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(PcIcons.ChevronLeft, "Back", Modifier.requiredSize(k.BackGlyph), tint = c.glyph)
+        Icon(PcIcons.ChevronLeft, tr("Back"), Modifier.requiredSize(k.BackGlyph), tint = c.glyph)
     }
     Text(
         title, Modifier.align(Alignment.TopCenter).offset(y = titleTop - k.Grabber), color = c.title, fontSize = font.sp, lineHeight = font.sp,
@@ -160,14 +162,14 @@ private fun PageGroup(top: Dp, rows: List<Dp>, chosen: Int = -1, content: @Compo
 fun SnappingPage(g: GuideSettings, onChange: (GuideSettings) -> Unit, onBack: () -> Unit) {
     val k = TransformPageSize
     Box(Modifier.fillMaxWidth().height(k.SnappingTall - k.Grabber)) {
-        PageTop("Snapping", k.SnappingTitleTop, k.SnappingTitleFont, FontWeight.Bold, onBack)
+        PageTop(tr("Snapping"), k.SnappingTitleTop, k.SnappingTitleFont, FontWeight.Bold, onBack)
         PageGroup(k.SwitchesTop, listOf(k.Row, k.Row)) {
-            SwitchPageRow("Magnetics", g.magnetics) { onChange(g.copy(magnetics = it)) }
-            SwitchPageRow("Snapping", g.snapping) { onChange(g.copy(snapping = it)) }
+            SwitchPageRow(tr("Magnetics"), g.magnetics) { onChange(g.copy(magnetics = it)) }
+            SwitchPageRow(tr("Snapping"), g.snapping) { onChange(g.copy(snapping = it)) }
         }
         PageGroup(k.SlidersTop, listOf(k.SliderRow, k.SliderRow)) {
-            PageSlider("Distance", snapDistanceFraction(g.distance), snapDistanceText(g.distance), g.snapping) { onChange(g.copy(distance = snapDistanceAt(it))) }
-            PageSlider("Velocity", g.velocity / SNAP_VELOCITY_MOST, snapVelocityText(g.velocity), true) { onChange(g.copy(velocity = snapVelocityAt(it))) }
+            PageSlider(tr("Distance"), snapDistanceFraction(g.distance), snapDistanceText(g.distance), g.snapping) { onChange(g.copy(distance = snapDistanceAt(it))) }
+            PageSlider(tr("Velocity"), g.velocity / SNAP_VELOCITY_MOST, snapVelocityText(g.velocity), true) { onChange(g.copy(velocity = snapVelocityAt(it))) }
         }
     }
 }
@@ -214,7 +216,7 @@ fun InterpolationPage(chosen: Interpolation, onChoose: (Interpolation) -> Unit, 
     val c = LocalPocketColors.current
     val k = TransformPageSize
     Box(Modifier.fillMaxWidth().height(k.InterpolationTall - k.Grabber)) {
-        PageTop("Interpolation", k.InterpolationTitleTop, k.InterpolationTitleFont, FontWeight.SemiBold, onBack)
+        PageTop(tr("Interpolation"), k.InterpolationTitleTop, k.InterpolationTitleFont, FontWeight.SemiBold, onBack)
         PageGroup(k.InterpolationsTop, INTERPOLATIONS.map { k.Row }, INTERPOLATIONS.indexOfFirst { it.first == chosen }) {
             INTERPOLATIONS.forEach { (kind, name) ->
                 val on = kind == chosen
@@ -253,16 +255,16 @@ val SAVED_SELECTION_WIDE = 128u
 val SAVED_SELECTION_TALL = 92u
 
 /** What Feather's Amount reads: "None" at 0, else its percentage. */
-fun featherText(amount: Float): String = (amount.coerceIn(0f, 1f) * 100f).roundToInt().let { if (it == 0) "None" else "$it%" }
+fun featherText(amount: Float): String = (amount.coerceIn(0f, 1f) * 100f).roundToInt().let { if (it == 0) tr("None") else "$it%" }
 
 /** Selection's Feather page: the Amount row and its slider, the selection's edges softened as it moves. */
 @Composable
 fun FeatherPage(amount: Float, onChange: (Float) -> Unit, onBack: () -> Unit) {
     val k = SelectionPageSize
     Box(Modifier.fillMaxWidth().height(k.Tall - TransformPageSize.Grabber)) {
-        PageTop("Feather", k.TitleTop, k.TitleFont, FontWeight.Bold, onBack)
+        PageTop(tr("Feather"), k.TitleTop, k.TitleFont, FontWeight.Bold, onBack)
         PageGroup(k.GroupTop, listOf(k.FeatherRow)) {
-            PageSlider("Amount", amount, featherText(amount), true, onChange)
+            PageSlider(tr("Amount"), amount, featherText(amount), true, onChange)
         }
     }
 }
@@ -280,10 +282,10 @@ fun SavedSelectionsPage(saved: List<androidx.compose.ui.graphics.ImageBitmap?>, 
                 .background(if (c.light) c.pill else c.roundButton).clickable(enabled = canSave, onClick = onSave),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(PcIcons.Add, "Add", Modifier.requiredSize(t.BackGlyph * 0.8f), tint = if (canSave) c.glyph else c.glyph.copy(alpha = 0.4f))
+            Icon(PcIcons.Add, tr("Add"), Modifier.requiredSize(t.BackGlyph * 0.8f), tint = if (canSave) c.glyph else c.glyph.copy(alpha = 0.4f))
         }
         if (saved.isEmpty()) {
-            Text("Empty list", Modifier.align(Alignment.Center), color = c.secondaryText, fontSize = 17.sp, maxLines = 1)
+            Text(tr("Empty list"), Modifier.align(Alignment.Center), color = c.secondaryText, fontSize = 17.sp, maxLines = 1)
         } else {
             PageGroup(k.GroupTop, saved.map { k.SavedRow }) {
                 saved.forEachIndexed { i, picture ->
@@ -294,7 +296,7 @@ fun SavedSelectionsPage(saved: List<androidx.compose.ui.graphics.ImageBitmap?>, 
                         Box(Modifier.size(k.SavedPicture).clip(androidx.compose.foundation.shape.RoundedCornerShape(6.dp)).background(androidx.compose.ui.graphics.Color.Black)) {
                             picture?.let { androidx.compose.foundation.Image(it, null, Modifier.matchParentSize()) }
                         }
-                        Text("Selection ${i + 1}", Modifier.padding(start = t.TextX), color = c.rowText, fontSize = 17.sp, maxLines = 1)
+                        Text(tr("Selection {0}", i + 1), Modifier.padding(start = t.TextX), color = c.rowText, fontSize = 17.sp, maxLines = 1)
                     }
                 }
             }

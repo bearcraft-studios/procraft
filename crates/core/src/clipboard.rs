@@ -116,7 +116,7 @@ pub fn picture_png(straight: &ThumbnailImage, icc: &[u8]) -> Option<Vec<u8>> {
 pub fn write_copy_png(image: ThumbnailImage, icc: Vec<u8>, path: String) -> bool {
     let Some(png) = picture_png(&copy_straight(&image), &icc) else { return false };
     let written = crate::project::write_atomically(std::path::Path::new(&path), |p| {
-        crate::storage::write(p, &png).map_err(|e| crate::project::file_error("copying", e))
+        crate::storage::write(p, &png).map_err(|e| crate::project::file_error(crate::message!("copying"), e))
     });
     written.is_ok()
 }
@@ -132,9 +132,9 @@ struct Named {
 
 /// A picture brought in: pasted, a photo or a file inserted. On a layer of its own, unless the
 /// current one is empty.
-const BROUGHT_IN: Named = Named { layer: "Inserted Image", step: "Imported Image", fills_empty: true };
+const BROUGHT_IN: Named = Named { layer: "Inserted Image", step: crate::message!("Imported Image"), fills_empty: true };
 /// A copy of what is selected put back on a layer of its own.
-const FROM_SELECTION: Named = Named { layer: "From selection", step: "new layer", fills_empty: false };
+const FROM_SELECTION: Named = Named { layer: "From selection", step: crate::message!("new layer"), fills_empty: false };
 
 /// `image` placed on a `width` × `height` canvas: centred, and scaled down to fit when `fit` and
 /// it is larger (premultiplied RGBA8; anything outside is cut off).
@@ -391,7 +391,11 @@ impl CanvasSession {
         }
         st.doc = doc;
         let Some(canvas) = st.canvas.as_mut() else { return };
-        canvas.name_next_step(if horizontal { "flip canvas horizontally" } else { "flip canvas vertically" });
+        canvas.name_next_step(if horizontal {
+            crate::message!("flip canvas horizontally")
+        } else {
+            crate::message!("flip canvas vertically")
+        });
         // mirrored on the GPU, nothing read back
         if rasterized || guide_moved || outside_dropped {
             canvas.flip_layers_and_document(ids, horizontal, before);
@@ -442,7 +446,7 @@ impl CanvasSession {
         st.finish_stroke();
         st.settle();
         let canvas = st.canvas.as_mut()?;
-        canvas.name_next_step("paste");
+        canvas.name_next_step(crate::message!("paste"));
         canvas.write_layer(mask, pixels);
         st.revision += 1;
         self.shared.frame(st);
@@ -457,7 +461,7 @@ impl CanvasSession {
             (st.doc.width(), st.doc.height())
         };
         let pixels = placed(image, w, h, fit)?;
-        let (name, step) = named.map_or((None, "new layer"), |n| (Some(n.layer), n.step));
+        let (name, step) = named.map_or((None, crate::message!("new layer")), |n| (Some(n.layer), n.step));
         if named.is_some_and(|n| n.fills_empty)
             && let Some(id) = self.fill_empty_current(&pixels, private, step)
         {

@@ -87,6 +87,7 @@ mod history;
 mod hooks;
 mod host;
 mod hues;
+mod i18n;
 #[cfg(test)]
 mod idle_tests;
 #[cfg(test)]
@@ -329,6 +330,7 @@ pub use gradients::{GradientInfo, GradientStop, Gradients};
 pub use guide::{GuideInfo, GuideType, GuideUnit, SymmetryType};
 pub use history::{COLOUR_HOLD_MS, ColourHistory};
 pub use hues::{HueControl, RING_HUES, SLIDER_HUES, hue_at, hue_position, hue_stops};
+pub use i18n::{app_language, configure_app_language, tr, trf};
 pub use interface_choice::{
     INTERFACE_CHOICE_FILE, InterfaceChoice, interface_choice, other_interface, set_interface_choice,
 };
@@ -380,6 +382,7 @@ pub use presets::{
     preset_number, preset_width, presets_from_json, presets_json, profile_chip, standard_presets,
 };
 pub use pressure::{pen_pressure, pen_pressure_scale};
+pub use procraft_engine::message;
 pub use project::{
     ArtworkInfo, Leaving, PdfBook, export_file_name, read_signature, save_failure_said, write_photo, write_signature,
 };
@@ -392,7 +395,7 @@ pub use quick_menu::{
     quick_menu_active_after_top, quick_menu_added, quick_menu_added_first, quick_menu_aim, quick_menu_hold_ms,
     quick_menu_renamed, quick_menu_saved, quick_menu_slots, quick_menus, quick_menus_saved,
 };
-pub use quickshape::{QuickShapeAnchor, QuickShapeInfo, QuickShapeKind};
+pub use quickshape::{QuickShapeAnchor, QuickShapeInfo, QuickShapeKind, quickshape_snapped_notice};
 pub use reference_view::{
     REFERENCE_CANVAS_FIRST, ReferenceSizes, ReferenceView, reference_canvas_side, reference_picture_point,
     reference_picture_rect, reference_view_pinched,
@@ -430,6 +433,8 @@ pub use studio::{
     studio_pages_named, studio_source_library,
 };
 pub use text::{TextAlignment, TextDraw, TextDrawn, TextInfo, TextRunInfo, TextSide};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use text_draw::{InterfaceRun, InterfaceText, draw_interface_text};
 pub use text_draw::{
     TextPicture, TextStyleFace, TextTypeface, add_system_text_fonts, add_text_font, add_text_font_file,
     draw_chosen_text, draw_chosen_text_phone, draw_text, import_text_font, set_text_family_alias, set_text_font_folder,
@@ -2019,7 +2024,7 @@ impl State {
 }
 
 /// What undo calls a stroke painting an adjustment on.
-pub(crate) const FILTER_STROKE: &str = "Filter stroke";
+pub(crate) const FILTER_STROKE: &str = crate::message!("Filter stroke");
 
 /// Ends the canvas's open stroke with `builder`'s final stamps: a painted or erased stroke is
 /// redrawn once in its final form (end taper); a smudge, which has already changed the layer, and
@@ -2032,10 +2037,10 @@ fn close_stroke(
 ) {
     // what undo calls it
     canvas.name_next_step(match canvas.stroke_tool() {
-        Some(StrokeTool::Erase) => "Erase stroke",
-        Some(StrokeTool::Smudge) => "Smudge stroke",
+        Some(StrokeTool::Erase) => crate::message!("Erase stroke"),
+        Some(StrokeTool::Smudge) => crate::message!("Smudge stroke"),
         _ if canvas.is_pencil() => FILTER_STROKE,
-        _ => "Paint stroke",
+        _ => crate::message!("Paint stroke"),
     });
     lay_stroke(canvas, builder, second, guide);
 }
@@ -5024,7 +5029,7 @@ impl CanvasSession {
             _ => None,
         };
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step("clear layer");
+            canvas.name_next_step(crate::message!("clear layer"));
             match painted {
                 Some(painted) => canvas.clear_layer_within(current, painted),
                 None => canvas.clear_layer(current),

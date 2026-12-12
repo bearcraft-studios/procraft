@@ -74,9 +74,7 @@ const CARD: [&str; 11] = [
 /// The card version 2 manifest `text` carries, if it carries one, read as version 1's is: the
 /// manifest version 1 would have, with the same id, name, version, author and description, its
 /// `files`, and what of the card it gives.
-fn card_of(text: &[u8], files: &[Listed]) -> Result<Option<Manifest>, Refusal> {
-    let value: serde_json::Value = serde_json::from_slice(text).map_err(|_| Refusal::Described)?;
-    let given = value.as_object().ok_or(Refusal::Described)?;
+fn card_of(given: &serde_json::Map<String, serde_json::Value>, files: &[Listed]) -> Result<Option<Manifest>, Refusal> {
     if !CARD.iter().any(|key| given.contains_key(*key)) {
         return Ok(None);
     }
@@ -141,13 +139,22 @@ fn card_of(text: &[u8], files: &[Listed]) -> Result<Option<Manifest>, Refusal> {
 #[cfg(test)]
 pub(crate) fn read_manifest(text: &[u8], files: Vec<Listed>) -> Result<Manifest, Refusal> {
     let read = craft_plugin_host::manifest::read(text, files, &app())?;
-    from_host(text, read)
+    from_host(text, read).map(Manifest::localized)
 }
 
 /// The manifest the host read from `text`, as the app keeps one: the card it carries read as
 /// version 1's is.
 fn from_host(text: &[u8], read: craft_plugin_host::manifest::Manifest) -> Result<Manifest, Refusal> {
-    let card = card_of(text, &read.files)?;
+    let mut given: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(text).map_err(|_| Refusal::Described)?;
+    let messages = match given.remove("locales") {
+        Some(value) => {
+            let locales = serde_json::from_value(value).map_err(|_| Refusal::Described)?;
+            crate::i18n::PluginMessages::new(locales).ok_or(Refusal::Described)?
+        }
+        None => crate::i18n::PluginMessages::default(),
+    };
+    let card = card_of(&given, &read.files)?;
     let (digest, network) = (read.digest, read.network);
     let (holds, controls, brush_controls, actions, kinds, layer_kinds, brush_engines, shape) = match card {
         Some(card) => (
@@ -188,7 +195,7 @@ fn from_host(text: &[u8], read: craft_plugin_host::manifest::Manifest) -> Result
         layer_kinds,
         brush_engines,
         permissions: Vec::new(),
-        shape,
+        shape: Shape { messages, ..shape },
         files: read.files,
         api: read.api,
         min_app: read.min_app_version,
@@ -202,8 +209,11 @@ fn from_host(text: &[u8], read: craft_plugin_host::manifest::Manifest) -> Result
 /// they shrink): its manifest read and its module checked, nothing run.
 pub(crate) fn read_package(zip: &ZipReader<'_>) -> Result<Package, Refusal> {
     let package = craft_plugin_host::package::read(zip, &app(), &[plugin_file::MANIFEST])?;
-    let manifest = from_host(&package.text, package.manifest)?;
-    Ok(Package { manifest, text: package.text, files: package.files })
+    let mut manifest = from_host(&package.text, package.manifest)?;
+    if let Some((_, data)) = package.files.iter().find(|(path, _)| path == plugin_file::LOCALES_FILE) {
+        manifest.shape.messages = plugin_file::read_locales(data)?;
+    }
+    Ok(Package { manifest: manifest.localized(), text: package.text, files: package.files })
 }
 
 /// The list of a kept plugin's `files`, as the app writes it beside them.
@@ -215,15 +225,20 @@ pub(crate) fn files_list(files: &[Listed]) -> Vec<u8> {
 /// written as it was kept says, and it is `id` at `version`.
 pub(crate) fn read_folder(folder: &Path, id: &str, version: &str, found: &[String]) -> Option<Manifest> {
     let kept = craft_plugin_host::package::read_folder(folder, id, version, found, &app())?;
-    from_host(&kept.text, kept.manifest).ok()
+    let mut manifest = from_host(&kept.text, kept.manifest).ok()?;
+    if found.iter().any(|path| path == plugin_file::LOCALES_FILE) {
+        let data = read_capped(&folder.join(plugin_file::LOCALES_FILE), plugin_file::MOST_LOCALES)?;
+        manifest.shape.messages = plugin_file::read_locales(&data).ok()?;
+    }
+    Some(manifest.localized())
 }
 
 /// The module of the version 2 plugin `id` at `version` in `dir`, if all of it holds up as it did.
-pub(crate) fn read_code(dir: &Path, id: &str, version: &str) -> Option<Vec<u8>> {
+pub(crate) fn read_code(dir: &Path, id: &str, version: &str) -> Option<(Vec<u8>, crate::i18n::PluginMessages)> {
     let folder = dir.join(id).join(version);
     let manifest = plugin_file::read_folder(&folder, id, version)?;
     (manifest.api > 0).then_some(())?;
-    read_capped(&folder.join(MODULE), MOST_MODULE)
+    Some((read_capped(&folder.join(MODULE), MOST_MODULE)?, manifest.shape.messages))
 }
 
 /// A file of the package's `assets/` folder of plugin `id` at `version` in `dir`.
@@ -288,6 +303,14 @@ pub(crate) mod tests {
         assert_eq!(m.author_url.as_deref(), Some("https://example.com/jane"));
         assert_eq!(m.repo.as_deref(), Some("jane/procraft-grid-tools"));
         assert!(!m.experimental);
+    }
+
+    #[test]
+    fn a_v2_manifest_reads_its_locales_without_a_static_card() {
+        let manifest = with("locales", json!({ "fr": { "Grid Tools": "Outils de grille" } })).unwrap();
+        let languages = [String::from("fr-CA")];
+        assert_eq!(manifest.shape.messages.lookup(&languages, "Grid Tools"), Some("Outils de grille"));
+        assert_eq!(with("locales", json!({ "fr": [] })).unwrap_err(), Refusal::Described);
     }
 
     #[test]

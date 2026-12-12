@@ -7,90 +7,117 @@
 //! the pattern, texture and blur shape the code names only by digest (each checked against it), and
 //! saves the brush as a QR code picture into a folder they pick (once; kept for the next).
 
+use procraft_plugin::call;
+
 use procraft_plugin::serde_json::{Value, json};
 
 use crate::brush::{Brush, data_of, load};
 use crate::format::{SETTINGS, switch};
 
+macro_rules! message {
+    ($source:literal) => {
+        $source
+    };
+}
+
+fn format_message(source: &str, values: &[&str]) -> String {
+    if let Ok(answer) = call("ui.translate", &json!({ "text": source, "values": values }))
+        && let Some(text) = answer.get("text").and_then(Value::as_str)
+    {
+        return text.to_owned();
+    }
+    source
+        .split_inclusive('}')
+        .map(|part| {
+            if let Some((head, index)) = part.strip_suffix('}').and_then(|part| part.rsplit_once('{'))
+                && let Some(value) = index.parse::<usize>().ok().and_then(|i| values.get(i))
+            {
+                return format!("{head}{value}");
+            }
+            part.to_owned()
+        })
+        .collect()
+}
+
 /// The pages: a title, and its settings by key with their labels; a key starting with `!` is a
 /// switch (`!a` of switches A, `!b` of B, then its bit).
 const PAGES: &[(&str, &[(&str, &str)])] = &[
     (
-        "Basics",
+        message!("Basics"),
         &[
-            ("thickness", "Thickness (px)"),
-            ("opacity", "Opacity"),
-            ("spacing", "Spacing"),
-            ("angle", "Angle"),
-            ("pattern_opacity", "Stamp opacity"),
-            ("!a27", "Constant opacity"),
+            ("thickness", message!("Thickness (px)")),
+            ("opacity", message!("Opacity")),
+            ("spacing", message!("Spacing")),
+            ("angle", message!("Angle")),
+            ("pattern_opacity", message!("Stamp opacity")),
+            ("!a27", message!("Constant opacity")),
         ],
     ),
     (
-        "Ends",
+        message!("Ends"),
         &[
-            ("start_thickness", "Start thickness"),
-            ("end_thickness", "End thickness"),
-            ("start_opacity", "Start opacity"),
-            ("end_opacity", "End opacity"),
-            ("start_duration", "Start duration"),
-            ("end_duration", "End duration"),
-            ("start_blur", "Start blur"),
-            ("middle_blur", "Middle blur"),
-            ("end_blur", "End blur"),
+            ("start_thickness", message!("Start thickness")),
+            ("end_thickness", message!("End thickness")),
+            ("start_opacity", message!("Start opacity")),
+            ("end_opacity", message!("End opacity")),
+            ("start_duration", message!("Start duration")),
+            ("end_duration", message!("End duration")),
+            ("start_blur", message!("Start blur")),
+            ("middle_blur", message!("Middle blur")),
+            ("end_blur", message!("End blur")),
         ],
     ),
     (
-        "Pressure and speed",
+        message!("Pressure and speed"),
         &[
-            ("pressure_thickness", "Pressure: thickness"),
-            ("pressure_opacity", "Pressure: opacity"),
-            ("pressure_blur", "Pressure: blur"),
-            ("speed_thickness", "Speed: thickness"),
-            ("speed_opacity", "Speed: opacity"),
-            ("speed_blur", "Speed: blur"),
+            ("pressure_thickness", message!("Pressure: thickness")),
+            ("pressure_opacity", message!("Pressure: opacity")),
+            ("pressure_blur", message!("Pressure: blur")),
+            ("speed_thickness", message!("Speed: thickness")),
+            ("speed_opacity", message!("Speed: opacity")),
+            ("speed_blur", message!("Speed: blur")),
         ],
     ),
     (
-        "Jitter",
+        message!("Jitter"),
         &[
-            ("jitter_position", "Position"),
-            ("jitter_thickness", "Thickness"),
-            ("jitter_opacity", "Opacity"),
-            ("jitter_spacing", "Spacing"),
-            ("jitter_angle", "Angle"),
-            ("jitter_hue", "Hue"),
-            ("jitter_saturation", "Saturation"),
-            ("jitter_brightness", "Brightness"),
+            ("jitter_position", message!("Position")),
+            ("jitter_thickness", message!("Thickness")),
+            ("jitter_opacity", message!("Opacity")),
+            ("jitter_spacing", message!("Spacing")),
+            ("jitter_angle", message!("Angle")),
+            ("jitter_hue", message!("Hue")),
+            ("jitter_saturation", message!("Saturation")),
+            ("jitter_brightness", message!("Brightness")),
         ],
     ),
     (
-        "Particles",
+        message!("Particles"),
         &[
-            ("!a16", "Scatter"),
-            ("particle_size", "Particle size"),
-            ("particle_density", "Particle density"),
-            ("particle_deviation", "Particle deviation"),
+            ("!a16", message!("Scatter")),
+            ("particle_size", message!("Particle size")),
+            ("particle_density", message!("Particle density")),
+            ("particle_deviation", message!("Particle deviation")),
         ],
     ),
     (
-        "Type",
+        message!("Type"),
         &[
-            ("colour_mix", "Watercolor: colour mix"),
-            ("wetness", "Watercolor: wetness"),
-            ("dragging", "Watercolor: dragging"),
-            ("shadow_size", "Double: outline size"),
-            ("shadow_distance", "Double: outline distance"),
-            ("shadow_angle", "Double: outline angle"),
+            ("colour_mix", message!("Watercolor: colour mix")),
+            ("wetness", message!("Watercolor: wetness")),
+            ("dragging", message!("Watercolor: dragging")),
+            ("shadow_size", message!("Double: outline size")),
+            ("shadow_distance", message!("Double: outline distance")),
+            ("shadow_angle", message!("Double: outline angle")),
         ],
     ),
     (
-        "Pictures and sharing",
+        message!("Pictures and sharing"),
         &[
-            ("texture_opacity", "Texture opacity"),
-            ("texture_scale", "Texture scale"),
-            ("texture_angle", "Texture angle"),
-            ("texture_lower_limit", "Texture lower limit"),
+            ("texture_opacity", message!("Texture opacity")),
+            ("texture_scale", message!("Texture scale")),
+            ("texture_angle", message!("Texture angle")),
+            ("texture_lower_limit", message!("Texture lower limit")),
         ],
     ),
 ];
@@ -98,37 +125,64 @@ const PAGES: &[(&str, &[(&str, &str)])] = &[
 /// The page with the pictures and sharing rows.
 const PICTURES_PAGE: usize = PAGES.len() - 1;
 /// What each picture is, as its rows name it; the texture's.
-const PICTURE_NAMES: [&str; 3] = ["Pattern", "Texture", "Blur shape"];
+const PICTURE_NAMES: [&str; 3] = [message!("Pattern"), message!("Texture"), message!("Blur shape")];
 const TEXTURE: usize = 1;
 
-const KINDS: [&str; 3] = ["Mono", "Watercolor", "Double"];
+const KINDS: [&str; 3] = [message!("Mono"), message!("Watercolor"), message!("Double")];
 
 /// The blend modes a brush can lay its strokes with, by the number its code keeps, in groups (a
 /// panel's choice holds eight at most).
 const BLEND_GROUPS: &[(&str, &[(u16, &str)])] = &[
-    ("Normal", &[(0, "Normal"), (11, "Behind"), (6, "Eraser")]),
-    ("Darken", &[(2, "Multiply"), (13, "Darken"), (14, "Color burn"), (15, "Linear burn"), (16, "Darker color")]),
+    (message!("Normal"), &[(0, message!("Normal")), (11, message!("Behind")), (6, message!("Eraser"))]),
     (
-        "Lighten",
-        &[(9, "Screen"), (17, "Lighten"), (18, "Color dodge"), (19, "Linear dodge"), (1, "Add"), (20, "Lighter color")],
-    ),
-    (
-        "Contrast",
+        message!("Darken"),
         &[
-            (5, "Overlay"),
-            (21, "Soft light"),
-            (22, "Hard light"),
-            (42, "Vivid light"),
-            (24, "Linear light"),
-            (25, "Pin light"),
-            (43, "Hard mix"),
+            (2, message!("Multiply")),
+            (13, message!("Darken")),
+            (14, message!("Color burn")),
+            (15, message!("Linear burn")),
+            (16, message!("Darker color")),
         ],
     ),
-    ("Difference", &[(27, "Difference"), (28, "Exclusion"), (7, "Subtract"), (29, "Divide")]),
-    ("Color", &[(39, "Hue"), (40, "Saturation"), (41, "Color"), (37, "Luminosity")]),
+    (
+        message!("Lighten"),
+        &[
+            (9, message!("Screen")),
+            (17, message!("Lighten")),
+            (18, message!("Color dodge")),
+            (19, message!("Linear dodge")),
+            (1, message!("Add")),
+            (20, message!("Lighter color")),
+        ],
+    ),
+    (
+        message!("Contrast"),
+        &[
+            (5, message!("Overlay")),
+            (21, message!("Soft light")),
+            (22, message!("Hard light")),
+            (42, message!("Vivid light")),
+            (24, message!("Linear light")),
+            (25, message!("Pin light")),
+            (43, message!("Hard mix")),
+        ],
+    ),
+    (
+        message!("Difference"),
+        &[
+            (27, message!("Difference")),
+            (28, message!("Exclusion")),
+            (7, message!("Subtract")),
+            (29, message!("Divide")),
+        ],
+    ),
+    (
+        message!("Color"),
+        &[(39, message!("Hue")), (40, message!("Saturation")), (41, message!("Color")), (37, message!("Luminosity"))],
+    ),
 ];
 /// What the blend choice shows for a mode in none of [`BLEND_GROUPS`], kept as it came.
-const OTHER_BLEND: &str = "As it came";
+const OTHER_BLEND: &str = message!("As it came");
 
 /// Where blend mode `blend` is in [`BLEND_GROUPS`]: its group and its place there.
 fn blend_place(blend: u16) -> Option<(usize, usize)> {
@@ -191,20 +245,20 @@ impl Studio {
     fn show(&mut self) {
         let (rows, does) = self.panel();
         self.rows = does;
-        let shown = json!({ "id": "studio", "title": "ibisPaint brush studio", "rows": rows });
+        let shown = json!({ "id": "studio", "title": message!("ibisPaint brush studio"), "rows": rows });
         let _ = procraft_plugin::call("ui.show_panel", &shown);
     }
 
     /// The panel's rows, and what each does.
     fn panel(&self) -> (Vec<Value>, Vec<Does>) {
         let Some(b) = &self.brush else {
-            let text = "Pick a brush that came from a brush QR code picture, then open its studio.";
+            let text = message!("Pick a brush that came from a brush QR code picture, then open its studio.");
             return (vec![json!({ "type": "text", "text": text })], vec![Does::Nothing]);
         };
         let mut rows = Vec::new();
         let mut does = Vec::new();
         let names: Vec<&str> = PAGES.iter().map(|p| p.0).collect();
-        rows.push(json!({ "type": "choice", "label": "Page", "options": names, "chosen": self.page }));
+        rows.push(json!({ "type": "choice", "label": message!("Page"), "options": names, "chosen": self.page }));
         does.push(Does::Page);
         if self.page == 0 {
             let kind = match b.ibis.kind() {
@@ -212,28 +266,32 @@ impl Studio {
                 crate::format::Kind::Double => 2,
                 _ => 0,
             };
-            rows.push(json!({ "type": "choice", "label": "Type", "options": KINDS, "chosen": kind }));
+            rows.push(json!({ "type": "choice", "label": message!("Type"), "options": KINDS, "chosen": kind }));
             does.push(Does::Kind);
             let mut groups: Vec<&str> = BLEND_GROUPS.iter().map(|g| g.0).collect();
             match blend_place(b.ibis.blend()) {
                 Some((g, m)) => {
-                    rows.push(json!({ "type": "choice", "label": "Blend modes", "options": groups, "chosen": g }));
+                    rows.push(
+                        json!({ "type": "choice", "label": message!("Blend modes"), "options": groups, "chosen": g }),
+                    );
                     does.push(Does::BlendGroup);
                     let modes: Vec<&str> = BLEND_GROUPS[g].1.iter().map(|m| m.1).collect();
-                    rows.push(json!({ "type": "choice", "label": "Blend mode", "options": modes, "chosen": m }));
+                    rows.push(
+                        json!({ "type": "choice", "label": message!("Blend mode"), "options": modes, "chosen": m }),
+                    );
                     does.push(Does::Blend(g));
                 }
                 None => {
                     groups.push(OTHER_BLEND);
                     let chosen = groups.len() - 1;
-                    rows.push(json!({ "type": "choice", "label": "Blend modes", "options": groups, "chosen": chosen }));
+                    rows.push(json!({ "type": "choice", "label": message!("Blend modes"), "options": groups, "chosen": chosen }));
                     does.push(Does::BlendGroup);
                 }
             }
         }
         if self.page == PICTURES_PAGE {
             rows.push(
-                json!({ "type": "choice", "label": "Picture", "options": PICTURE_NAMES, "chosen": self.picture }),
+                json!({ "type": "choice", "label": message!("Picture"), "options": PICTURE_NAMES, "chosen": self.picture }),
             );
             does.push(Does::Which);
             let k = self.picture;
@@ -242,7 +300,7 @@ impl Studio {
             does.push(Does::Picture(k));
             if let Some(m) = &b.pictures[k] {
                 let on = if k == TEXTURE { b.ibis.switches() & switch::TEXTURE_INVERT != 0 } else { m.inverted };
-                rows.push(json!({ "type": "switch", "label": "Invert", "on": on }));
+                rows.push(json!({ "type": "switch", "label": message!("Invert"), "on": on }));
                 does.push(Does::Invert(k));
                 let shown = if k == TEXTURE { crate::brush::texture_mask(&b.ibis, m) } else { m.clone() };
                 rows.push(json!({ "type": "text", "text": preview(&shown) }));
@@ -274,15 +332,15 @@ impl Studio {
             does.push(Does::Setting(s.key));
         }
         if self.page == PICTURES_PAGE {
-            rows.push(json!({ "type": "button", "label": "Save as a QR code picture" }));
+            rows.push(json!({ "type": "button", "label": message!("Save as a QR code picture") }));
             does.push(Does::Export);
             if let Some((_, label)) = export_folder() {
-                let words: String = format!("QR pictures go to {label}").chars().take(40).collect();
+                let words: String = format_message("QR pictures go to {0}", &[&label]).chars().take(40).collect();
                 rows.push(json!({ "type": "button", "label": words }));
                 does.push(Does::Folder);
             }
         }
-        rows.push(json!({ "type": "button", "label": "Reset" }));
+        rows.push(json!({ "type": "button", "label": message!("Reset") }));
         does.push(Does::Reset);
         (rows, does)
     }
@@ -356,7 +414,8 @@ impl Studio {
         let _ = procraft_plugin::files::delete(&f.path);
         let Some(b) = self.brush.as_mut() else { return };
         let Some(mask) = crate::brush::attached(&bytes) else {
-            let _ = procraft_plugin::ui::notice("That file isn't a picture this studio can read (PNG or JPEG).");
+            let _ =
+                procraft_plugin::ui::notice(message!("That file isn't a picture this studio can read (PNG or JPEG)."));
             return;
         };
         b.pictures[k] = Some(mask);
@@ -400,7 +459,7 @@ impl Studio {
         let code_name = if shown == crate::brush::UNNAMED { "" } else { shown.as_str() };
         let ibis = b.ibis.renamed(code_name).unwrap_or_else(|| b.ibis.clone());
         let Some(png) = crate::export::picture(&ibis) else {
-            let _ = procraft_plugin::ui::notice("This brush's settings are too long for one QR code.");
+            let _ = procraft_plugin::ui::notice(message!("This brush's settings are too long for one QR code."));
             return;
         };
         let taken: Vec<String> = procraft_plugin::files::folder_list(folder)
@@ -412,8 +471,8 @@ impl Studio {
             &json!({ "folder": folder, "path": file, "data": procraft_plugin::base64::encode(&png) }),
         );
         let said = match written {
-            Ok(_) => format!("Saved {file} in {label}"),
-            Err(e) => format!("The QR code picture couldn't be saved: {}", e.message),
+            Ok(_) => format_message("Saved {0} in {1}", &[&file, &label]),
+            Err(e) => format_message("The QR code picture couldn't be saved: {0}", &[&e.message]),
         };
         let _ = procraft_plugin::ui::notice(&said);
         self.show();
@@ -427,19 +486,22 @@ fn export_folder() -> Option<(String, String)> {
     let handle = kept.as_str()?;
     let granted = procraft_plugin::files::folders().ok()?;
     let g = granted.into_iter().find(|g| g.folder == handle)?;
-    let label = if g.label.is_empty() { "the folder".to_owned() } else { g.label };
+    let label = if g.label.is_empty() { format_message("the folder", &[]) } else { g.label };
     Some((g.folder, label))
 }
 
 /// A picture row's words (40 characters at most): what is attached, and whether it is the
 /// picture the code names.
 fn picture_label(what: &str, named: Option<[u8; 16]>, attached: Option<&crate::brush::Mask>) -> String {
+    let what = format_message(what, &[]);
     match (attached, named) {
-        (None, None) => format!("{what}: attach a picture"),
-        (None, Some(_)) => format!("{what}: attach (the code names one)"),
-        (Some(m), Some(d)) if m.digest == Some(d) => format!("{what}: the code's own picture"),
-        (Some(_), Some(_)) => format!("{what}: not the code's picture"),
-        (Some(_), None) => format!("{what}: a picture attached"),
+        (None, None) => format_message("{0}: attach a picture", &[&what]).chars().take(40).collect(),
+        (None, Some(_)) => format_message("{0}: attach (the code names one)", &[&what]).chars().take(40).collect(),
+        (Some(m), Some(d)) if m.digest == Some(d) => {
+            format_message("{0}: the code's own picture", &[&what]).chars().take(40).collect()
+        }
+        (Some(_), Some(_)) => format_message("{0}: not the code's picture", &[&what]).chars().take(40).collect(),
+        (Some(_), None) => format_message("{0}: a picture attached", &[&what]).chars().take(40).collect(),
     }
 }
 

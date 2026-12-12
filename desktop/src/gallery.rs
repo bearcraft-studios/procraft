@@ -5,6 +5,8 @@
 //! share, duplicate or delete. The artworks are the core's store (gallery.rs), kept in the app's folder; the presets
 //! are the core's too, kept as the Android app keeps them.
 
+use procraft_core::{message, tr, trf};
+
 use crate::scroll::ScrollArea;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -408,7 +410,7 @@ impl Gallery {
             crate::files::app_dir().join("artworks").to_string_lossy().into_owned(),
         ));
         if let Some(said) = gallery.store.take_unreadable_said() {
-            crate::files::tell_later("Not every artwork can be shown", &said);
+            crate::files::tell_later(procraft_core::tr("Not every artwork can be shown"), &said);
         }
         gallery
     }
@@ -613,7 +615,7 @@ impl Gallery {
                         ui.painter(),
                         at,
                         Align2::CENTER_CENTER,
-                        "Tap + to start a new canvas",
+                        tr("Tap + to start a new canvas"),
                         17.0,
                         Weight::Regular,
                         argb(TEXT),
@@ -751,7 +753,7 @@ impl Gallery {
 
     /// [`Self::pick`] of the folders `picked`.
     fn pick_of(&self, picked: Vec<String>) -> GalleryPick {
-        gallery_pick_ending(self.entries.clone(), picked, self.stack.is_some(), crate::trash::DELETED_GO)
+        gallery_pick_ending(self.entries.clone(), picked, self.stack.is_some(), tr(crate::trash::DELETED_GO))
     }
 
     /// Selecting, a tap on the artwork or stack in `dir` picks it, or lets it go.
@@ -800,7 +802,7 @@ impl Gallery {
                 self.end_selecting();
             }
             SelectAction::Delete => {
-                self.alert.open(&pick.delete_title, &pick.delete_message, "Delete", Some(&icons::TRASH));
+                self.alert.open(&pick.delete_title, &pick.delete_message, tr("Delete"), Some(&icons::TRASH));
             }
             SelectAction::More => self.more_open = !self.more_open,
             // several go into one PDF, named after the stack they are in (or the one picked alone)
@@ -822,7 +824,7 @@ impl Gallery {
     /// under More, the title on one line shrunk to fit beside them.
     fn header_fit(&mut self, ui: &Ui, screen: Rect) -> GalleryHeaderFit {
         let title = self.stack.as_ref().map_or("ProCraft", |s| s.1.as_str()).to_owned();
-        let own = ui.painter().layout_no_wrap(title, Weight::Bold.font(36.0), Color32::WHITE).size();
+        let own = crate::look::layout_no_wrap(ui.painter(), title, Weight::Bold.font(36.0), Color32::WHITE).size();
         // in a stack the name follows the way back; selecting, it stands alone
         let title_x = if self.stack.is_some() && !self.selecting { 60.0 } else { 32.0 };
         let fit = gallery_header_fit(
@@ -934,7 +936,7 @@ impl Gallery {
                 ui.painter(),
                 pos2(body.left() + 24.0, body.top() + 14.0),
                 Align2::LEFT_TOP,
-                "More Options",
+                tr("More Options"),
                 24.0,
                 Weight::Bold,
                 ink,
@@ -1113,7 +1115,7 @@ impl Gallery {
                 ui.painter(),
                 pos2(field.center().x, field.bottom() + 12.0),
                 Align2::CENTER_TOP,
-                "ProCraft",
+                tr("ProCraft"),
                 64.0,
                 Weight::Bold,
                 Color32::WHITE,
@@ -1136,7 +1138,7 @@ impl Gallery {
                 ui.painter(),
                 recovery.center(),
                 Align2::CENTER_CENTER,
-                "Start Gallery Recovery",
+                tr("Start Gallery Recovery"),
                 15.0,
                 Weight::Regular,
                 ink,
@@ -1369,7 +1371,7 @@ impl Gallery {
                 ui,
                 pos2(screen.left() + 32.0, top + 11.0),
                 Align2::LEFT_TOP,
-                "ProCraft",
+                tr("ProCraft"),
                 argb(TITLE).gamma_multiply(title_in),
                 &fit,
             );
@@ -1822,7 +1824,7 @@ impl Gallery {
         self.restore_alert.ask(crate::alert::Asking {
             title,
             message,
-            action: "Restore".to_owned(),
+            action: procraft_core::tr("Restore").to_owned(),
             icon: None,
             destructive: false,
             extra: None,
@@ -1843,7 +1845,8 @@ impl Gallery {
         let (k, origin) = (0.2 + 0.8 * open, pos2(cell.center().x + width / 2.0, frame.center().y));
         let grown = |r: Rect| Rect::from_min_max(origin + (r.min - origin) * k, origin + (r.max - origin) * k);
         let mut x = cell.center().x - width / 2.0;
-        for (label, delete) in [("Share", false), ("Duplicate", false), ("Delete", true)] {
+        for (label, delete) in [(message!("Share"), false), (message!("Duplicate"), false), (message!("Delete"), true)]
+        {
             let pill =
                 Rect::from_min_size(pos2(x, frame.center().y - SWIPE_PILL.1 / 2.0), vec2(SWIPE_PILL.0, SWIPE_PILL.1));
             x += SWIPE_PILL.0 + 3.0;
@@ -1856,7 +1859,7 @@ impl Gallery {
                 ui.painter(),
                 drawn.center(),
                 Align2::CENTER_CENTER,
-                label,
+                tr(label),
                 words,
                 Weight::SemiBold,
                 ink.gamma_multiply(alpha),
@@ -1873,10 +1876,10 @@ impl Gallery {
                     "Delete" => {
                         self.swiped = None;
                         self.deleting = Some(on.dir.clone());
-                        let title = format!("Delete \u{201c}{}\u{201d}?", on.name);
+                        let title = trf("Delete \u{201c}{0}\u{201d}?", &[("0", &on.name)]);
                         // what goes with it, and where (the system's trash), as Select's Delete says
                         let message = self.pick_of(vec![on.dir.clone()]).delete_message;
-                        self.alert.open(&title, &message, "Delete", Some(&icons::TRASH));
+                        self.alert.open(&title, &message, tr("Delete"), Some(&icons::TRASH));
                     }
                     _ => {
                         self.swiped = None;
@@ -1938,7 +1941,7 @@ impl Gallery {
                 ui.painter(),
                 pos2(rect.left() + 22.0, rect.top() + 27.5),
                 Align2::LEFT_CENTER,
-                "Image Format",
+                tr("Image Format"),
                 24.0,
                 Weight::Bold,
                 ink,
@@ -2140,7 +2143,7 @@ impl Gallery {
         let ink = if self.selecting && chosen { Color32::WHITE } else { argb(TEXT) };
         let name = one_line(ui, &a.name, 13.0, Weight::SemiBold, ink, frame.width());
         let at = pos2(cell.center().x - name.size().x / 2.0, frame.bottom() + 12.0);
-        ui.painter().galley(at, name.clone(), Color32::WHITE);
+        crate::look::draw_layout(ui.painter(), at, name.clone(), Color32::WHITE);
         let size = format!("{} \u{d7} {}px", a.width, a.height);
         text(
             ui.painter(),
@@ -2195,8 +2198,8 @@ impl Gallery {
         let ink = if self.selecting && chosen { Color32::WHITE } else { argb(TEXT) };
         let label = one_line(ui, name, 13.0, Weight::SemiBold, ink, frame.width());
         let at = pos2(cell.center().x - label.size().x / 2.0, frame.bottom() + 12.0);
-        ui.painter().galley(at, label.clone(), Color32::WHITE);
-        let count = format!("{} artworks", artworks.len());
+        crate::look::draw_layout(ui.painter(), at, label.clone(), Color32::WHITE);
+        let count = trf("{0} artworks", &[("0", &artworks.len())]);
         text(
             ui.painter(),
             pos2(cell.center().x, at.y + label.size().y),
@@ -2259,7 +2262,7 @@ impl Gallery {
                 ui.painter(),
                 pos2(body.left() + 23.0, body.top() + 21.0),
                 Align2::LEFT_TOP,
-                "New canvas",
+                tr("New canvas"),
                 26.0,
                 Weight::Bold,
                 ink,
@@ -2280,7 +2283,7 @@ impl Gallery {
             let row =
                 Rect::from_min_size(pos2(body.left() + 9.0, body.top() + NEW_HEADER), vec2(NEW_WIDTH - 18.0, 38.0));
             ui.painter().rect_filled(row, 19.0, argb(LIGHT_ROW_STRONG));
-            preset_row(ui, row, "Screen Size", &format!("{sw} \u{d7} {sh}px"), P3);
+            preset_row(ui, row, tr("Screen Size"), &format!("{sw} \u{d7} {sh}px"), P3);
             if ui.interact(row, ui.scope_id().with("screen size"), Sense::click()).clicked() {
                 asked = Some(Asked::ScreenSize(self.folder()));
             }
@@ -2290,7 +2293,7 @@ impl Gallery {
                     let line = row.translate(vec2(0.0, 38.0 + 1.0));
                     ui.painter().rect_filled(line, 19.0, argb(LIGHT_ROW_STRONG));
                     let size = format!("{} \u{d7} {}px", picture.width, picture.height);
-                    preset_row(ui, line, "Clipboard", &size, procraft_core::SRGB);
+                    preset_row(ui, line, procraft_core::tr("Clipboard"), &size, procraft_core::SRGB);
                     if ui.interact(line, ui.scope_id().with("clipboard"), Sense::click()).clicked() {
                         asked = Some(Asked::Clipboard(picture.clone(), self.folder()));
                     }
@@ -2409,18 +2412,19 @@ impl Gallery {
 fn restore_said(name: &str, ago_ms: u64) -> (String, String) {
     let minutes = ago_ms / 60_000;
     let ago = match minutes {
-        0 => "just now".to_owned(),
-        1 => "a minute ago".to_owned(),
-        2..60 => format!("{minutes} minutes ago"),
-        60..120 => "an hour ago".to_owned(),
-        120..2880 => format!("{} hours ago", minutes / 60),
-        _ => format!("{} days ago", minutes / 1440),
+        0 => tr("just now").to_owned(),
+        1 => tr("a minute ago").to_owned(),
+        2..60 => trf("{0} minutes ago", &[("0", &minutes)]),
+        60..120 => tr("an hour ago").to_owned(),
+        120..2880 => trf("{0} hours ago", &[("0", &(minutes / 60))]),
+        _ => trf("{0} days ago", &[("0", &(minutes / 1440))]),
     };
     (
-        format!("Restore the earlier version of \u{201c}{name}\u{201d}?"),
-        format!(
-            "It was kept {ago}, before the artwork was last opened or cropped. The version you have now is kept in its \
-             place, so restoring again brings it back."
+        trf("Restore the earlier version of \u{201c}{0}\u{201d}?", &[("0", &name)]),
+        trf(
+            "It was kept {0}, before the artwork was last opened or cropped. The version you have now is kept in its \
+             place, so restoring again brings it back.",
+            &[("0", &ago)],
         ),
     )
 }
@@ -2448,20 +2452,37 @@ fn preset_row(ui: &Ui, row: Rect, name: &str, size: &str, profile: &str) {
         let chip =
             Rect::from_min_max(pos2(x - galley.size().x - 16.0, row.center().y - 9.0), pos2(x, row.center().y + 9.0));
         ui.painter().rect_filled(chip, 9.0, argb(LIGHT_CHIP));
-        ui.painter().galley(pos2(chip.left() + 8.0, chip.center().y - galley.size().y / 2.0), galley, ink);
+        crate::look::draw_layout(
+            ui.painter(),
+            pos2(chip.left() + 8.0, chip.center().y - galley.size().y / 2.0),
+            galley,
+            ink,
+        );
         x = chip.left() - 4.0;
     }
     let galley = one_line(ui, name, 17.0, Weight::Regular, ink, x - 8.0 - (row.left() + 17.0));
-    ui.painter().galley(pos2(row.left() + 17.0, row.center().y - galley.size().y / 2.0), galley, ink);
+    crate::look::draw_layout(
+        ui.painter(),
+        pos2(row.left() + 17.0, row.center().y - galley.size().y / 2.0),
+        galley,
+        ink,
+    );
 }
 
 /// `text` on one line at most `max_width` wide, ending in "…" when cut.
-fn one_line(ui: &Ui, text: &str, size: f32, weight: Weight, colour: Color32, max_width: f32) -> Arc<egui::Galley> {
+fn one_line(
+    ui: &Ui,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    colour: Color32,
+    max_width: f32,
+) -> crate::look::TextLayout {
     let mut job = LayoutJob::default();
     let format = TextFormat { font_id: weight.font(size), color: colour, ..Default::default() };
     job.append(text, 0.0, format);
     job.wrap = TextWrapping { max_width, max_rows: 1, break_anywhere: true, overflow_character: Some('\u{2026}') };
-    ui.painter().layout_job(job)
+    crate::look::layout_job(ui.painter(), job)
 }
 
 fn presets_path() -> std::path::PathBuf {
@@ -2689,15 +2710,15 @@ fn select_action(action: GalleryAction) -> SelectAction {
 /// A title-row button's name, as More's list shows it.
 fn action_label(action: GalleryAction) -> &'static str {
     match action {
-        GalleryAction::Select => "Select",
-        GalleryAction::Import => "Import",
-        GalleryAction::Photo => "Photo",
-        GalleryAction::Stack => "Stack",
-        GalleryAction::Preview => "Preview",
-        GalleryAction::Share => "Share",
-        GalleryAction::Duplicate => "Duplicate",
-        GalleryAction::Delete => "Delete",
-        GalleryAction::More => "More",
+        GalleryAction::Select => tr("Select"),
+        GalleryAction::Import => tr("Import"),
+        GalleryAction::Photo => tr("Photo"),
+        GalleryAction::Stack => tr("Stack"),
+        GalleryAction::Preview => tr("Preview"),
+        GalleryAction::Share => tr("Share"),
+        GalleryAction::Duplicate => tr("Duplicate"),
+        GalleryAction::Delete => tr("Delete"),
+        GalleryAction::More => tr("More"),
     }
 }
 
@@ -2705,7 +2726,7 @@ fn action_label(action: GalleryAction) -> &'static str {
 /// as it always was where it fits; else shrunk as `fit` says, about the same middle, on one line
 /// cut short past the room it gets. Where it is.
 fn title_text(ui: &Ui, at: Pos2, align: Align2, name: &str, ink: Color32, fit: &GalleryHeaderFit) -> Rect {
-    let own = ui.painter().layout_no_wrap(name.to_owned(), Weight::Bold.font(36.0), ink).size();
+    let own = crate::look::layout_no_wrap(ui.painter(), name.to_owned(), Weight::Bold.font(36.0), ink).size();
     if fit.title_scale >= 1.0 && own.x <= fit.title_room + 0.5 {
         return text(ui.painter(), at, align, name, 36.0, Weight::Bold, ink);
     }
@@ -2716,7 +2737,7 @@ fn title_text(ui: &Ui, at: Pos2, align: Align2, name: &str, ink: Color32, fit: &
     };
     let galley = one_line(ui, name, 36.0 * fit.title_scale, Weight::Bold, ink, fit.title_room.max(1.0));
     let rect = Align2::LEFT_CENTER.anchor_size(pos2(at.x, middle), galley.size());
-    ui.painter().galley(rect.min, galley, ink);
+    crate::look::draw_layout(ui.painter(), rect.min, galley, ink);
     rect
 }
 

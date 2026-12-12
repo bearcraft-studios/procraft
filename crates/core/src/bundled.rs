@@ -107,10 +107,17 @@ mod tests {
         for (name, bytes) in BUNDLED {
             let package = read_package(bytes).unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
             let folder = root.join(name);
+            let manifest = if is_v2(&folder) { crate::plugin_v2::MANIFEST } else { "craft-extension.json" };
+            let text = std::fs::read(folder.join(manifest)).unwrap();
+            let mut wanted: Value = serde_json::from_slice(&text).unwrap();
+            let locales = wanted.as_object_mut().unwrap().remove("locales");
+            let packed_locales = package
+                .file(crate::plugin_file::LOCALES_FILE)
+                .map(|data| serde_json::from_slice::<Value>(data).unwrap());
+            assert!(packed_locales == locales, "{name}'s locales have changed: {REPACK}");
             if is_v2(&folder) {
-                // a version 2 plugin's manifest goes in as it is, with its code
-                let text = std::fs::read(folder.join(crate::plugin_v2::MANIFEST)).unwrap();
-                assert_eq!(package.manifest_text(), text.as_slice(), "{name}'s manifest has changed: {REPACK}");
+                let packed: Value = serde_json::from_slice(package.manifest_text()).unwrap();
+                assert_eq!(packed, wanted, "{name}'s manifest has changed: {REPACK}");
                 assert!(package.file(crate::plugin_run::MODULE).is_some(), "{name}");
                 let line = format!("{name} {}", source_digest(&folder));
                 assert!(sources.lines().any(|kept| kept == line), "plugins/{name} has changed: {REPACK}");
@@ -118,8 +125,6 @@ mod tests {
                 continue;
             }
             // the manifest as packed is the folder's, with the files it lists added
-            let text = std::fs::read(folder.join("craft-extension.json")).unwrap();
-            let wanted: Value = serde_json::from_slice(&text).unwrap();
             let mut packed: Value = serde_json::from_slice(package.manifest_text()).unwrap();
             packed.as_object_mut().unwrap().remove("files");
             assert_eq!(packed, wanted, "{name}'s manifest has changed: {REPACK}");

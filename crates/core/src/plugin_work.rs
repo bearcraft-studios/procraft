@@ -45,7 +45,7 @@ pub(crate) fn jobs_call(state: &HostState, method: &str, args: &Value) -> Result
                 args.get("name").and_then(Value::as_str).ok_or(("bad_arguments", "`name` must be text".to_owned()))?;
             let input = args.get("input").cloned().unwrap_or(Value::Null);
             let store = shared.store.as_deref().ok_or(("refused", "its code isn't kept".to_owned()))?;
-            let (_, code) = crate::plugin_file::read_code(store, &shared.id, &shared.version)
+            let (_, code, _) = crate::plugin_file::read_code(store, &shared.id, &shared.version)
                 .ok_or(("refused", "its code couldn't be read again".to_owned()))?;
             let sink = Arc::new(ToPlugin(Arc::downgrade(shared)));
             let job = jobs().start(&shared.id, name, input, code.into(), sink)?;

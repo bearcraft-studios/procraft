@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft
 
+import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import io.github.artcraftandroid.procraft.core.InterfaceChoice
@@ -14,7 +15,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], application = Application::class)
 class InterfaceSwitchTest {
     private val context get() = RuntimeEnvironment.getApplication()
 

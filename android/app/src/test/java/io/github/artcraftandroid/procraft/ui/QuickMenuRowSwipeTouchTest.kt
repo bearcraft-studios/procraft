@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -39,7 +40,7 @@ import kotlin.math.roundToInt
  * high; Delete opens 70 wide.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], application = Application::class)
 class QuickMenuRowSwipeTouchTest {
     private val compose = createAndroidComposeRule<ComponentActivity>()
 
