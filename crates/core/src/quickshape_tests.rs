@@ -265,6 +265,134 @@ fn a_finger_tapped_on_a_held_shape_switches_it_and_it_stays_switched() {
     s.quickshape_done();
 }
 
+/// #559: how the stroke holding a snapped ellipse (pointer 1) and the finger that made it a circle
+/// (pointer 2) lift: the one whose lift is told first, and when each lifts (ms after the finger
+/// landed). Together they may come in either order at the same time, or a few ms apart.
+const BOTH_LIFT: [(&str, u64, f64, f64); 6] = [
+    ("together, the stroke's lift told first", 1, 120.0, 120.0),
+    ("together, the finger's lift told first", 2, 120.0, 120.0),
+    ("the stroke 4 ms before the finger", 1, 120.0, 124.0),
+    ("the finger 4 ms before the stroke", 2, 120.0, 124.0),
+    ("the finger, then the stroke", 2, 120.0, 420.0),
+    ("the stroke, then the finger", 1, 120.0, 420.0),
+];
+
+/// One of [`BOTH_LIFT`]: a loop drawn by `kind` and held until it snaps to an ellipse, a finger
+/// down far off making it a circle, then both lifting (with `waits`, the stroke's input waiting for
+/// the frames, as on a tablet: a frame takes the stroke's end after the lifts). The circle shown
+/// before the lifts, the one kept after them, and all the touches asked of the app from the
+/// finger's landing to a second after the lifts.
+fn both_lift(
+    kind: PointerKind,
+    waits: bool,
+    (first, first_ms, second_ms): (u64, f64, f64),
+) -> Option<(QuickShapeInfo, Option<QuickShapeInfo>, Vec<TouchCommand>)> {
+    let s = session(1024, 1024)?;
+    s.set_display_scale(2.0);
+    s.set_brush_size(0.1);
+    s.shared.set_frames_take_pen(waits);
+    let last = draw_and_hold(&s, kind, &Hand::small(1.04));
+    assert_eq!(s.quickshape_info().map(|i| i.kind), Some(QuickShapeKind::Ellipse), "{kind:?}");
+    // (landing once the hold has snapped it)
+    let landed = last.time_ms + 720.0;
+    let finger = (60.0, 980.0);
+    let mut out = s.touch_down(2, PointerKind::Finger, touch_at(finger.0, finger.1, landed));
+    let circle = s.quickshape_info().unwrap();
+    assert_eq!(circle.kind, QuickShapeKind::Circle, "{kind:?}");
+    // each lifts where it is
+    let lift = |id: u64, ms: f64| {
+        let at = if id == 1 { (last.x, last.y) } else { finger };
+        s.touch_up(id, touch_at(at.0, at.1, landed + ms))
+    };
+    out.extend(lift(first, first_ms));
+    out.extend(lift(3 - first, second_ms));
+    // a frame takes what waited for it (the stroke's end), and the app ticks on
+    {
+        let mut st = s.shared.lock();
+        s.shared.take_queued_input(&mut st);
+    }
+    for after in [4.0, 50.0, 400.0, 1000.0] {
+        out.extend(s.touch_tick(landed + second_ms + after));
+    }
+    let held = s.shared.lock().shape.as_ref().is_some_and(|edit| edit.is_held());
+    assert!(!held, "{kind:?}: the shape still held after both lifted");
+    let kept = s.quickshape_info();
+    s.quickshape_done();
+    Some((circle, kept, out))
+}
+
+/// #559: a held ellipse made a circle by a second finger stays a circle, as it showed, however the
+/// stroke and the finger lift: together (in either order at the same time, or a few ms apart),
+/// the finger first or the stroke first; and lifting together is no two-finger tap, so nothing is
+/// undone. (Before, the finger lifting first turned the circle back into an ellipse, and the stroke
+/// lifting first was ended only by the finger's lift, the shape thrown to where the finger was.)
+/// So with a pen or a finger drawing, and with the stroke's input waiting for the frames.
+#[test]
+fn a_circle_stays_a_circle_however_the_stroke_and_the_finger_lift() {
+    let mut wrong = Vec::new();
+    for waits in [false, true] {
+        for kind in [PointerKind::Finger, PointerKind::Stylus] {
+            // (waiting for the frames, the ways they lift together)
+            let lifts = if waits { &BOTH_LIFT[..4] } else { &BOTH_LIFT[..] };
+            for &(name, first, first_ms, second_ms) in lifts {
+                let Some((circle, kept, out)) = both_lift(kind, waits, (first, first_ms, second_ms)) else { return };
+                let case = format!("{kind:?}, waits {waits}, {name}");
+                let undone = out.iter().filter(|c| matches!(c, TouchCommand::Undo | TouchCommand::Redo)).count();
+                let moved = kept.as_ref().map_or(f32::INFINITY, |k| {
+                    k.handles.iter().zip(&circle.handles).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+                });
+                println!(
+                    "{case}: kept {:?}, handles moved {moved:.2}, undo/redo {undone}",
+                    kept.as_ref().map(|k| k.kind)
+                );
+                if kept.as_ref().map(|k| k.kind) != Some(QuickShapeKind::Circle) || moved > 0.5 || undone > 0 {
+                    wrong.push(format!("{case}: kept {:?} (handles moved {moved}), {out:?}", kept.map(|k| k.kind)));
+                }
+                if !waits && !out.contains(&TouchCommand::StrokeEnded) {
+                    wrong.push(format!("{case}: the stroke never ended: {out:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #559: two fingers tapped still undo with no shape about, and once a circle is kept by the
+/// stroke and the finger lifting together, a two-finger tap after undoes once, as ever.
+#[test]
+fn two_fingers_tapped_still_undo_with_no_shape_and_after_a_kept_circle() {
+    let Some(s) = session(1024, 1024) else { return };
+    s.set_display_scale(2.0);
+    s.set_brush_size(0.1);
+    let tap = |at: f64| {
+        let mut out = s.touch_down(5, PointerKind::Finger, touch_at(400.0, 600.0, at));
+        out.extend(s.touch_down(6, PointerKind::Finger, touch_at(520.0, 600.0, at + 10.0)));
+        out.extend(s.touch_up(5, touch_at(400.0, 600.0, at + 90.0)));
+        out.extend(s.touch_up(6, touch_at(520.0, 600.0, at + 90.0)));
+        out.extend(s.touch_tick(at + 1000.0));
+        out.iter().filter(|c| **c == TouchCommand::Undo).count()
+    };
+    // a circle kept by both lifting together, then a tap
+    let last = draw_and_hold(&s, PointerKind::Finger, &Hand::small(1.04));
+    let t = last.time_ms;
+    s.touch_down(2, PointerKind::Finger, touch_at(60.0, 980.0, t + 720.0));
+    let mut out = s.touch_up(1, touch_at(last.x, last.y, t + 840.0));
+    out.extend(s.touch_up(2, touch_at(60.0, 980.0, t + 840.0)));
+    assert!(!out.contains(&TouchCommand::Undo), "{out:?}");
+    assert_eq!(s.quickshape_info().map(|i| i.kind), Some(QuickShapeKind::Circle));
+    assert_eq!(tap(t + 2000.0), 1, "after a kept circle");
+    s.quickshape_done();
+    // a stroke drawn and lifted: no shape about, and a tap undoes it
+    let t = t + 4000.0;
+    s.touch_down(1, PointerKind::Finger, touch_at(300.0, 300.0, t));
+    for k in 1..=10 {
+        s.touch_move(1, touch_at(300.0 + 20.0 * k as f32, 300.0, t + 16.0 * f64::from(k)));
+    }
+    assert!(s.touch_up(1, touch_at(500.0, 300.0, t + 180.0)).contains(&TouchCommand::StrokeEnded));
+    assert!(s.quickshape_info().is_none());
+    assert_eq!(tap(t + 1000.0), 1, "no shape about");
+}
+
 /// #411: small loops drawn by hand (lumpy, landing with a tick or not, slowing into the hold)
 /// snap to ellipses: one run on past its start, crossing inside it or not, closes with no piece
 /// missing; one stopped short half way round or more is the ellipse left open by the gap the
