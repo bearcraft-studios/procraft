@@ -100,7 +100,11 @@ jobs:
       - name: Plugin undo with software Vulkan
         env:
           PROCRAFT_TEST_PLUGIN_UNDO: "1"
-        run: cargo test -p procraft-core --lib plugins::v2_tests::the_example_plugin_runs_a_command_edits_pixels_shows_a_panel_and_is_told_events -- --exact
+        run: >-
+          cargo test -p procraft-core --lib -- --exact
+          plugins::v2_tests::the_example_plugin_runs_a_command_edits_pixels_shows_a_panel_and_is_told_events
+          plugins::v2_tests::a_plugin_calls_the_app_s_own_methods_by_name
+          plugins::v2_tests::a_plugin_is_told_strokes_starting_layers_chosen_and_deleted_the_selection_the_brush_and_the_view
 
   # The code only Apple's systems build (the Mac's pen, Finder, video, PDF and fonts; the iPad app's
   # layer and render thread), checked as the Mac and iPad builds are made: on a Mac, with Apple's
