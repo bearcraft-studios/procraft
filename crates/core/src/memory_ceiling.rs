@@ -263,7 +263,7 @@ pub(crate) fn device_lost_in(dir: Option<&Path>) -> u32 {
 fn write(path: &Path, ceiling: &Ceiling) {
     let text = ceiling.line();
     let written = crate::project::write_atomically(path, |tmp| {
-        crate::storage::write(tmp, &text).map_err(|e| crate::project::file_error("the memory ceiling", e))
+        crate::storage::write(tmp, &text).map_err(|e| crate::project::file_error("the memory ceiling", e)) // i18n: literal
     });
     if let Err(e) = written {
         log::warn!("{e}");

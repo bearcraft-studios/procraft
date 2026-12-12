@@ -147,6 +147,8 @@ def pack(name, out):
     with open(os.path.join(folder, MANIFEST), encoding='utf-8') as f:
         manifest = json.load(f)
     files = {}
+    if locales := manifest.pop('locales', None):
+        files['assets/procraft-locales.json'] = json.dumps(locales, ensure_ascii=False, separators=(',', ':')).encode()
     if 'hooks' in manifest['holds']:
         files[MODULE] = built(name, folder)
     if 'filter' in manifest['holds']:
@@ -170,7 +172,7 @@ def pack(name, out):
     os.makedirs(place, exist_ok=True)
     path = os.path.join(place, f'{name}{EXTENSION}')
     with zipfile.ZipFile(path, 'w') as file:
-        file.writestr(entry(MANIFEST), json.dumps(manifest, indent=2))
+        file.writestr(entry(MANIFEST), json.dumps(manifest, ensure_ascii=False, separators=(',', ':')))
         for inside, data in files.items():
             file.writestr(entry(inside), data)
     print(f"{path}: {', '.join(f'{len(data)} bytes of {inside}' for inside, data in files.items())}")

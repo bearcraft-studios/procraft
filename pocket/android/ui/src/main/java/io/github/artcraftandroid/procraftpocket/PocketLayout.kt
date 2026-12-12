@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -406,7 +407,7 @@ fun sheetSpan(detent: Detent, height: Dp, safeTop: Dp, buttons: Dp, tall: Dp? = 
 
 /** A slider's value as the brush studio and Prefs show it: None at 0, Max at the top, otherwise a percentage. */
 fun percentText(value: Float): String = when {
-    value <= 0f -> "None"
-    value >= 1f -> "Max"
+    value <= 0f -> tr("None")
+    value >= 1f -> tr("Max")
     else -> "${kotlin.math.round(value * 100f).toInt().coerceIn(1, 99)}%"
 }

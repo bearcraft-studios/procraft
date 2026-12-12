@@ -299,6 +299,9 @@ interface ui {
     /// `data` is JSON, handed to `panel`'s page as a `message` event once it has loaded.
     web-post: func(panel: string, data: string) -> result<_, error>;
     close-panel: func() -> result<_, error>;
+    /// Text from the plugin's locale catalog with its numbered values substituted. The JSON
+    /// answer holds `text` and the app's `language`.
+    translate: func(text: string, values: list<string>) -> result<string, error>;
     notice: func(text: string) -> result<_, error>;
     /// `rows` is a JSON list of settings: switch or slider, each with a key.
     settings: func(rows: string) -> result<_, error>;

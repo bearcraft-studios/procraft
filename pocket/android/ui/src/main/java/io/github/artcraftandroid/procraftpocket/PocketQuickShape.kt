@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -78,17 +79,17 @@ fun quickShapeExtra(frame: CardFrame): Dp = frame.width - (PocketSize.ReferenceW
 
 /** What the bar calls a shape's kind, under its title. */
 fun quickShapeName(kind: QuickShapeKind): String = when (kind) {
-    QuickShapeKind.LINE -> "Line"
-    QuickShapeKind.POLYLINE -> "Polyline"
-    QuickShapeKind.ARC -> "Arc"
-    QuickShapeKind.CURVE -> "Curve"
-    QuickShapeKind.ELLIPSE -> "Ellipse"
-    QuickShapeKind.CIRCLE -> "Circle"
-    QuickShapeKind.TRIANGLE -> "Triangle"
-    QuickShapeKind.EQUILATERAL_TRIANGLE -> "Equilateral Triangle"
-    QuickShapeKind.QUADRILATERAL -> "Quadrilateral"
-    QuickShapeKind.RECTANGLE -> "Rectangle"
-    QuickShapeKind.SQUARE -> "Square"
+    QuickShapeKind.LINE -> tr("Line")
+    QuickShapeKind.POLYLINE -> tr("Polyline")
+    QuickShapeKind.ARC -> tr("Arc")
+    QuickShapeKind.CURVE -> tr("Curve")
+    QuickShapeKind.ELLIPSE -> tr("Ellipse")
+    QuickShapeKind.CIRCLE -> tr("Circle")
+    QuickShapeKind.TRIANGLE -> tr("Triangle")
+    QuickShapeKind.EQUILATERAL_TRIANGLE -> tr("Equilateral Triangle")
+    QuickShapeKind.QUADRILATERAL -> tr("Quadrilateral")
+    QuickShapeKind.RECTANGLE -> tr("Rectangle")
+    QuickShapeKind.SQUARE -> tr("Square")
 }
 
 private fun quickShapeGlyph(kind: QuickShapeKind): ImageVector = when (kind) {
@@ -143,16 +144,16 @@ fun BoxWithConstraintsScope.QuickShapeBar(vm: PocketViewModel) {
     if (vm.shapeEditing) ShapeNodes(info.handles)
     val shape = SmoothCornerShape(s.Corner)
     Box(Modifier.offset(f.x, f.y).size(f.width, f.height).clip(shape).background(k.card).border(1.dp, k.rim, shape).pointerInput(Unit) { detectTapGestures { } }) {
-        Text("QuickShape", Modifier.offset(s.TitleX, s.TitleCapTop - 5.dp), color = k.title, fontSize = s.TitleSize.sp, fontWeight = FontWeight.SemiBold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+        Text(tr("QuickShape"), Modifier.offset(s.TitleX, s.TitleCapTop - 5.dp), color = k.title, fontSize = s.TitleSize.sp, fontWeight = FontWeight.SemiBold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
         Text(quickShapeName(info.kind), Modifier.offset(s.TitleX, s.KindTop - 3.dp), color = k.kind, fontSize = s.KindSize.sp, maxLines = 1)
         Box(
             Modifier.offset(stretched(s.EditX, extra), s.ButtonTop).size(s.EditWidth, s.Button).clip(CircleShape).background(k.button).clickable { vm.shapeEditing = !vm.shapeEditing },
             contentAlignment = Alignment.Center,
-        ) { Text("Edit", color = if (vm.shapeEditing) Color(0xFF0081F5) else k.buttonInk, fontSize = 15.sp, maxLines = 1) }
+        ) { Text(tr("Edit"), color = if (vm.shapeEditing) Color(0xFF0081F5) else k.buttonInk, fontSize = 15.sp, maxLines = 1) }
         Box(
             Modifier.offset(stretched(s.DoneX, extra), s.ButtonTop).size(s.Button).clip(CircleShape).background(k.done).clickable { vm.shapeDone() },
             contentAlignment = Alignment.Center,
-        ) { Icon(PcIcons.Tick, "Done", Modifier.size(20.dp), tint = k.doneInk) }
+        ) { Icon(PcIcons.Tick, tr("Done"), Modifier.size(20.dp), tint = k.doneInk) }
         Row(Modifier.offset(s.SegmentX, s.SegmentTop).size(stretched(s.SegmentWidth, extra), s.SegmentHeight).clip(CircleShape).background(k.track).padding(s.SegmentInset)) {
             for (kind in info.choices) {
                 val chosen = kind == info.kind

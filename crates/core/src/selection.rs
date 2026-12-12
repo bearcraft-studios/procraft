@@ -262,7 +262,7 @@ impl State {
     /// Joins `shape` to the selection; `record` makes it an undo step (otherwise it is only shown,
     /// as while a colour threshold is dragged).
     pub(crate) fn join(&mut self, shape: Mask, how: SelectionJoin, record: bool) {
-        self.join_as(shape, how, record.then_some("draw selection"));
+        self.join_as(shape, how, record.then_some(crate::message!("draw selection")));
     }
 
     /// Joins `shape` to the selection as an undo step called `fresh` when it makes a new
@@ -347,20 +347,20 @@ impl CanvasSession {
         } else {
             vec![a, Vec2::new(b.x, a.y), b, Vec2::new(a.x, b.y)]
         };
-        self.select_window_polygon(&window, join, "draw selection", false);
+        self.select_window_polygon(&window, join, crate::message!("draw selection"), false);
     }
 
     /// The polygon through window points `points` (x, y pairs) joins the selection.
     pub fn select_polygon(&self, points: Vec<f32>, join: SelectionJoin) {
         let window: Vec<Vec2> = points.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
-        self.select_window_polygon(&window, join, "draw selection", true);
+        self.select_window_polygon(&window, join, crate::message!("draw selection"), true);
     }
 
     /// The freehand path closed through window points `points` joins the selection: as
     /// [`Self::select_polygon`], its step called "close selection" when it makes a new one.
     pub(crate) fn close_polygon(&self, points: Vec<f32>, join: SelectionJoin) {
         let window: Vec<Vec2> = points.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
-        self.select_window_polygon(&window, join, "close selection", true);
+        self.select_window_polygon(&window, join, crate::message!("close selection"), true);
     }
 
     /// Selects by colour: the pixels of the current layer (or of the reference layer, when another
@@ -411,7 +411,7 @@ impl CanvasSession {
             // the drag ends: one step from before it
             st.join(shape, join, false);
             st.selection_before = None;
-            st.record_selection(before, "Automatic Selection");
+            st.record_selection(before, crate::message!("Automatic Selection"));
         }
         self.shared.frame(st);
     }
@@ -446,7 +446,7 @@ impl CanvasSession {
         st.settle_shapes();
         m.invert();
         st.selection = Some(m);
-        st.record_selection(before, "invert");
+        st.record_selection(before, crate::message!("invert"));
         self.shared.frame(st);
     }
 
@@ -508,7 +508,7 @@ impl CanvasSession {
         let st = &mut *guard;
         let before = st.selection.take();
         st.feather_base = None;
-        st.record_selection(before, "clear selection");
+        st.record_selection(before, crate::message!("clear selection"));
         self.shared.frame(st);
     }
 
@@ -546,7 +546,7 @@ impl CanvasSession {
             }
             let now = std::mem::replace(&mut st.selection, selection.filter(|m| !m.is_empty()));
             st.feather_base = None;
-            st.record_selection(now, State::join_name(join, had, "draw selection"));
+            st.record_selection(now, State::join_name(join, had, crate::message!("draw selection")));
         }
         self.shared.frame(st);
         true
@@ -566,7 +566,7 @@ impl CanvasSession {
         let before = st.selection.replace(last);
         st.feather_base = None;
         st.settle_shapes();
-        st.record_selection(before, "reload selection");
+        st.record_selection(before, crate::message!("reload selection"));
         self.shared.frame(st);
         true
     }
@@ -593,7 +593,7 @@ impl CanvasSession {
         let before = st.selection.replace(m);
         st.feather_base = None;
         st.settle_shapes();
-        st.record_selection(before, "load selection");
+        st.record_selection(before, crate::message!("load selection"));
         self.shared.frame(st);
         true
     }
@@ -610,7 +610,7 @@ impl CanvasSession {
         st.settle();
         let mask = st.saved_selections.remove(index);
         let Some(canvas) = st.canvas.as_mut() else { return };
-        canvas.record_outside_change("delete selection");
+        canvas.record_outside_change(crate::message!("delete selection"));
         st.flush();
         let step = st.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step);
         if let Some(step) = step {
@@ -803,7 +803,7 @@ impl CanvasSession {
         let before = st.selection.take();
         st.feather_base = None;
         st.selection = Some(mask);
-        st.record_selection(before, "plugin selection");
+        st.record_selection(before, crate::message!("plugin selection"));
         self.shared.frame(st);
         true
     }
@@ -815,7 +815,7 @@ impl CanvasSession {
         let before = st.selection.take();
         st.feather_base = None;
         st.selection = mask;
-        st.record_selection(before, "plugin selection");
+        st.record_selection(before, crate::message!("plugin selection"));
         self.shared.frame(st);
     }
 

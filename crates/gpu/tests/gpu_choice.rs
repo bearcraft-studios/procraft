@@ -5,6 +5,21 @@
 
 use procraft_gpu::{Gpu, GpuMemory, wgpu};
 
+#[test]
+#[ignore = "adapter report for CI"]
+fn report_headless_adapter() {
+    match Gpu::headless() {
+        Ok(gpu) => {
+            let info = gpu.adapter.get_info();
+            println!(
+                "Headless adapter: {} ({:?}, {:?}), {} {}",
+                info.name, info.backend, info.device_type, info.driver, info.driver_info
+            );
+        }
+        Err(error) => println!("No headless adapter: {error}"),
+    }
+}
+
 /// This computer's graphics card and recent integrated GPU on the backend devices are first made
 /// from, if it has both.
 fn card_and_integrated() -> Option<(wgpu::AdapterInfo, wgpu::AdapterInfo)> {

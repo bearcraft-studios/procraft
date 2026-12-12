@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.message
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -82,26 +84,32 @@ import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.unit.IntOffset
 
 /** Harmony's modes: each the turns (degrees) its other colours sit from the chosen one. */
-enum class HarmonyMode(val label: String, val degrees: List<Float>) {
-    Complementary("Complementary", listOf(180f)),
-    SplitComplementary("Split Complementary", listOf(150f, 210f)),
-    Analogous("Analogous", listOf(30f, -30f)),
-    Triadic("Triadic", listOf(120f, 240f)),
-    Tetradic("Tetradic", listOf(90f, 180f, 270f)),
+enum class HarmonyMode(private val source: String, val degrees: List<Float>) {
+    Complementary(message("Complementary"), listOf(180f)),
+    SplitComplementary(message("Split Complementary"), listOf(150f, 210f)),
+    Analogous(message("Analogous"), listOf(30f, -30f)),
+    Triadic(message("Triadic"), listOf(120f, 240f)),
+    Tetradic(message("Tetradic"), listOf(90f, 180f, 270f)),
+    ;
+
+    val label get() = tr(source)
 }
 
 /** The hues (0..1) Harmony shows for hue [h] in [mode]: the chosen one first, then the others. */
 fun harmonyHues(h: Float, mode: HarmonyMode): List<Float> = listOf(h) + mode.degrees.map { ((h + it / 360f) % 1f + 1f) % 1f }
 
 /** The colour panel's tabs, in order. */
-enum class ColourTab(val label: String, val sheetHeight: Dp, val expandedHeight: Dp) {
+enum class ColourTab(private val source: String, val sheetHeight: Dp, val expandedHeight: Dp) {
     // each tab's sheet stands as tall as measured (its grabber at 311, 292, 307, 324 and 392 of 844);
     // pulled up, the pickers' tabs show History over their tabs (grabber at 239, 220, 239, 252)
-    Disc("Disc", 533.dp, 605.dp),
-    Classic("Classic", 552.dp, 624.dp),
-    Harmony("Harmony", 537.dp, 605.dp),
-    Value("Value", 520.dp, 592.dp),
-    Palettes("Palettes", 452.dp, 452.dp),
+    Disc(message("Disc"), 533.dp, 605.dp),
+    Classic(message("Classic"), 552.dp, 624.dp),
+    Harmony(message("Harmony"), 537.dp, 605.dp),
+    Value(message("Value"), 520.dp, 592.dp),
+    Palettes(message("Palettes"), 452.dp, 452.dp),
+    ;
+
+    val label get() = tr(source)
 }
 
 /**
@@ -246,7 +254,7 @@ fun colourTabFillSpan(): Pair<Dp, Dp> {
 /** The Colors header (the colour in use and the secondary: a tap swaps them) over the tab's picker. */
 @Composable
 private fun ColumnScope.ColourPickers(vm: PocketViewModel, session: CanvasSession, tab: ColourTab, rgb: Int, hue: Float, hsv: FloatArray, pick: (Float, Float, Float) -> Unit) {
-    SheetHeader("Colors", titleX = PocketSize.SheetTitleX - PocketSize.SheetInset) {
+    SheetHeader(tr("Colors"), titleX = PocketSize.SheetTitleX - PocketSize.SheetInset) {
         Swatch(rgbColour(rgb)) {}
         Swatch(rgbColour(vm.secondary)) {
             val was = rgb
@@ -331,13 +339,13 @@ private fun HistoryBlock(vm: PocketViewModel, height: Dp) {
     Box(Modifier.fillMaxWidth().height(height)) {
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(bottom = s.RowToTabs)) {
             Box(Modifier.fillMaxWidth().height(s.ClearHeight)) {
-                Text("History", Modifier.align(Alignment.CenterStart).padding(start = s.LabelX), color = if (c.light) Color(0xFF222222) else HistoryDark.Label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(tr("History"), Modifier.align(Alignment.CenterStart).padding(start = s.LabelX), color = if (c.light) Color(0xFF222222) else HistoryDark.Label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 Box(
                     Modifier.align(Alignment.CenterEnd).padding(end = s.ClearEnd).size(s.ClearWidth, s.ClearHeight).clip(SmoothCornerShape(s.ClearCorner))
                         .background(if (c.light) Color(0xFFEAEAEA) else HistoryDark.Clear).clickable { vm.clearHistory() },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text("Clear", color = if (c.light) Color(0xFF2B2B2B) else HistoryDark.ClearText, fontSize = 12.sp, maxLines = 1)
+                    Text(tr("Clear"), color = if (c.light) Color(0xFF2B2B2B) else HistoryDark.ClearText, fontSize = 12.sp, maxLines = 1)
                 }
             }
             Box(Modifier.height(s.ClearToRow))
@@ -594,7 +602,7 @@ private fun HarmonyPicker(h: Float, s: Float, v: Float, pick: (Float, Float, Flo
                 }
             }
             Spacer(Modifier.height(16.dp))
-            SliderRow("Brightness", v, "${(v * 100).toInt()}%", stretched(340.dp, extra).coerceAtMost(room)) { pick(h, s, it) }
+            SliderRow(tr("Brightness"), v, "${(v * 100).toInt()}%", stretched(340.dp, extra).coerceAtMost(room)) { pick(h, s, it) }
         }
     } }
 }
@@ -690,7 +698,7 @@ private fun ValuePicker(rgb: Int, h: Float, s: Float, v: Float, pick: (Float, Fl
                 Modifier.fillMaxWidth().height(ValueSize.HexHeight).clip(SmoothCornerShape(12.dp)).background(c.row)
                     .clickable { typing = if (typing == null) "" else null },
             ) {
-                Text("Hexadecimal", Modifier.align(Alignment.CenterStart).padding(start = ValueSize.NameX), color = c.rowText, fontSize = 15.sp, maxLines = 1)
+                Text(tr("Hexadecimal"), Modifier.align(Alignment.CenterStart).padding(start = ValueSize.NameX), color = c.rowText, fontSize = 15.sp, maxLines = 1)
                 Box(
                     Modifier.align(Alignment.CenterEnd).padding(end = ValueSize.PillEnd).size(ValueSize.PillWidth, ValueSize.PillHeight)
                         .clip(SmoothCornerShape(5.dp)).background(c.pill),
@@ -824,7 +832,7 @@ private fun HexKeypad(onKey: (Char?) -> Unit) {
                 Modifier.size(77.dp, 50.dp).clip(SmoothCornerShape(10.dp)).background(if (c.light) c.row else hexKeyDark(rows.size)).clickable { onKey(null) },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(PcIcons.HexBackspace, "Backspace", Modifier.size(28.dp), tint = if (c.light) c.glyph else HexKeypadDark.Backspace)
+                Icon(PcIcons.HexBackspace, tr("Backspace"), Modifier.size(28.dp), tint = if (c.light) c.glyph else HexKeypadDark.Backspace)
             }
         }
     }

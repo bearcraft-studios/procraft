@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -44,7 +45,7 @@ import kotlin.math.sin
  * the list where it was. (The screen is 320 by 470 pixels, a pixel a point; the rows 60 high.)
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], application = Application::class)
 class BrushRowSwipeTouchTest {
     private val compose = createAndroidComposeRule<ComponentActivity>()
 

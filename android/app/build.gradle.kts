@@ -176,6 +176,7 @@ abstract class UniffiBindgen : DefaultTask() {
 android {
     namespace = "io.github.artcraftandroid.procraft"
     compileSdk = 37
+    sourceSets["main"].res.directories.add("src/main/locale-res")
     ndkVersion = "29.0.14206865"
 
     defaultConfig {
@@ -251,6 +252,74 @@ android {
     }
 }
 
+abstract class LocalizedResources : DefaultTask() {
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun writeResources() {
+        outputDir.file("xml/procraft_locales.xml").get().asFile.delete()
+        writeWidgetStrings("ar", "آخر عمل فني", "يفتح ProCraft على آخر عمل فني عدّلته.")
+        writeWidgetStrings(
+            "bn",
+            "সাম্প্রতিক শিল্পকর্ম",
+            "শেষ যে শিল্পকর্মে কাজ করেছিলেন, ProCraft সেটি খুলবে।"
+        )
+        writeWidgetStrings(
+            "pt-rBR",
+            "Arte recente",
+            "Abre o ProCraft na última arte em que você trabalhou."
+        )
+        writeWidgetStrings("de", "Letztes Bild", "Öffnet das zuletzt bearbeitete Bild in ProCraft.")
+        writeWidgetStrings("es", "Última obra", "Abre en ProCraft la última obra que editaste.")
+        for (qualifier in listOf("tl", "b+fil")) {
+            writeWidgetStrings(qualifier, "Huling gawa", "Binubuksan sa ProCraft ang huling gawang in-edit mo.")
+        }
+        writeWidgetStrings(
+            "fr",
+            "Dernière création",
+            "Ouvre dans ProCraft la dernière création sur laquelle vous avez travaillé."
+        )
+        writeWidgetStrings("hi", "पिछली कलाकृति", "ProCraft में पिछली बार संपादित की गई कलाकृति खोलता है।")
+        // Older Android versions look for Indonesian resources under "in".
+        for (qualifier in listOf("in", "b+id")) {
+            writeWidgetStrings(qualifier, "Karya terakhir", "Membuka karya yang terakhir Anda kerjakan di ProCraft.")
+        }
+        writeWidgetStrings("it", "Ultima opera", "Apre in ProCraft l\\'ultima opera su cui hai lavorato.")
+        writeWidgetStrings("ja", "最近の作品", "ProCraftで最後に編集した作品を開きます。")
+        writeWidgetStrings("ko", "최근 작품", "ProCraft에서 마지막으로 편집한 작품을 엽니다.")
+        writeWidgetStrings("mr", "शेवटची कलाकृती", "ProCraft मध्ये तुम्ही शेवटी संपादित केलेली कलाकृती उघडते.")
+        writeWidgetStrings("ms", "Karya terakhir", "Membuka karya yang kali terakhir anda sunting dalam ProCraft.")
+        writeWidgetStrings("b+pa+Guru", "ਆਖਰੀ ਰਚਨਾ", "ProCraft ਵਿੱਚ ਪਿਛਲੀ ਵਾਰ ਸੋਧੀ ਰਚਨਾ ਖੋਲ੍ਹਦਾ ਹੈ।")
+        writeWidgetStrings("pl", "Ostatnia praca", "Otwiera ostatnią edytowaną pracę w ProCraft.")
+        writeWidgetStrings("ru", "Последняя работа", "Открывает в ProCraft работу, которую вы редактировали последней.")
+        writeWidgetStrings("sw", "Mchoro wa mwisho", "Hufungua ProCraft kwenye mchoro uliohariri mara ya mwisho.")
+        writeWidgetStrings("ta", "அண்மைய படைப்பு", "ProCraft இல் கடைசியாகத் திருத்திய படைப்பைத் திறக்கும்.")
+        writeWidgetStrings("te", "ఇటీవలి చిత్రం", "మీరు చివరిగా సవరించిన చిత్రాన్ని ProCraftలో తెరుస్తుంది.")
+        writeWidgetStrings("th", "ผลงานล่าสุด", "เปิดผลงานที่คุณแก้ไขล่าสุดใน ProCraft")
+        writeWidgetStrings("tr", "Son çalışma", "ProCraft son düzenlediğiniz çalışmayı açar.")
+        writeWidgetStrings("uk", "Остання робота", "Відкриває в ProCraft роботу, яку ви редагували останньою.")
+        writeWidgetStrings("ur", "حالیہ فن پارہ", "ProCraft میں وہ فن پارہ کھولتا ہے جس پر آپ نے آخری بار کام کیا تھا۔")
+        writeWidgetStrings("vi", "Tác phẩm gần đây", "Mở tác phẩm bạn chỉnh sửa gần nhất trong ProCraft.")
+        writeWidgetStrings("b+zh+Hans", "最近的作品", "打开 ProCraft 中上次编辑的作品。")
+        writeWidgetStrings("b+zh+Hant", "最近的作品", "在 ProCraft 中開啟上次編輯的作品。")
+    }
+
+    private fun writeWidgetStrings(qualifier: String, name: String, description: String) {
+        val strings = outputDir.file("values-$qualifier/strings.xml").get().asFile
+        strings.parentFile.mkdirs()
+        strings.writeText(
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <resources>
+                <string name="widget_recent_name">$name</string>
+                <string name="widget_recent_description">$description</string>
+            </resources>
+            """.trimIndent() + "\n"
+        )
+    }
+}
+
 androidComponents {
     onVariants { variant ->
         val name = variant.name.replaceFirstChar { it.uppercase() }
@@ -282,6 +351,8 @@ androidComponents {
         variant.sources.java?.addGeneratedSourceDirectory(pocketSources, PocketSources::outputDir)
         variant.sources.jniLibs?.addGeneratedSourceDirectory(cargoBuild, CargoNdkBuild::outputDir)
         variant.sources.java?.addGeneratedSourceDirectory(bindgen, UniffiBindgen::outputDir)
+        val localized = tasks.register<LocalizedResources>("localizedResources$name")
+        variant.sources.res?.addGeneratedSourceDirectory(localized, LocalizedResources::outputDir)
     }
 }
 

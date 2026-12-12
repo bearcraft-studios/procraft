@@ -419,17 +419,19 @@ impl State {
                 {
                     log::error!("couldn't keep the transform's off-canvas paint: {e}");
                     if let Some(hooks) = &self.hooks {
-                        hooks.say("The transform was cancelled because its off-canvas paint could not be kept.");
+                        hooks.say(crate::tr(
+                            "The transform was cancelled because its off-canvas paint could not be kept.",
+                        ));
                     }
                     commit = false;
                 }
             }
             if commit {
                 canvas.name_next_step(match self.transform_mode {
-                    procraft_engine::transform::TransformMode::Freeform => "non-uniform transform",
-                    procraft_engine::transform::TransformMode::Uniform => "uniform transform",
-                    procraft_engine::transform::TransformMode::Distort => "distort transform",
-                    procraft_engine::transform::TransformMode::Warp => "warp transform",
+                    procraft_engine::transform::TransformMode::Freeform => crate::message!("non-uniform transform"),
+                    procraft_engine::transform::TransformMode::Uniform => crate::message!("uniform transform"),
+                    procraft_engine::transform::TransformMode::Distort => crate::message!("distort transform"),
+                    procraft_engine::transform::TransformMode::Warp => crate::message!("warp transform"),
                 });
             }
             match within {

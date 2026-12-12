@@ -1,5 +1,8 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.message
+import io.github.artcraftandroid.procraft.tr
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -51,15 +54,15 @@ import io.github.artcraftandroid.procraft.core.TransformTouch
 import io.github.artcraftandroid.procraft.ui.PcIcons
 
 /** The adjustments in the phone's four groups, each with its name. */
-val ADJUSTMENT_GROUPS: List<List<Pair<Adjustment, String>>> = listOf(
-    listOf(Adjustment.HSB to "Hue, Saturation, Brightness", Adjustment.COLOR_BALANCE to "Color Balance", Adjustment.CURVES to "Curves", Adjustment.GRADIENT_MAP to "Gradient Map"),
-    listOf(Adjustment.GAUSSIAN_BLUR to "Gaussian Blur", Adjustment.MOTION_BLUR to "Motion Blur", Adjustment.PERSPECTIVE_BLUR to "Perspective Blur"),
+val ADJUSTMENT_GROUPS: List<List<Pair<Adjustment, String>>> by localized { listOf(
+    listOf(Adjustment.HSB to "Hue, Saturation, Brightness", Adjustment.COLOR_BALANCE to tr("Color Balance"), Adjustment.CURVES to tr("Curves"), Adjustment.GRADIENT_MAP to tr("Gradient Map")),
+    listOf(Adjustment.GAUSSIAN_BLUR to tr("Gaussian Blur"), Adjustment.MOTION_BLUR to tr("Motion Blur"), Adjustment.PERSPECTIVE_BLUR to tr("Perspective Blur")),
     listOf(
-        Adjustment.NOISE to "Noise", Adjustment.SHARPEN to "Sharpen", Adjustment.BLOOM to "Bloom", Adjustment.GLITCH to "Glitch",
-        Adjustment.HALFTONE to "Halftone", Adjustment.CHROMATIC_ABERRATION to "Chromatic Aberration",
+        Adjustment.NOISE to tr("Noise"), Adjustment.SHARPEN to tr("Sharpen"), Adjustment.BLOOM to tr("Bloom"), Adjustment.GLITCH to tr("Glitch"),
+        Adjustment.HALFTONE to tr("Halftone"), Adjustment.CHROMATIC_ABERRATION to tr("Chromatic Aberration"),
     ),
-    listOf(Adjustment.LIQUIFY to "Liquify", Adjustment.CLONE to "Clone"),
-)
+    listOf(Adjustment.LIQUIFY to tr("Liquify"), Adjustment.CLONE to tr("Clone")),
+) }
 
 /**
  * A tap on an adjustment: it begins at once; on a text layer ([onTextLayer]) the layer is first
@@ -108,7 +111,7 @@ fun AdjustmentsSheet(vm: PocketViewModel, session: CanvasSession) {
     val adjusting = open
     if (adjusting == null) {
         PocketSheet(detent, { detent = it }, { vm.open(null) }) {
-            SheetHeader("Adjustments", titleX = PocketSize.AdjustmentsTitleX)
+            SheetHeader(tr("Adjustments"), titleX = PocketSize.AdjustmentsTitleX)
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 for (group in ADJUSTMENT_GROUPS) {
                     RowGroup {
@@ -138,7 +141,7 @@ fun AdjustmentsSheet(vm: PocketViewModel, session: CanvasSession) {
 }
 
 /** The selection kinds, in order (Freehand first chosen). */
-val SELECT_KINDS = listOf(SelectKind.AUTOMATIC to "Automatic", SelectKind.FREEHAND to "Freehand", SelectKind.RECTANGLE to "Rectangle", SelectKind.ELLIPSE to "Ellipse")
+val SELECT_KINDS by localized { listOf(SelectKind.AUTOMATIC to tr("Automatic"), SelectKind.FREEHAND to tr("Freehand"), SelectKind.RECTANGLE to tr("Rectangle"), SelectKind.ELLIPSE to tr("Ellipse")) }
 
 /**
  * Selection: a small sheet of the four kinds; pulled up, the six buttons and Feather and Save &
@@ -185,7 +188,7 @@ fun SelectionSheet(vm: PocketViewModel, session: CanvasSession) {
                 tool(PcIcons.ClearSelection, selected) { session.selectNone(); vm.changed() },
             ), lit = if (removing) 1 else 0)
             RowGroup {
-                GroupRow("Feather", enabled = selected, onClick = { vm.featherBegin(); page = SelectionPage.Feather }) { Chevron() }
+                GroupRow(tr("Feather"), enabled = selected, onClick = { vm.featherBegin(); page = SelectionPage.Feather }) { Chevron() }
             }
             RowGroup {
                 GroupRow("Save & Load", enabled = selected, onClick = { vm.refreshSavedSelections(); page = SelectionPage.Saved }) { Chevron() }
@@ -195,7 +198,7 @@ fun SelectionSheet(vm: PocketViewModel, session: CanvasSession) {
 }
 
 /** The transform kinds, in order (Freeform first chosen). */
-val TRANSFORM_KINDS = listOf(TransformKind.FREEFORM to "Freeform", TransformKind.UNIFORM to "Uniform", TransformKind.DISTORT to "Distort", TransformKind.WARP to "Warp")
+val TRANSFORM_KINDS by localized { listOf(TransformKind.FREEFORM to tr("Freeform"), TransformKind.UNIFORM to tr("Uniform"), TransformKind.DISTORT to tr("Distort"), TransformKind.WARP to tr("Warp")) }
 
 /**
  * Transform: a small sheet of the four kinds; pulled up, Snapping, the flips, Rotate 45°, Fit and
@@ -289,7 +292,7 @@ private fun tool(icon: ImageVector, enabled: Boolean, name: String? = null, act:
 
 /** Transform's row of buttons, pulled up: a warp has the Advanced Mesh where the others have Snapping. */
 fun transformToolNames(warp: Boolean): List<String> =
-    listOf(if (warp) "Advanced Mesh" else "Snapping", "Flip Horizontal", "Flip Vertical", "Rotate 45°", "Fit to Canvas", "Reset")
+    listOf(if (warp) tr("Advanced Mesh") else tr("Snapping"), tr("Flip Horizontal"), tr("Flip Vertical"), "Rotate 45°", tr("Fit to Canvas"), tr("Reset"))
 
 @Composable
 private fun ToolIcons(icons: List<Tool>, lit: Int) {
@@ -333,8 +336,8 @@ sealed class ActionRow(val name: String) {
 private fun askTimeLapseLength(vm: PocketViewModel, session: CanvasSession?) {
     val s = session ?: return
     vm.alert = AlertShown(
-        "Video length", "Export the whole time-lapse, or a 30-second cut of it.", "30 Seconds", danger = false,
-        other = "Full length", onOther = { vm.exports.shareTimeLapse(s, vm.timeLapse, null) }, icon = PcIcons.Clock,
+        tr("Video length"), tr("Export the whole time-lapse, or a 30-second cut of it."), "30 Seconds", danger = false,
+        other = tr("Full length"), onOther = { vm.exports.shareTimeLapse(s, vm.timeLapse, null) }, icon = PcIcons.Clock,
     ) { vm.exports.shareTimeLapse(s, vm.timeLapse, TIME_LAPSE_CUT_SECONDS) }
 }
 
@@ -342,7 +345,11 @@ private fun askTimeLapseLength(vm: PocketViewModel, session: CanvasSession?) {
 const val TIME_LAPSE_CUT_SECONDS = 30
 
 /** Actions' tabs, in order. */
-enum class ActionsTab(val label: String) { Add("Add"), Canvas("Canvas"), Share("Share"), Video("Video"), Prefs("Prefs"), Help("Help") }
+enum class ActionsTab(private val source: String) {
+    Add(message("Add")), Canvas(message("Canvas")), Share(message("Share")), Video(message("Video")), Prefs(message("Prefs")), Help(message("Help"));
+
+    val label get() = tr(source)
+}
 
 /** What a row of Actions › Add's first card asks the phone for. */
 enum class AddAsk {
@@ -360,7 +367,7 @@ enum class AddAsk {
 }
 
 /** Actions › Add's first card, in order: each row's name and what it asks for. */
-val ADD_ROWS = listOf("Insert a file" to AddAsk.Document, "Insert a photo" to AddAsk.Photos, "Take a photo" to AddAsk.Camera, "Add text" to AddAsk.Text)
+val ADD_ROWS by localized { listOf(tr("Insert a file") to AddAsk.Document, tr("Insert a photo") to AddAsk.Photos, tr("Take a photo") to AddAsk.Camera, tr("Add text") to AddAsk.Text) }
 
 /** What the row (or round button) called [name] asks for, if it is one of Add's. */
 fun addAsk(name: String): AddAsk? = ADD_ROWS.firstOrNull { it.first == name }?.second
@@ -376,14 +383,14 @@ const val NEW_TEXT_SCALE = 0.6345f
 
 /** Of the text styles [faces] (name, weight, slanted), the upright one nearest medium (500): new text's. */
 fun mediumStyle(faces: List<Triple<String, Int, Boolean>>): String =
-    (faces.filter { !it.third }.ifEmpty { faces }).minByOrNull { kotlin.math.abs(it.second - 500) }?.first ?: "Medium"
+    (faces.filter { !it.third }.ifEmpty { faces }).minByOrNull { kotlin.math.abs(it.second - 500) }?.first ?: "Medium" // i18n: literal
 
 /**
  * New text as Add text makes it, before the core sizes and places it: "Text" in a medium sans
  * ([style]), centred, in the colour in use ([rgb], 0..1 each).
  */
 fun newTextInfo(rgb: List<Float>, style: String): TextInfo = TextInfo(
-    text = "Text", font = "sans-serif", style = style, size = 0f,
+    text = tr("Text"), font = "sans-serif", style = style, size = 0f,
     kerning = 0f, tracking = 0f, leading = 0f, baseline = 0f, opacity = 1f,
     align = TextAlignment.CENTER, underline = false, outline = false, vertical = false, allCaps = false,
     r = rgb.getOrElse(0) { 0f }, g = rgb.getOrElse(1) { 0f }, b = rgb.getOrElse(2) { 0f },
@@ -401,10 +408,10 @@ fun actionGroups(
     ActionsTab.Add -> listOf(
         ADD_ROWS.map { (name, ask) -> ActionRow.Plain(name) { add(ask) } },
         listOf(
-            ActionRow.Plain("Cut") { vm.cut() },
-            ActionRow.Plain("Copy") { vm.copy() },
-            ActionRow.Plain("Copy canvas") { vm.copyAll() },
-            ActionRow.Plain("Paste", enabled = vm.clipboard != null) { vm.paste() },
+            ActionRow.Plain(tr("Cut")) { vm.cut() },
+            ActionRow.Plain(tr("Copy")) { vm.copy() },
+            ActionRow.Plain(tr("Copy canvas")) { vm.copyAll() },
+            ActionRow.Plain(tr("Paste"), enabled = vm.clipboard != null) { vm.paste() },
         ),
     )
     ActionsTab.Canvas -> {
@@ -412,53 +419,53 @@ fun actionGroups(
         val assist = vm.animation
         val guide = vm.guide?.on == true
         listOf(
-            listOf(ActionRow.Plain("Crop & Resize") { vm.beginCrop() }),
+            listOf(ActionRow.Plain(tr("Crop & Resize")) { vm.beginCrop() }),
             listOf(
-                ActionRow.Switch("Animation Assist", assist != null && !assist.pages) { vm.setAnimationAssist(it) },
-                ActionRow.Switch("Page Assist", assist?.pages == true) { vm.setPageAssist(it) },
-                ActionRow.Switch("Drawing Guide", guide) { vm.setGuideOn(it) },
-                ActionRow.Plain("Edit Drawing Guide", enabled = guide) { vm.openGuideEditor() },
+                ActionRow.Switch(tr("Animation Assist"), assist != null && !assist.pages) { vm.setAnimationAssist(it) },
+                ActionRow.Switch(tr("Page Assist"), assist?.pages == true) { vm.setPageAssist(it) },
+                ActionRow.Switch(tr("Drawing Guide"), guide) { vm.setGuideOn(it) },
+                ActionRow.Plain(tr("Edit Drawing Guide"), enabled = guide) { vm.openGuideEditor() },
             ),
-            listOf(ActionRow.Switch("Reference", vm.reference.on) { vm.reference.changeOn(it) }),
+            listOf(ActionRow.Switch(tr("Reference"), vm.reference.on) { vm.reference.changeOn(it) }),
             listOf(
-                ActionRow.Plain("Flip horizontal") { session?.flipCanvas(true); vm.changed() },
-                ActionRow.Plain("Flip vertical") { session?.flipCanvas(false); vm.changed() },
+                ActionRow.Plain(tr("Flip horizontal")) { session?.flipCanvas(true); vm.changed() },
+                ActionRow.Plain(tr("Flip vertical")) { session?.flipCanvas(false); vm.changed() },
             ),
-            listOf(ActionRow.Plain("Canvas information") { vm.openCanvasInfo() }),
+            listOf(ActionRow.Plain(tr("Canvas information")) { vm.openCanvasInfo() }),
         )
     }
     ActionsTab.Share -> SHARE_SECTIONS.map { (header, rows) ->
         listOf<ActionRow>(ActionRow.Header(header)) + rows.map { row -> ActionRow.Plain(row.label) { shareRow(vm, session, row) } }
     }
     ActionsTab.Video -> listOf(
-        listOf(ActionRow.Plain("Time-lapse Replay") { vm.openReplay() }),
-        listOf(ActionRow.Switch("Time-lapse Recording", vm.timeLapse.recording) { vm.setTimeLapseRecording(it) }),
-        listOf(ActionRow.Plain("Export time-lapse video", enabled = vm.timeLapse.count() > 0) { askTimeLapseLength(vm, session) }),
+        listOf(ActionRow.Plain(tr("Time-lapse Replay")) { vm.openReplay() }),
+        listOf(ActionRow.Switch(tr("Time-lapse Recording"), vm.timeLapse.recording) { vm.setTimeLapseRecording(it) }),
+        listOf(ActionRow.Plain(tr("Export time-lapse video"), enabled = vm.timeLapse.count() > 0) { askTimeLapseLength(vm, session) }),
     )
     ActionsTab.Prefs -> listOfNotNull(
         listOf(
-            ActionRow.Switch("Light interface", vm.lightInterface) { vm.changeLightInterface(it) },
-            ActionRow.Switch("Right-hand interface", vm.rightHanded) { vm.changeRightHanded(it) },
-            ActionRow.Switch("Brush Pressure Slider", vm.pressureSlider) { vm.changePressureSlider(it) },
-            ActionRow.Value("Brush scaling", if (vm.brushOnScreen) "Screen" else "Canvas") { vm.brushScalingOpen = true },
+            ActionRow.Switch(tr("Light interface"), vm.lightInterface) { vm.changeLightInterface(it) },
+            ActionRow.Switch(tr("Right-hand interface"), vm.rightHanded) { vm.changeRightHanded(it) },
+            ActionRow.Switch(tr("Brush Pressure Slider"), vm.pressureSlider) { vm.changePressureSlider(it) },
+            ActionRow.Value(tr("Brush scaling"), if (vm.brushOnScreen) tr("Screen") else tr("Canvas")) { vm.brushScalingOpen = true },
         ),
-        listOf(ActionRow.Switch("Project canvas", vm.projectCanvas) { vm.changeProjectCanvas(it) }, ActionRow.Switch("QuickMenu", vm.quickMenu) { vm.changeQuickMenu(it) }),
-        listOf(ActionRow.Switch("Brush cursor", vm.brushCursor) { vm.changeBrushCursor(it) }),
+        listOf(ActionRow.Switch(tr("Project canvas"), vm.projectCanvas) { vm.changeProjectCanvas(it) }, ActionRow.Switch(tr("QuickMenu"), vm.quickMenu) { vm.changeQuickMenu(it) }),
+        listOf(ActionRow.Switch(tr("Brush cursor"), vm.brushCursor) { vm.changeBrushCursor(it) }),
         listOf(
-            ActionRow.Slider("Stabilisation", vm.stabilisation) { vm.changeInput(stabilisation = it) },
-            ActionRow.Slider("Motion Filtering", vm.motionFiltering) { vm.changeInput(motion = it) },
-            ActionRow.Slider("Motion Filtering Expression", vm.motionExpression) { vm.changeInput(expression = it) },
+            ActionRow.Slider(tr("Stabilisation"), vm.stabilisation) { vm.changeInput(stabilisation = it) },
+            ActionRow.Slider(tr("Motion Filtering"), vm.motionFiltering) { vm.changeInput(motion = it) },
+            ActionRow.Slider(tr("Motion Filtering Expression"), vm.motionExpression) { vm.changeInput(expression = it) },
         ),
-        listOf(ActionRow.Switch("Tip Attachment", vm.tipAttached) { vm.changeInput(tip = it) }),
-        listOf(ActionRow.Plain("Delays & Timers") { vm.delaysOpen = true }),
+        listOf(ActionRow.Switch(tr("Tip Attachment"), vm.tipAttached) { vm.changeInput(tip = it) }),
+        listOf(ActionRow.Plain(tr("Delays & Timers")) { vm.delaysOpen = true }),
         // an app carrying the full interface too: the switch to it, the artwork open taken along
         switchInterface?.let { to ->
-            listOf(ActionRow.Choice("Interface", INTERFACE_CHOICES, INTERFACE_SHOWN) { if (interfaceSwitchPicked(it)) vm.leaveForSwitch(to) })
+            listOf(ActionRow.Choice(tr("Interface"), INTERFACE_CHOICES, INTERFACE_SHOWN) { if (interfaceSwitchPicked(it)) vm.leaveForSwitch(to) })
         },
     )
     ActionsTab.Help -> listOf(
-        listOf(ActionRow.Plain("Restore brush libraries") { session?.restoreShippedBrushes(); vm.changed() }),
-        listOf(ActionRow.Plain("Community"), ActionRow.Plain("Handbook"), ActionRow.Plain("Advanced settings")),
+        listOf(ActionRow.Plain(tr("Restore brush libraries")) { session?.restoreShippedBrushes(); vm.changed() }),
+        listOf(ActionRow.Plain(tr("Community")), ActionRow.Plain(tr("Handbook")), ActionRow.Plain(tr("Advanced settings"))),
     )
 }
 
@@ -480,12 +487,12 @@ fun ActionsSheet(vm: PocketViewModel, session: CanvasSession) {
         when (ask) {
             AddAsk.Document -> runCatching { pickFile.launch(ADD_FILE_TYPES.toTypedArray()) }
             AddAsk.Photos -> runCatching { pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }
-            AddAsk.Camera -> if (photo == null || runCatching { takePhoto.launch(photo) }.isFailure) vm.say("Take a photo", "no camera app is available")
+            AddAsk.Camera -> if (photo == null || runCatching { takePhoto.launch(photo) }.isFailure) vm.say(tr("Take a photo"), tr("no camera app is available"))
             AddAsk.Text -> vm.addText()
         }
     }
     PocketSheet(detent, { detent = it }, { vm.open(null) }) {
-        SheetHeader("Actions", titleX = PocketSize.SheetTitleInset) { RoundButton(PcIcons.MenuPhoto, "Insert a photo") { addAsk("Insert a photo")?.let { add(it) } } }
+        SheetHeader(tr("Actions"), titleX = PocketSize.SheetTitleInset) { RoundButton(PcIcons.MenuPhoto, tr("Insert a photo")) { addAsk(tr("Insert a photo"))?.let { add(it) } } }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
         val pitch = spreadPitch(maxWidth, 16.dp, PocketSize.ActionsTabWidth, ActionsTab.entries.size, PocketSize.ActionsTabPitch)
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(pitch - PocketSize.ActionsTabWidth)) {

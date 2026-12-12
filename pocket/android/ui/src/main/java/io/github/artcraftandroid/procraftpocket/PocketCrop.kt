@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -161,19 +162,19 @@ private fun CropCard(vm: PocketViewModel, crop: CropShown, k: CardColors, f: Car
                 Modifier.padding(horizontal = CropSize.LinkGap).size(CropSize.LinkWidth, CropSize.FieldHeight).clickable { vm.changeCrop { it.cropSetAspectLocked(!crop.aspectLocked) } },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(PcIcons.Link, "Aspect Lock", Modifier.size(20.dp), tint = if (crop.aspectLocked) LocalPocketColors.current.accent else k.label)
+                Icon(PcIcons.Link, tr("Aspect Lock"), Modifier.size(20.dp), tint = if (crop.aspectLocked) LocalPocketColors.current.accent else k.label)
             }
             NumberField(k, "${crop.sizeHeight}", "px", Modifier.width(field).height(CropSize.FieldHeight)) { t -> t.toIntOrNull()?.let { v -> vm.changeCrop { it.cropSetSize(null, v.coerceAtLeast(1).toUInt()) } } }
         }
         Column(Modifier.offset(CropSize.GroupInset, CropSize.GroupTop).width(f.width - CropSize.GroupInset * 2).clip(SmoothCornerShape(CropSize.GroupCorner)).background(k.group)) {
             Row(Modifier.fillMaxWidth().height(CropSize.GroupRows[0]).padding(start = 12.dp, end = CropSize.RowEnd), verticalAlignment = Alignment.CenterVertically) {
-                Text("DPI", Modifier.weight(1f), color = k.ink, fontSize = 17.sp)
+                Text(tr("DPI"), Modifier.weight(1f), color = k.ink, fontSize = 17.sp)
                 NumberField(k, String.format(Locale.ROOT, "%.1f", crop.dpi), null, Modifier.width(CropSize.DpiWidth).height(CropSize.DpiHeight)) { t ->
                     t.toFloatOrNull()?.takeIf { it > 0f }?.let { v -> vm.changeCrop { it.cropSetDpi(v) } }
                 }
             }
-            CropSwitchRow(k, "Resample canvas", crop.resample, CropSize.GroupRows[1]) { on -> vm.changeCrop { it.cropSetResample(on) } }
-            CropSwitchRow(k, "Snapping", crop.snapping, CropSize.GroupRows[2]) { on -> vm.changeCrop { it.cropSetSnapping(on) } }
+            CropSwitchRow(k, tr("Resample canvas"), crop.resample, CropSize.GroupRows[1]) { on -> vm.changeCrop { it.cropSetResample(on) } }
+            CropSwitchRow(k, tr("Snapping"), crop.snapping, CropSize.GroupRows[2]) { on -> vm.changeCrop { it.cropSetSnapping(on) } }
         }
         Box(Modifier.offset(0.dp, CropSize.RotationTop).width(f.width).height(CropSize.RotationHeight).padding(horizontal = CropSize.GroupInset)) {
             TurnSlider(k, Math.toDegrees(crop.angle.toDouble()).toFloat()) { deg -> vm.changeCrop { it.cropSetAngle(Math.toRadians(deg.toDouble()).toFloat()) } }
@@ -218,7 +219,7 @@ private fun TurnSlider(k: CardColors, degrees: Float, onChange: (Float) -> Unit)
     // its name's capitals from 672, the thumb's middle at 697 (the slider from 651)
     Column(Modifier.fillMaxSize().padding(start = CropSize.TrackInset, end = CropSize.TrackInset, top = 14.dp)) {
         Row {
-            Text("Rotation", Modifier.weight(1f), color = k.label, fontSize = 17.sp)
+            Text(tr("Rotation"), Modifier.weight(1f), color = k.label, fontSize = 17.sp)
             Text(cropTurnText(degrees), color = k.ink, fontSize = 17.sp)
         }
         Box(

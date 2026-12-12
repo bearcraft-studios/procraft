@@ -33,7 +33,7 @@ pub fn interface_choice(folder: String, build_default: InterfaceChoice) -> Inter
 pub fn set_interface_choice(folder: String, choice: InterfaceChoice) -> Option<String> {
     let path = file(&folder);
     let written = crate::project::write_atomically(&path, |tmp| {
-        std::fs::write(tmp, written_choice(choice)).map_err(|e| crate::project::file_error("keeping the interface", e))
+        std::fs::write(tmp, written_choice(choice)).map_err(|e| crate::project::file_error("keeping the interface", e)) // i18n: literal
     });
     written.err().map(|e: MobileError| {
         log::warn!("keeping the interface chosen: {e}");

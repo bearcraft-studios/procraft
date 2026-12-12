@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 @main
 struct ProCraftApp: App {
     init() {
+        prepareLanguage()
         // the log kept in a file too, for Help's Share log
         AppLog.start()
         // the thermal state, Low Power Mode and the main thread's waits, told as they change
@@ -356,7 +357,7 @@ enum ScreenCapture {
         { studio, ui in
             keypadPage = page
             ui.keypad = KeypadAsk(
-                id: "count", title: "Count", pill: pill, typed: typedNumber(.count, most: 16),
+                id: "count", title: tr("Count"), pill: pill, typed: typedNumber(.count, most: 16),
                 onValue: { _ in }, extras: keypadExtras(studio, "count")
             )
         }
@@ -501,7 +502,7 @@ enum ScreenCapture {
                 let bytes = (try? out.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                 // the pictures gone, so these come out of the video
                 let package = lapse.forPackage()
-                let text = "\(frames) frames recorded. Made: \(made), \(asset.duration.seconds) s, \(Int(size.width)) x \(Int(size.height)), \(bytes) bytes. "
+                let text = tr("{0} frames recorded. Made: {1}, {2} s, {3} x {4}, {5} bytes. ", frames, made, asset.duration.seconds, Int(size.width), Int(size.height), bytes)
                     + "Package: \(package.segments.count) videos, \(package.width) x \(package.height). "
                     + "From the video: first \(middle(of: lapse.frame(0))), last \(middle(of: lapse.frame(frames - 1))), count \(lapse.count)."
                 DispatchQueue.main.async { model.saying = ("Time-lapse check", text) }
@@ -660,7 +661,7 @@ enum ScreenCapture {
                         }
                         said.append("\(format.title): \(url == nil ? "failed" : "\(bytes) bytes")\(more)")
                     }
-                    let text = "\(session.animationFrameCount()) frames.\n" + said.joined(separator: "\n")
+                    let text = tr("{0} frames.\n", session.animationFrameCount()) + said.joined(separator: "\n")
                     DispatchQueue.main.async { model.saying = ("Export check", text) }
                 }
             }

@@ -33,61 +33,63 @@ pub(crate) const VALUES: &[Held] = &[
         key: "guide.radial_segments",
         kind: Kind::Whole(2, 32),
         usual: 8,
-        words: "How many parts radial symmetry makes.",
+        words: crate::message!("How many parts radial symmetry makes."),
     },
     Held {
         key: "reference.windows",
         kind: Kind::Whole(1, 8),
         usual: 1,
-        words: "How many Reference windows may be open at once.",
+        words: crate::message!("How many Reference windows may be open at once."),
     },
     Held {
         key: "gesture.keep_turn",
         kind: Kind::Switch,
         usual: 0,
-        words: "A two-finger gesture leaves the canvas's turn as it is.",
+        words: crate::message!("A two-finger gesture leaves the canvas's turn as it is."),
     },
     Held {
         key: "gesture.keep_fit",
         kind: Kind::Switch,
         usual: 0,
-        words: "A quick pinch leaves the canvas's size as it is, rather than fitting it.",
+        words: crate::message!("A quick pinch leaves the canvas's size as it is, rather than fitting it."),
     },
     Held {
         key: "view.smooth",
         kind: Kind::Switch,
         usual: 0,
-        words: "The canvas shows smoothed between its pixels however far it is zoomed in, on the screen alone.",
+        words: crate::message!(
+            "The canvas shows smoothed between its pixels however far it is zoomed in, on the screen alone."
+        ),
     },
     Held {
         key: "panels.stay_open",
         kind: Kind::Switch,
         usual: 0,
-        words: "A touch on the canvas with a panel open paints at once and leaves the panel up.",
+        words: crate::message!("A touch on the canvas with a panel open paints at once and leaves the panel up."),
     },
     Held {
         key: "layers.opacity_together",
         kind: Kind::Switch,
         usual: 0,
-        words: "A picked layer's opacity changed sets every picked layer's.",
+        words: crate::message!("A picked layer's opacity changed sets every picked layer's."),
     },
     Held {
         key: "eyedropper.current_layer",
         kind: Kind::Switch,
         usual: 0,
-        words: "The eyedropper reads the current layer alone, not the canvas as it shows.",
+        words: crate::message!("The eyedropper reads the current layer alone, not the canvas as it shows."),
     },
     Held {
         key: "colordrop.all_layers",
         kind: Kind::Switch,
         usual: 0,
-        words: "ColorDrop measures what it fills on every layer seen.",
+        words: crate::message!("ColorDrop measures what it fills on every layer seen."),
     },
     Held {
         key: "notices.undo_hidden",
         kind: Kind::Switch,
         usual: 0,
-        words: "Undo and redo go by without the notice naming what they did.",
+        words: crate::message!("Undo and redo go by without the notice naming what they did."),
     },
 ];
 
@@ -113,7 +115,7 @@ impl Held {
     pub(crate) fn described(&self, now: Option<&Value>) -> Value {
         let mut out = serde_json::Map::new();
         out.insert("key".into(), self.key.into());
-        out.insert("words".into(), self.words.into());
+        out.insert("words".into(), crate::tr(self.words).into());
         out.insert("held".into(), now.is_some().into());
         match self.kind {
             Kind::Switch => {

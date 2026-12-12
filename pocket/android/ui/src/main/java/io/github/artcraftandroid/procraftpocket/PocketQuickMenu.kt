@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.BlurMaskFilter
 import android.os.Build
 import android.view.MotionEvent
@@ -474,7 +475,7 @@ private fun QuickMenuList(vm: PocketViewModel, k: QuickColours, cx: Dp, cy: Dp) 
     QuickCard(k, cx, cy) {
         QuickTitle("QuickMenu", s.ListTitleX, k)
         Box(Modifier.offset(s.ListPlusX, s.ListPlusTop).size(s.ListPlus).clip(CircleShape).pointerInput(Unit) { detectTapGestures { q.add() } }) {
-            Icon(PcIcons.Add, "Add", Modifier.size(s.ListPlus), tint = k.plus)
+            Icon(PcIcons.Add, tr("Add"), Modifier.size(s.ListPlus), tint = k.plus)
         }
         // the card's empty body closes a swiped row
         Box(
@@ -502,7 +503,7 @@ private fun QuickMenuRow(vm: PocketViewModel, k: QuickColours, i: Int, name: Str
                 .size(s.DeleteWidth, s.DeleteHeight).clip(RoundedCornerShape(s.DeleteCorner)).background(k.delete)
                 .pointerInput(i) { detectTapGestures { q.delete(i) } },
             contentAlignment = Alignment.Center,
-        ) { Text("Delete", color = Color.White, fontSize = 17.sp, maxLines = 1, softWrap = false) }
+        ) { Text(tr("Delete"), color = Color.White, fontSize = 17.sp, maxLines = 1, softWrap = false) }
     }
     val chosen = q.marked && q.active == i && !swiped
     val renaming = q.renaming == i
@@ -569,7 +570,7 @@ private fun QuickSetAction(vm: PocketViewModel, k: QuickColours, cx: Dp, cy: Dp)
         } else {
             QuickTitle(quickPageTitle(page), s.SubTitleX, k)
             Box(Modifier.offset(s.BackX, s.BackTop).size(s.Back).pointerInput(Unit) { detectTapGestures { q.pageUp() } }) {
-                Icon(PcIcons.ChevronLeft, "Back", Modifier.size(s.Back), tint = k.plus)
+                Icon(PcIcons.ChevronLeft, tr("Back"), Modifier.size(s.Back), tint = k.plus)
             }
         }
         val rows: List<QuickSetRow> = when (page) {
@@ -614,7 +615,7 @@ class QuickSetRow(val label: String, val chosen: Boolean, val opens: Boolean, va
 /** Set Action's flat list from [listed] (null: Adjustments), [current] blue; Adjustments and Select brush open their sub-lists. */
 fun quickSetRows(q: PocketQuick, listed: List<QuickAction?>, current: QuickAction, label: (QuickAction) -> String): List<QuickSetRow> = listed.map { a ->
     when (a) {
-        null -> QuickSetRow("Adjustments", false, true) { q.openPage(QuickPage.Adjustments) }
+        null -> QuickSetRow(tr("Adjustments"), false, true) { q.openPage(QuickPage.Adjustments) }
         QuickAction.BRUSHES -> QuickSetRow(label(a), a == current, true) { q.openPage(QuickPage.Sets) }
         else -> QuickSetRow(label(a), a == current, false) { q.pick(a) }
     }

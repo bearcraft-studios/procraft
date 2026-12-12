@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -31,7 +32,7 @@ import org.robolectric.annotation.Config
  * one more sideways than that slides the row (left, to Delete) and leaves the list where it was. The rows 51 high.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], application = Application::class)
 class SavedSelectionRowSwipeTouchTest {
     private val compose = createAndroidComposeRule<ComponentActivity>()
 

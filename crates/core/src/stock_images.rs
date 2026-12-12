@@ -410,6 +410,43 @@ pub(crate) fn width_of(source: &Source) -> Option<u32> {
 pub(crate) struct LibraryImage {
     pub(crate) name: String,
     pub(crate) stock: StockImage,
+    title: LibraryTitle,
+    copy: u32,
+}
+
+#[derive(Clone, Copy)]
+enum LibraryTitle {
+    Brush { name: &'static str, paired: bool, role: &'static str },
+    Numbered { name: &'static str, index: u32 },
+    Blank,
+}
+
+impl LibraryImage {
+    pub(crate) fn display_name(&self) -> String {
+        use crate::{tr, trf};
+
+        let mut name = match self.title {
+            LibraryTitle::Brush { name, paired, role } => {
+                let mut name = crate::i18n::stock_brush_name(name, false);
+                if paired {
+                    name = trf("{0} Dual", &[("0", &name)]);
+                }
+                if !role.is_empty() {
+                    name = trf("{0} {1}", &[("0", &name), ("1", &tr(role))]);
+                }
+                name
+            }
+            LibraryTitle::Numbered { name, index } => trf("{0} {1}", &[("0", &tr(name)), ("1", &index)]),
+            LibraryTitle::Blank => tr("Blank").to_owned(),
+        };
+        if self.copy > 1 {
+            name = trf("{0} {1}", &[("0", &name), ("1", &self.copy)]);
+        }
+        if self.stock.inverted {
+            name = trf("{0} (Inverted)", &[("0", &name)]);
+        }
+        name
+    }
 }
 
 // These grains ship with the artwork but aren't assigned to a preset.
@@ -429,21 +466,19 @@ pub(crate) fn library(grain: bool) -> &'static [LibraryImage] {
     static TABS: LazyLock<[Vec<LibraryImage>; 2]> = LazyLock::new(|| {
         // The file names are only keys, never shown: a picture takes the name of the first stock
         // brush that uses it in the tab (shapes, or grains with the materials).
-        let mut uses = HashMap::<u64, [(Option<String>, BTreeSet<bool>); 2]>::new();
+        let mut uses = HashMap::<u64, [(Option<LibraryTitle>, BTreeSet<bool>); 2]>::new();
         for brush in crate::stock_brushes::SETS.iter().flat_map(|set| set.brushes) {
-            for (part, dual) in std::iter::once((brush, "")).chain(brush.second.map(|second| (second, " Dual"))) {
+            for (part, paired) in std::iter::once((brush, false)).chain(brush.second.map(|second| (second, true))) {
                 for (grain, slot, role) in [
                     (false, part.shape, ""),
                     (true, part.grain, ""),
-                    (true, part.metallic, " Metallic"),
-                    (true, part.roughness, " Roughness"),
+                    (true, part.metallic, crate::message!("Metallic")),
+                    (true, part.roughness, crate::message!("Roughness")),
                 ] {
                     if let Some(slot) = slot {
                         let [shapes, grains] = uses.entry(image_key(slot.key)).or_default();
                         let (name, variants) = if grain { grains } else { shapes };
-                        if name.is_none() {
-                            *name = Some(format!("{}{dual}{role}", brush.name));
-                        }
+                        name.get_or_insert(LibraryTitle::Brush { name: brush.name, paired, role });
                         variants.insert(slot.inverted);
                     }
                 }
@@ -451,7 +486,10 @@ pub(crate) fn library(grain: bool) -> &'static [LibraryImage] {
         }
 
         // each tab's word for the pictures no brush uses, how many it has, the names taken
-        let mut tabs = [("Shape", 0u32, HashSet::new(), Vec::new()), ("Paper", 0u32, HashSet::new(), Vec::new())];
+        let mut tabs = [
+            (crate::message!("Shape"), 0u32, HashSet::new(), Vec::new()),
+            (crate::message!("Paper"), 0u32, HashSet::new(), Vec::new()),
+        ];
         for &(file, _) in IMAGES {
             if file == "blank.png" {
                 continue; // the presets use Brush-Preset-Blank
@@ -465,24 +503,40 @@ pub(crate) fn library(grain: bool) -> &'static [LibraryImage] {
                 if variants.is_empty() {
                     continue;
                 }
-                let base = match name {
-                    _ if file == "brush-preset-blank.png" => "Blank".to_owned(),
-                    Some(name) => name,
+                let title = match name {
+                    _ if file == "brush-preset-blank.png" => LibraryTitle::Blank,
+                    Some(title) => title,
                     None => {
                         *unused += 1;
-                        format!("{word} {unused}")
+                        LibraryTitle::Numbered { name: word, index: *unused }
                     }
+                };
+                let base = match title {
+                    LibraryTitle::Brush { name, paired, role } => {
+                        [name, if paired { "Dual" } else { "" }, role] // i18n: literal
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }
+                    LibraryTitle::Numbered { name, index } => format!("{name} {index}"),
+                    LibraryTitle::Blank => "Blank".to_owned(),
                 };
                 // brushes in different sets can share a name
                 let mut own = base.clone();
-                let mut n = 2;
+                let mut copy = 1;
                 while !taken.insert(own.clone()) {
-                    own = format!("{base} {n}");
-                    n += 1;
+                    copy += 1;
+                    own = format!("{base} {copy}");
                 }
                 for inverted in variants {
                     let name = if inverted { format!("{own} (Inverted)") } else { own.clone() };
-                    images.push(LibraryImage { name, stock: StockImage { name: file.to_owned(), inverted } });
+                    images.push(LibraryImage {
+                        name,
+                        stock: StockImage { name: file.to_owned(), inverted },
+                        title,
+                        copy,
+                    });
                 }
             }
         }

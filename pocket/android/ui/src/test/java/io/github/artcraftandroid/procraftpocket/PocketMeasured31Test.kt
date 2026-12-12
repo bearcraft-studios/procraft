@@ -259,13 +259,13 @@ class PocketMeasured31Test {
         assertFalse(far.up(150L, 50f))
         // the second tap's stroke is taken back, not ended; QuickMenu's switch is a real one now
         assertTrue(File("$dir/PocketCanvasView.kt").readText().contains("quick -> s.touchCancelOne(e.getPointerId(i).toULong()).also { post { onDoubleTap() } }"))
-        assertTrue(File("$dir/PocketTools.kt").readText().contains("ActionRow.Switch(\"QuickMenu\", vm.quickMenu) { vm.changeQuickMenu(it) }"))
+        assertTrue(File("$dir/PocketTools.kt").readText().contains("ActionRow.Switch(tr(\"QuickMenu\"), vm.quickMenu) { vm.changeQuickMenu(it) }"))
     }
 
     @Test
     fun anOpenStacksNameGoesBackLikeItsChevron() {
         val gallery = File("$dir/PocketGalleryScreen.kt").readText()
         val title = gallery.substringAfter("private fun StackTitle(").substringBefore("\n}\n")
-        assertEquals(2, Regex("""clickable\(onClickLabel = "Back", onClick = back\)""").findAll(title).count())
+        assertEquals(2, Regex("""clickable\(onClickLabel = tr\("Back"\), onClick = back\)""").findAll(title).count())
     }
 }

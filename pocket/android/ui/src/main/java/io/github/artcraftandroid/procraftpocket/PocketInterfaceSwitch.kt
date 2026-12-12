@@ -1,6 +1,8 @@
 package io.github.artcraftandroid.procraftpocket
 
 import androidx.compose.runtime.staticCompositionLocalOf
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.tr
 
 /**
  * The app's switch to its other interface (Prefs' Pocket / Full), given by an app that carries both:
@@ -10,7 +12,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 val LocalInterfaceSwitch = staticCompositionLocalOf<((String?) -> Unit)?> { null }
 
 /** The interfaces Prefs' row names, this one first. */
-val INTERFACE_CHOICES = listOf("Pocket", "Full")
+val INTERFACE_CHOICES by localized { listOf("Pocket", tr("Full")) }
 
 /** The interface shown, as Prefs' row has it chosen: this one. */
 const val INTERFACE_SHOWN = 0

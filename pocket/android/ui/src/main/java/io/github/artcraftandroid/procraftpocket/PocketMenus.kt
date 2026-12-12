@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -72,19 +73,19 @@ data class AlertShown(
 fun alertChoices(a: AlertShown): List<Pair<String, Dp>> {
     val s = MenuSize
     val top = if (a.middle != null) s.Alert3ButtonsTop else s.AlertButtonsTop
-    return listOfNotNull(a.other ?: "Cancel", a.middle, a.act).mapIndexed { i, label -> label to top + s.AlertButtonPitch * i }
+    return listOfNotNull(a.other ?: tr("Cancel"), a.middle, a.act).mapIndexed { i, label -> label to top + s.AlertButtonPitch * i }
 }
 
 /** An alert's card height: taller with a third choice. */
 fun alertHeight(a: AlertShown): Dp = if (a.middle != null) MenuSize.Alert3Height else MenuSize.AlertHeight
 
 /** The words that ask before a deletion's alert goes: the trash glyph before its title. */
-fun deleteAlert(title: String, message: String, onDelete: () -> Unit) = AlertShown(title, message, "Delete", icon = PcIcons.Trash, onAct = onDelete)
+fun deleteAlert(title: String, message: String, onDelete: () -> Unit) = AlertShown(title, message, tr("Delete"), icon = PcIcons.Trash, onAct = onDelete)
 
 /** Paint touched a text layer: Cancel, Rasterize (it takes paint, its words no longer edited) or Edit Text. */
 fun rasterizeAlert(rasterize: () -> Unit, edit: () -> Unit) = AlertShown(
-    "Rasterize text?", "Its text can't be edited afterwards; you can paint on it.", "Edit Text", danger = false,
-    icon = PcIcons.TextLayer, middle = "Rasterize", onMiddle = rasterize, onAct = edit,
+    tr("Rasterize text?"), tr("Its text can't be edited afterwards; you can paint on it."), tr("Edit Text"), danger = false,
+    icon = PcIcons.TextLayer, middle = tr("Rasterize"), onMiddle = rasterize, onAct = edit,
 )
 
 /** A place on the screen, in points: what a menu opens from. */

@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
@@ -39,7 +40,7 @@ import org.robolectric.annotation.Config
  * app's coasting and edges ask the engine, not here).
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], application = Application::class)
 class PrivateRowSwipeTouchTest {
     private val compose = createAndroidComposeRule<ComponentActivity>()
 

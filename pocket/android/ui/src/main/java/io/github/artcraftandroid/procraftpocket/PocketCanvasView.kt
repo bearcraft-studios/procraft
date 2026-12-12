@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import android.annotation.SuppressLint
 import android.content.Context
 import android.os.SystemClock
@@ -32,7 +33,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
     var onStep: (String?, String) -> Unit = { _, _ -> }
 
     /** A plain undo the touches asked for: a finished text's step goes back to editing it first. */
-    var onUndo: () -> Unit = { onStep(session.undo(), "Undo") }
+    var onUndo: () -> Unit = { onStep(session.undo(), tr("Undo")) }
 
     /** A touch changed what the interface reads (a stroke, a gesture's command). */
     var onChanged: () -> Unit = {}
@@ -228,7 +229,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
                     transforming() -> onTransformMoved(session.transformApply(TransformAction.UNDO))
                     else -> onUndo()
                 }
-                TouchCommand.Redo -> onStep(session.redo(), "Redo")
+                TouchCommand.Redo -> onStep(session.redo(), tr("Redo"))
                 TouchCommand.CopyPaste -> onCopyPaste()
                 TouchCommand.TextLayer -> onTextLayer()
                 // a stroke or tap on a text layer lifted (asked as it lifts, the touch's text not yet edited here)

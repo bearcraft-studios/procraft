@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -130,7 +131,7 @@ fun PocketGallery(vm: PocketViewModel) {
     fun tell(what: String) = android.widget.Toast.makeText(context, what, android.widget.Toast.LENGTH_SHORT).show()
     val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { u -> u?.let { vm.importPhoto(it) } }
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us ->
-        if (us.isNotEmpty()) vm.importFiles(us) { n -> tell(if (n == 1) "A file couldn't be imported." else "$n files couldn't be imported.") }
+        if (us.isNotEmpty()) vm.importFiles(us) { n -> tell(if (n == 1) tr("A file couldn't be imported.") else tr("{0} files couldn't be imported.", n)) }
     }
     // Back closes what is open over the gallery, the innermost first; only with nothing open does the app go
     val backCloses = galleryBack(
@@ -230,7 +231,7 @@ fun PocketGallery(vm: PocketViewModel) {
                         swipeActions = listOf(
                             {
                                 val dirs = artworksOf(vm.items, listOf(item.dir)).map { it.dir }
-                                shareAt.at?.let { at -> vm.menu = glassMenu(listOf(GALLERY_SHARE_FORMATS.map { f -> MenuItem(f) { vm.shareArtworks(context, dirs, f) { tell("The artwork couldn't be shared.") } } }), at, screenHeight) }
+                                shareAt.at?.let { at -> vm.menu = glassMenu(listOf(GALLERY_SHARE_FORMATS.map { f -> MenuItem(f) { vm.shareArtworks(context, dirs, f) { tell(tr("The artwork couldn't be shared.")) } } }), at, screenHeight) }
                                 swiped = null
                             },
                             { vm.duplicateArtworks(listOf(item.dir)); swiped = null },
@@ -268,7 +269,7 @@ fun PocketGallery(vm: PocketViewModel) {
                         val chosen = artworksOf(vm.items, picked).map { it.dir }
                         toolAt[shareSlot].at?.takeIf { chosen.isNotEmpty() }?.let { at ->
                             vm.menu = glassMenu(
-                                listOf(GALLERY_SHARE_FORMATS.map { f -> MenuItem(f) { vm.shareArtworks(context, chosen, f) { tell("The artworks couldn't be shared.") } } }),
+                                listOf(GALLERY_SHARE_FORMATS.map { f -> MenuItem(f) { vm.shareArtworks(context, chosen, f) { tell(tr("The artworks couldn't be shared.")) } } }),
                                 at, screenHeight,
                             )
                         }
@@ -278,7 +279,7 @@ fun PocketGallery(vm: PocketViewModel) {
                     PcIcons.Trash to {
                         val chosen = picked
                         if (chosen.isNotEmpty()) {
-                            vm.alert = deleteAlert(if (chosen.size == 1) "Delete this artwork?" else "Delete these artworks?", "You can't undo this.") {
+                            vm.alert = deleteAlert(if (chosen.size == 1) tr("Delete this artwork?") else tr("Delete these artworks?"), tr("You can't undo this.")) {
                                 vm.deleteArtworks(chosen)
                                 picked = emptySet()
                             }
@@ -419,7 +420,7 @@ private fun StackTitle(name: String, x: androidx.compose.ui.unit.Dp, top: androi
     val ink = if (c.light) s.ChevronLight else c.galleryTitle
     Box(Modifier.fillMaxWidth().padding(top = top + s.BackY).height(42.dp - s.BackY)) {
         Box(
-            Modifier.offset(x = x + s.BackX).size(s.BackWidth, s.BackHeight).clickable(onClickLabel = "Back", onClick = back),
+            Modifier.offset(x = x + s.BackX).size(s.BackWidth, s.BackHeight).clickable(onClickLabel = tr("Back"), onClick = back),
         ) {
             androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
                 val p = androidx.compose.ui.graphics.Path().apply {
@@ -436,7 +437,7 @@ private fun StackTitle(name: String, x: androidx.compose.ui.unit.Dp, top: androi
             }
         }
         Text(
-            name, Modifier.padding(start = x + s.NameX, end = 16.dp).offset(y = -s.BackY).clickable(onClickLabel = "Back", onClick = back), color = c.galleryTitle,
+            name, Modifier.padding(start = x + s.NameX, end = 16.dp).offset(y = -s.BackY).clickable(onClickLabel = tr("Back"), onClick = back), color = c.galleryTitle,
             fontSize = s.NameSize, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
     }
@@ -726,7 +727,7 @@ private fun BoxScope.SwipeMenu(actions: List<() -> Unit>, shareAt: AnchorBox) {
     } else {
         p.MenuDark
     }
-    for ((i, label) in listOf("Share", "Duplicate", "Delete").withIndex()) {
+    for ((i, label) in listOf(tr("Share"), tr("Duplicate"), tr("Delete")).withIndex()) {
         val red = i == 2
         Box(
             Modifier.align(Alignment.TopCenter).offset(y = p.MenuTop + p.MenuPitch * i).size(p.MenuWidth, p.MenuButton)
@@ -773,10 +774,10 @@ private fun NewCanvasSheet(vm: PocketViewModel, screenWidth: Int, screenHeight: 
     val presets = remember { standardPresets() }
     val (sw, sh) = screenCanvas(screenWidth, screenHeight)
     PocketSheet(detent, { detent = it }, { vm.newCanvasOpen = false }, dim = true) {
-        SheetHeader("New canvas", titleX = PocketSize.NewCanvasTitleX, titleSize = PocketSize.NewCanvasTitleSize) { RoundButton(PcIcons.Add, "Create New Canvas Preset") { vm.openCustomCanvas() } }
+        SheetHeader(tr("New canvas"), titleX = PocketSize.NewCanvasTitleX, titleSize = PocketSize.NewCanvasTitleSize) { RoundButton(PcIcons.Add, tr("Create New Canvas Preset")) { vm.openCustomCanvas() } }
         Column(Modifier.verticalScroll(rememberScrollState())) {
             RowGroup {
-                GroupRow("Screen Size", onClick = { vm.newCanvas(screenWidth, screenHeight) }) {
+                GroupRow(tr("Screen Size"), onClick = { vm.newCanvas(screenWidth, screenHeight) }) {
                     ValuePill("sRGB")
                     Spacer(Modifier.size(6.dp))
                     ValuePill("$sw × ${sh}px")
@@ -829,7 +830,7 @@ private fun DeletingCard(d: Deleting) {
             Row(Modifier.fillMaxWidth().height(s.TitleCentre * 2), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                 Icon(PcIcons.Trash, null, Modifier.size(s.Bin), tint = s.Blue)
                 Spacer(Modifier.size(8.dp))
-                Text("Deleting", color = ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+                Text(tr("Deleting"), color = ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
             }
             Text(
                 d.name, Modifier.fillMaxWidth().offset(y = s.NameTop).padding(horizontal = 16.dp), color = ink, fontSize = 18.sp,
@@ -846,7 +847,7 @@ private fun DeletingCard(d: Deleting) {
  */
 fun cellDeleteAlert(stack: Boolean, onDelete: () -> Unit): AlertShown =
     if (stack) {
-        deleteAlert("Delete this group?", "Are you sure you want to delete these artworks?\nThis cannot be undone.", onDelete)
+        deleteAlert(tr("Delete this group?"), tr("Are you sure you want to delete these artworks?\nThis cannot be undone."), onDelete)
     } else {
-        deleteAlert("Delete this artwork?", "You can't undo this.", onDelete)
+        deleteAlert(tr("Delete this artwork?"), tr("You can't undo this."), onDelete)
     }

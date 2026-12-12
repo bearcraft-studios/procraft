@@ -1,5 +1,8 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.message
+import io.github.artcraftandroid.procraft.tr
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Paint
@@ -93,7 +96,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Actions › Share's still exports: Share Image's six, then Share Layers' PDF and PNG files. */
-enum class StillExport(val label: String, val extension: String, val layers: Boolean = false) {
+enum class StillExport(private val source: String, val extension: String, val layers: Boolean = false) {
     Package("ProCraft", "procraft"),
     Psd("PSD", "psd"),
     Pdf("PDF", "pdf"),
@@ -105,29 +108,34 @@ enum class StillExport(val label: String, val extension: String, val layers: Boo
     LayersPdf("PDF", "pdf", layers = true),
 
     /** A PNG for each layer, in a folder of the artwork's name. */
-    LayerPngs("PNG Files", "png", layers = true),
+    LayerPngs(message("PNG Files"), "png", layers = true),
     ;
 
     /** Whether the PDF quality dialog asks first. */
-    val asksQuality: Boolean get() = this == Pdf || this == LayersPdf
+    val asksQuality: Boolean get() = this == Pdf || this == LayersPdf;
+
+    val label get() = tr(source)
 }
 
 /** A switch of an animated export's settings. */
-enum class AnimatedSwitch(val label: String) {
-    Dithering("Dithering"),
-    PerFramePalette("Per frame color palette"),
-    Transparent("Transparent background"),
+enum class AnimatedSwitch(private val source: String) {
+    Dithering(message("Dithering")),
+    PerFramePalette(message("Per frame color palette")),
+    Transparent(message("Transparent background")),
+    ;
+
+    val label get() = tr(source)
 }
 
 /**
  * The animated formats Share Layers ends with: each its export screen's title, its file, the
  * switches under its frame rate and whether an alpha threshold slider follows them.
  */
-enum class AnimatedFormat(val title: String, val extension: String, val switches: List<AnimatedSwitch>, val alphaThreshold: Boolean = false) {
-    Gif("Animated GIF", "gif", listOf(AnimatedSwitch.Dithering, AnimatedSwitch.PerFramePalette, AnimatedSwitch.Transparent), alphaThreshold = true),
-    Apng("Animated PNG", "png", listOf(AnimatedSwitch.Transparent)),
-    Mp4("Animated MP4", "mp4", emptyList()),
-    Hevc("Animated HEVC", "mp4", listOf(AnimatedSwitch.Transparent)),
+enum class AnimatedFormat(private val source: String, val extension: String, val switches: List<AnimatedSwitch>, val alphaThreshold: Boolean = false) {
+    Gif(message("Animated GIF"), "gif", listOf(AnimatedSwitch.Dithering, AnimatedSwitch.PerFramePalette, AnimatedSwitch.Transparent), alphaThreshold = true),
+    Apng(message("Animated PNG"), "png", listOf(AnimatedSwitch.Transparent)),
+    Mp4(message("Animated MP4"), "mp4", emptyList()),
+    Hevc(message("Animated HEVC"), "mp4", listOf(AnimatedSwitch.Transparent)),
     ;
 
     /** Made a frame at a time by the phone's video encoder, not by the core. */
@@ -138,6 +146,8 @@ enum class AnimatedFormat(val title: String, val extension: String, val switches
      * HEVC's Transparent background switch stands greyed.
      */
     val writesTransparency: Boolean get() = !video
+
+    val title get() = tr(source)
 }
 
 /** A row of Actions › Share: a still export or an animated one. */
@@ -147,10 +157,10 @@ sealed class ShareRow(val label: String) {
 }
 
 /** Actions › Share: each section's header and its rows. */
-val SHARE_SECTIONS: List<Pair<String, List<ShareRow>>> = listOf(
-    "Share Image" to listOf(StillExport.Package, StillExport.Psd, StillExport.Pdf, StillExport.Jpeg, StillExport.Png, StillExport.Tiff).map { ShareRow.Still(it) },
-    "Share Layers" to listOf(ShareRow.Still(StillExport.LayersPdf), ShareRow.Still(StillExport.LayerPngs)) + AnimatedFormat.entries.map { ShareRow.Moving(it) },
-)
+val SHARE_SECTIONS: List<Pair<String, List<ShareRow>>> by localized { listOf(
+    tr("Share Image") to listOf(StillExport.Package, StillExport.Psd, StillExport.Pdf, StillExport.Jpeg, StillExport.Png, StillExport.Tiff).map { ShareRow.Still(it) },
+    tr("Share Layers") to listOf(ShareRow.Still(StillExport.LayersPdf), ShareRow.Still(StillExport.LayerPngs)) + AnimatedFormat.entries.map { ShareRow.Moving(it) },
+) }
 
 /** A Share row tapped: a PDF asks its quality first, the other stills export at once, an animated one opens its screen. */
 fun shareRow(vm: PocketViewModel, session: CanvasSession?, row: ShareRow) {
@@ -162,7 +172,11 @@ fun shareRow(vm: PocketViewModel, session: CanvasSession?, row: ShareRow) {
 }
 
 /** The PDF quality dialog's choices: how finely each page's picture is written (JPEG quality, 100 exact). */
-enum class PdfQuality(val label: String, val jpeg: Int) { Good("Good", 60), Better("Better", 85), Best("Best", 100) }
+enum class PdfQuality(private val source: String, val jpeg: Int) {
+    Good(message("Good"), 60), Better(message("Better"), 85), Best(message("Best"), 100);
+
+    val label get() = tr(source)
+}
 
 /** An animated export's settings, as its screen shows them; the frame rate as where its slider is (0..1). */
 data class AnimatedSettings(
@@ -533,7 +547,7 @@ class PocketExports(private val scope: CoroutineScope, private val app: Applicat
         work: (File) -> List<File>,
     ) {
         if (busy) {
-            say("Share", "the last export is still ending")
+            say(tr("Share"), tr("the last export is still ending"))
             return
         }
         cancelled = false
@@ -560,11 +574,11 @@ class PocketExports(private val scope: CoroutineScope, private val app: Applicat
             }
             progress = null
             if (files.isEmpty()) {
-                say(what, "couldn't be exported")
+                say(what, tr("couldn't be exported"))
                 return@launch
             }
             onMade()
-            runCatching { shareFiles(app, files) }.onFailure { say(what, "no app can take it") }
+            runCatching { shareFiles(app, files) }.onFailure { say(what, tr("no app can take it")) }
         }
     }
 
@@ -767,7 +781,7 @@ fun PdfQualityDialog(vm: PocketViewModel, session: CanvasSession, kind: StillExp
             ) {
                 Icon(PcIcons.Page, null, Modifier.size(24.dp), tint = c.accent)
                 Spacer(Modifier.width(10.dp))
-                Text("Choose PDF quality", color = m.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+                Text(tr("Choose PDF quality"), color = m.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
             }
             PdfQuality.entries.forEachIndexed { i, q ->
                 Box(
@@ -798,7 +812,7 @@ fun ExportingCard(vm: PocketViewModel, done: Float) {
             ) {
                 Icon(PcIcons.ShareOut, null, Modifier.size(26.dp), tint = c.accent)
                 Spacer(Modifier.width(8.dp))
-                Text("Exporting", color = m.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+                Text(tr("Exporting"), color = m.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
             }
             val accent = c.accent
             if (vm.exports.ring) {
@@ -822,7 +836,7 @@ fun ExportingCard(vm: PocketViewModel, done: Float) {
                     .background(m.cancel).clickable { vm.exports.cancel() },
                 contentAlignment = Alignment.Center,
             ) {
-                Text("Cancel", color = m.ink, fontSize = 17.sp, fontWeight = FontWeight.Medium)
+                Text(tr("Cancel"), color = m.ink, fontSize = 17.sp, fontWeight = FontWeight.Medium)
             }
         }
     }
@@ -874,7 +888,7 @@ fun AnimatedExportScreen(vm: PocketViewModel, session: CanvasSession, format: An
                 .background(k.cancelDisc).then(cancelRim).clickable { vm.exports.animated = null },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(PcIcons.Cross, "Cancel", Modifier.size(22.dp), tint = k.cancelGlyph)
+            Icon(PcIcons.Cross, tr("Cancel"), Modifier.size(22.dp), tint = k.cancelGlyph)
         }
         Box(
             Modifier.offset(maxWidth - s.ExportRight - s.ExportWidth, top + s.ButtonsTop).size(s.ExportWidth, s.ExportHeight).clip(CircleShape)
@@ -882,7 +896,7 @@ fun AnimatedExportScreen(vm: PocketViewModel, session: CanvasSession, format: An
                 .clickable(enabled = vm.exports.progress == null) { vm.exports.shareAnimation(session, format, settings) },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(PcIcons.DoneTick, "Export", Modifier.size(40.dp), tint = c.onAccent)
+            Icon(PcIcons.DoneTick, tr("Export"), Modifier.size(40.dp), tint = c.onAccent)
         }
         // the settings' blue, segment words and off switches as the dark screen has them
         CompositionLocalProvider(LocalPocketColors provides animatedSettingsColors(c)) {
@@ -921,7 +935,7 @@ private fun AnimatedPreview(session: CanvasSession, transparent: Boolean, fps: F
         }
     }
     order.getOrNull(shown)?.let { frames.getOrNull(it) }?.let {
-        Image(it, "Preview", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+        Image(it, tr("Preview"), Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
     }
 }
 
@@ -930,12 +944,12 @@ private fun AnimatedPreview(session: CanvasSession, transparent: Boolean, fps: F
 private fun AnimatedSettingsColumn(format: AnimatedFormat, settings: AnimatedSettings, fps: Float, width: Dp, k: ExportColors, change: (AnimatedSettings) -> Unit) {
     val s = ExportSize
     Box(Modifier.padding(start = s.SegmentInset)) {
-        Segmented(listOf("Max Resolution", "Web Ready"), if (settings.webReady) 1 else 0, width - s.SegmentInset * 2, s.SegmentHeight, k.segmentTrack) {
+        Segmented(listOf(tr("Max Resolution"), tr("Web Ready")), if (settings.webReady) 1 else 0, width - s.SegmentInset * 2, s.SegmentHeight, k.segmentTrack) {
             change(settings.copy(webReady = it == 1))
         }
     }
     Spacer(Modifier.height(s.FpsTop - s.SegmentHeight))
-    ExportSlider("Frames per second", settings.fpsAt, exportFpsLabel(fps), width, k) { change(settings.copy(fpsAt = it)) }
+    ExportSlider(tr("Frames per second"), settings.fpsAt, exportFpsLabel(fps), width, k) { change(settings.copy(fpsAt = it)) }
     format.switches.forEachIndexed { i, sw ->
         Spacer(Modifier.height(if (i == 0) s.SwitchTop - s.FpsTop - s.SliderRowHeight else s.SwitchPitch - s.SwitchHeight))
         val can = sw != AnimatedSwitch.Transparent || format.writesTransparency
@@ -948,7 +962,7 @@ private fun AnimatedSettingsColumn(format: AnimatedFormat, settings: AnimatedSet
     }
     if (format.alphaThreshold) {
         Spacer(Modifier.height(s.AlphaGap))
-        ExportSlider("Alpha threshold", settings.alphaThreshold, thresholdText(settings.alphaThreshold), width, k) { change(settings.copy(alphaThreshold = it)) }
+        ExportSlider(tr("Alpha threshold"), settings.alphaThreshold, thresholdText(settings.alphaThreshold), width, k) { change(settings.copy(alphaThreshold = it)) }
     } else if (format.switches.isNotEmpty()) {
         Spacer(Modifier.height(s.SwitchFoot))
     }

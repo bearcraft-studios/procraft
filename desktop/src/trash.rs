@@ -10,11 +10,12 @@ use std::path::Path;
 /// How the gallery's Delete question ends: where deleted artworks go, by the name the system's
 /// trash goes by (in place of the tablets' "This can't be undone.").
 #[cfg(windows)]
-pub const DELETED_GO: &str = "Deleted artworks go to the Recycle Bin, where you can get them back.";
+pub const DELETED_GO: &str =
+    procraft_core::message!("Deleted artworks go to the Recycle Bin, where you can get them back.");
 #[cfg(target_os = "macos")]
-pub const DELETED_GO: &str = "Deleted artworks go to the Trash, where you can get them back.";
+pub const DELETED_GO: &str = procraft_core::message!("Deleted artworks go to the Trash, where you can get them back.");
 #[cfg(all(unix, not(target_os = "macos")))]
-pub const DELETED_GO: &str = "Deleted artworks go to the trash, where you can get them back.";
+pub const DELETED_GO: &str = procraft_core::message!("Deleted artworks go to the trash, where you can get them back.");
 
 /// Deletes the artwork or stack in `dir` from `store`: into the system's trash, or erased where the
 /// trash won't take it.

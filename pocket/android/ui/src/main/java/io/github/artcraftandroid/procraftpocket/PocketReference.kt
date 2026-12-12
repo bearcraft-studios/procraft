@@ -1,5 +1,8 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.message
+import io.github.artcraftandroid.procraft.tr
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -155,10 +158,14 @@ fun referenceHandles(x: Dp, y: Dp, width: Dp, tall: Dp): List<Pair<Dp, Dp>> {
 }
 
 /** What the window shows: the canvas as it is, or a picture imported. (Face needs face tracking, which Pocket hasn't.) */
-enum class ReferenceMode(val label: String) { Canvas("Canvas"), Image("Image") }
+enum class ReferenceMode(private val source: String) {
+    Canvas(message("Canvas")), Image(message("Image"));
+
+    val label get() = tr(source)
+}
 
 /** The modes as the capsule lists them: Face last, shown but not chosen. */
-val REFERENCE_MODES = listOf("Canvas", "Image", "Face")
+val REFERENCE_MODES by localized { listOf(tr("Canvas"), tr("Image"), tr("Face")) }
 
 /** The window's own colours: the light ones as measured, the dark ones the tablet's Reference window's. */
 data class ReferenceColors(
@@ -512,7 +519,7 @@ fun BoxWithConstraintsScope.ReferenceWindow(vm: PocketViewModel) {
     val roomH = (maxHeight - footButtons()).value
     SideEffect { w.place(roomW, roomH, density.density) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        uri?.let { w.importPicture(it) { vm.say("Import", "This picture can't be opened") } }
+        uri?.let { w.importPicture(it) { vm.say(tr("Import"), tr("This picture can't be opened")) } }
     }
     fun importImage() = pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     val shown = w.shown
@@ -555,7 +562,7 @@ fun BoxWithConstraintsScope.ReferenceWindow(vm: PocketViewModel) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(PcIcons.MenuPhoto, null, Modifier.size(s.ImportGlyph), tint = k.title)
-                    Text("Import image", Modifier.padding(start = 3.dp), color = k.importInk, fontSize = 17.sp, maxLines = 1)
+                    Text(tr("Import image"), Modifier.padding(start = 3.dp), color = k.importInk, fontSize = 17.sp, maxLines = 1)
                 }
             }
         }
@@ -569,18 +576,18 @@ fun BoxWithConstraintsScope.ReferenceWindow(vm: PocketViewModel) {
                     }
                 },
         ) {
-            Text("Reference", Modifier.padding(start = s.TitleX).paddingFromBaseline(top = s.TitleBaseline), color = k.title, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+            Text(tr("Reference"), Modifier.padding(start = s.TitleX).paddingFromBaseline(top = s.TitleBaseline), color = k.title, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
             if (w.mode == ReferenceMode.Image) {
                 // (offset, not padded, and tapped only on the word: Import's box doesn't cover Clear)
-                Text("Clear", Modifier.offset(x = s.TitleX).paddingFromBaseline(top = s.ButtonsBaseline).clickable { w.clear() }, color = k.title, fontSize = 16.sp, maxLines = 1)
-                Text("Import", Modifier.offset(x = s.ImportX).paddingFromBaseline(top = s.ButtonsBaseline).clickable { importImage() }, color = k.title, fontSize = 16.sp, maxLines = 1)
+                Text(tr("Clear"), Modifier.offset(x = s.TitleX).paddingFromBaseline(top = s.ButtonsBaseline).clickable { w.clear() }, color = k.title, fontSize = 16.sp, maxLines = 1)
+                Text(tr("Import"), Modifier.offset(x = s.ImportX).paddingFromBaseline(top = s.ButtonsBaseline).clickable { importImage() }, color = k.title, fontSize = 16.sp, maxLines = 1)
             }
             Box(
                 Modifier.align(Alignment.TopEnd).padding(top = s.CloseMid - s.Close / 2, end = s.CloseEnd).size(s.Close)
                     .shadow(4.dp, CircleShape).clip(CircleShape).background(k.close).clickable { w.changeOn(false) },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(PcIcons.Cross, "Close", Modifier.size(s.CloseGlyph), tint = k.closeInk)
+                Icon(PcIcons.Cross, tr("Close"), Modifier.size(s.CloseGlyph), tint = k.closeInk)
             }
         }
         // the bottom bar: Canvas, Image and Face (shown, not chosen: no face tracking)

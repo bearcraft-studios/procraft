@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
@@ -291,14 +292,14 @@ fun BoxWithConstraintsScope.TimeLapseReplay(vm: PocketViewModel) {
         },
     ) {
         shown?.let { Image(it, "Time-lapse", Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
-        if (count == 0) Text("Nothing recorded yet", Modifier.align(Alignment.Center), color = k.time, fontSize = 17.sp)
+        if (count == 0) Text(tr("Nothing recorded yet"), Modifier.align(Alignment.Center), color = k.time, fontSize = 17.sp)
     }
     val f = replayBarFrame(maxWidth, maxHeight - footButtons())
     Box(
         Modifier.offset(f.x, f.y).size(f.width, f.height).shadow(10.dp, CircleShape).clip(CircleShape).background(k.bar).border(ReplaySize.Rim, k.rim, CircleShape)
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
-        Text("Time-lapse Replay", Modifier.padding(start = ReplaySize.TextX).paddingFromBaseline(top = ReplaySize.TitleBaseline), color = k.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(tr("Time-lapse Replay"), Modifier.padding(start = ReplaySize.TextX).paddingFromBaseline(top = ReplaySize.TitleBaseline), color = k.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         Text(replayTimeText(index, fps), Modifier.padding(start = ReplaySize.TextX).paddingFromBaseline(top = ReplaySize.TimeBaseline), color = k.time, fontSize = 12.5.sp, maxLines = 1)
     }
     val (dx, dy) = replayDoneAt(f)
@@ -306,6 +307,6 @@ fun BoxWithConstraintsScope.TimeLapseReplay(vm: PocketViewModel) {
         Modifier.offset(dx, dy).size(ReplaySize.Done).clip(CircleShape).background(k.done).clickable { vm.replaying = false },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(PcIcons.Tick, "Done", Modifier.size(ReplaySize.DoneGlyph), tint = k.tick)
+        Icon(PcIcons.Tick, tr("Done"), Modifier.size(ReplaySize.DoneGlyph), tint = k.tick)
     }
 }

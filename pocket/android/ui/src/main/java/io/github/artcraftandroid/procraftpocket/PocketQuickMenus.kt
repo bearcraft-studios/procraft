@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -20,10 +21,10 @@ fun quickPageUp(page: QuickPage): QuickPage = if (page is QuickPage.Brushes) Qui
 
 /** A sub-list's title in place of "Set Action": "Adjustments", "Brush Set" (the sets), "Brushes" (a set's). */
 fun quickPageTitle(page: QuickPage): String = when (page) {
-    QuickPage.Actions -> "Set Action"
-    QuickPage.Adjustments -> "Adjustments"
-    QuickPage.Sets -> "Brush Set"
-    is QuickPage.Brushes -> "Brushes"
+    QuickPage.Actions -> tr("Set Action")
+    QuickPage.Adjustments -> tr("Adjustments")
+    QuickPage.Sets -> tr("Brush Set")
+    is QuickPage.Brushes -> tr("Brushes")
 }
 
 /** What Back closes with QuickMenu open: the name being typed, a sub-list, the Set Action card, the list of menus, then QuickMenu. */

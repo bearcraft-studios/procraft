@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.background
@@ -70,9 +71,9 @@ internal fun PresetSwipeRow(
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SwipeButton("Edit", EditFill, EditInk, onEdit)
+            SwipeButton(tr("Edit"), EditFill, EditInk, onEdit)
             Spacer(Modifier.width(3.dp))
-            SwipeButton("Delete", DeleteFill, Color.White, onDelete)
+            SwipeButton(tr("Delete"), DeleteFill, Color.White, onDelete)
         }
         PresetRow(
             name, label, chip,

@@ -17,9 +17,9 @@ struct PluginsPage: View {
         let shown = plugins.plugins
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
-                PageHeader(title: "Plugins", onBack: onBack)
+                PageHeader(title: tr("Plugins"), onBack: onBack)
                 Spacer(minLength: 0)
-                Text(verbatim: "Import")
+                Text(verbatim: tr("Import"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.accent)
                     .lineLimit(1)
@@ -33,7 +33,7 @@ struct PluginsPage: View {
                 VStack(spacing: 20) {
                     RestrictedModeCard(plugins: plugins)
                     if shown.isEmpty {
-                        Text(verbatim: "Nothing imported yet. Import a .procraft-plugin file to add one.")
+                        Text(verbatim: tr("Nothing imported yet. Import a .procraft-plugin file to add one."))
                             .font(.system(size: 15))
                             .foregroundStyle(Pc.actionsRow)
                             .padding(16)
@@ -75,7 +75,7 @@ private struct RestrictedModeCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 0) {
-                Text(verbatim: "Restricted mode")
+                Text(verbatim: tr("Restricted mode"))
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(Pc.panelTitle)
                     .lineLimit(1)
@@ -85,8 +85,8 @@ private struct RestrictedModeCard: View {
                     .tint(Pc.accent)
             }
             Text(verbatim: plugins.restricted
-                ? "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else."
-                : "Plugins from anywhere else can run. They can do anything ProCraft can do.")
+                ? tr("Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else.")
+                : tr("Plugins from anywhere else can run. They can do anything ProCraft can do."))
                 .font(.system(size: 14))
                 .foregroundStyle(Pc.actionsRow)
         }
@@ -206,11 +206,11 @@ private struct PluginCard: View {
                 }
             }
             line
-            RowView(row: .act(plugin.on ? "Turn off" : "Turn on", action: { plugins.setOn(plugin, !plugin.on) }))
+            RowView(row: .act(plugin.on ? tr("Turn off") : tr("Turn on"), action: { plugins.setOn(plugin, !plugin.on) }))
             if plugin.source == .file {
                 line
                 // asked first, as on the other apps: the plugin and its settings go
-                RowView(row: .act("Remove", action: { plugins.removing = plugin }))
+                RowView(row: .act(tr("Remove"), action: { plugins.removing = plugin }))
             }
         }
         .background(shape.fill(Pc.actionsGroup))
@@ -244,7 +244,7 @@ struct PluginFileRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .padding(.leading, 12)
-                Text(verbatim: "Clear")
+                Text(verbatim: tr("Clear"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.accent)
                     .lineLimit(1)
@@ -252,7 +252,7 @@ struct PluginFileRow: View {
                     .contentShape(Rectangle())
                     .onTapGesture { PluginsModel.shared.clearFile(file.key) }
             } else {
-                Text(verbatim: "Import")
+                Text(verbatim: tr("Import"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.accent)
                     .lineLimit(1)
@@ -295,7 +295,7 @@ struct PluginFolderRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .padding(.leading, 12)
-                Text(verbatim: "Clear")
+                Text(verbatim: tr("Clear"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.accent)
                     .lineLimit(1)
@@ -303,7 +303,7 @@ struct PluginFolderRow: View {
                     .contentShape(Rectangle())
                     .onTapGesture { PluginsModel.shared.clearFile(folder.key) }
             } else {
-                Text(verbatim: "Choose")
+                Text(verbatim: tr("Choose"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.accent)
                     .lineLimit(1)
@@ -375,7 +375,7 @@ struct PluginAlerts: View {
             }
             AlertView(
                 content: plugins.movedNotice.map {
-                    AlertContent(title: "Now a plugin", message: $0, action: "OK", destructive: false, alone: true)
+                    AlertContent(title: tr("Now a plugin"), message: $0, action: tr("OK"), destructive: false, alone: true)
                 },
                 onCancel: { plugins.movedNoticeRead() },
                 onAction: { plugins.movedNoticeRead() }
@@ -383,11 +383,11 @@ struct PluginAlerts: View {
             AlertView(
                 content: plugins.safeModeOffer.map {
                     AlertContent(
-                        title: "Start with plugins off?",
+                        title: tr("Start with plugins off?"),
                         message: $0.message,
-                        action: "Turn Them Off",
+                        action: tr("Turn Them Off"),
                         destructive: false,
-                        cancel: "Keep Them On"
+                        cancel: tr("Keep Them On")
                     )
                 },
                 onCancel: { plugins.answerSafeMode(false) },
@@ -395,21 +395,21 @@ struct PluginAlerts: View {
             )
             AlertView(
                 content: plugins.askingRestrictedOff
-                    ? AlertContent(title: "Turn off Restricted mode?", message: plugins.store.fullAccessWarning(), action: "Turn Off")
+                    ? AlertContent(title: tr("Turn off Restricted mode?"), message: plugins.store.fullAccessWarning(), action: tr("Turn Off"))
                     : nil,
                 onCancel: { plugins.askingRestrictedOff = false },
                 onAction: { plugins.setRestricted(false, sure: true) }
             )
             AlertView(
                 content: plugins.offer.map {
-                    AlertContent(title: $0.name, message: $0.message, action: "Import", destructive: false)
+                    AlertContent(title: $0.name, message: $0.message, action: tr("Import"), destructive: false)
                 },
                 onCancel: { plugins.declineOffer() },
                 onAction: { failed = plugins.acceptOffer() }
             )
             AlertView(
                 content: failed.map {
-                    AlertContent(title: "Can't import this file", message: $0, action: "OK", destructive: false, alone: true)
+                    AlertContent(title: tr("Can't import this file"), message: $0, action: tr("OK"), destructive: false, alone: true)
                 },
                 onCancel: { failed = nil },
                 onAction: { failed = nil }
@@ -417,9 +417,9 @@ struct PluginAlerts: View {
             AlertView(
                 content: plugins.removing.map {
                     AlertContent(
-                        title: "Remove this plugin?",
-                        message: "“\($0.name)” goes, and its settings with it.",
-                        action: "Remove",
+                        title: tr("Remove this plugin?"),
+                        message: tr("“{0}” goes, and its settings with it.", $0.name),
+                        action: tr("Remove"),
                         icon: PcIcons.trash
                     )
                 },
@@ -433,7 +433,7 @@ struct PluginAlerts: View {
             )
             AlertView(
                 content: notRemoved
-                    ? AlertContent(title: "This plugin couldn't be removed.", action: "OK", destructive: false, alone: true)
+                    ? AlertContent(title: tr("This plugin couldn't be removed."), action: tr("OK"), destructive: false, alone: true)
                     : nil,
                 onCancel: { notRemoved = false },
                 onAction: { notRemoved = false }

@@ -88,13 +88,18 @@ pub struct SafeModeOffer {
 pub(crate) use craft_plugin_host::trust::RESTRICTED_NOTE;
 
 /// What turning Restricted mode off asks first.
-pub const FULL_ACCESS_WARNING: &str = "Plugins can do anything ProCraft can do, including reading and changing your artworks, and use the internet once you let each one. Only turn on plugins from people you trust.";
+pub const FULL_ACCESS_WARNING: &str = crate::message!(
+    "Plugins can do anything ProCraft can do, including reading and changing your artworks, and use the internet once you let each one. Only turn on plugins from people you trust."
+);
 
 /// What the import screen says a version 2 plugin can do.
-pub(crate) const FULL_ACCESS_SENTENCE: &str = "This plugin can do anything ProCraft can do, including reading and changing your artworks and reading and writing its own files, and it can use the internet once you let it. Only turn it on if you trust who made it.";
+pub(crate) const FULL_ACCESS_SENTENCE: &str = crate::message!(
+    "This plugin can do anything ProCraft can do, including reading and changing your artworks and reading and writing its own files, and it can use the internet once you let it. Only turn it on if you trust who made it."
+);
 
 /// What it adds to the import screen while Restricted mode is on.
-const RESTRICTED_OFFER: &str = " Restricted mode is on: turn it off on the Plugins page to use this plugin.";
+const RESTRICTED_OFFER: &str =
+    crate::message!("Restricted mode is on: turn it off on the Plugins page to use this plugin.");
 
 /// The app's platform, held for plugins.
 pub(crate) struct Platform(pub(crate) Arc<dyn PluginPlatform>);
@@ -137,7 +142,7 @@ impl craft_plugin_host::app::PluginPlatform for HostPlatform {
 }
 
 /// What a folder granted to a plugin (`files.pick_folder`) is labelled on its card.
-pub(crate) const GRANTED_FOLDER: &str = "Folder access";
+pub(crate) const GRANTED_FOLDER: &str = crate::message!("Folder access");
 
 /// The key plugin `id`'s Network switch shows by on its card: no control's (a control's key has no
 /// `/`).
@@ -165,7 +170,7 @@ pub(crate) fn granted_of(key: &str) -> Option<(&str, &str)> {
 /// A folder's name as a card shows it: no control characters, at most 80, "Folder" for none.
 pub(crate) fn folder_label(name: &str) -> String {
     let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
-    if name.trim().is_empty() { "Folder".to_owned() } else { name.trim().to_owned() }
+    if name.trim().is_empty() { crate::tr("Folder").to_owned() } else { name.trim().to_owned() }
 }
 
 /// Safe mode's state, Restricted mode as written down, and the plugins noted running.
@@ -352,14 +357,14 @@ impl Plugins {
             None
         } else {
             let store = self.store.as_deref().ok_or("there is no plugin folder")?;
-            let (_, bytes) = crate::plugin_file::read_code(store, &host.id, &host.version)
-                .ok_or("its code couldn't be read again")?;
+            let (bytes, messages) =
+                crate::plugin_v2::read_code(store, &host.id, &host.version).ok_or("its code couldn't be read again")?;
             if !crate::plugin_run::doors_fit(&bytes, &doors) {
                 return Err("its code doesn't answer that door: see the exports each door calls".to_owned());
             }
             let mut running = crate::plugin_run::Running::start_door(&bytes, &values, &doors)
                 .map_err(|stop| format!("its doors couldn't start: {}", stop.text()))?;
-            running.own(&host.id);
+            running.own(&host.id, messages);
             running.own_marks(&host.id);
             #[cfg(test)]
             slow_door_start(&host.id);
@@ -420,11 +425,11 @@ impl Plugins {
     ) -> (Vec<crate::plugin_brushes::BrushEngine>, Option<crate::hooks::Copier>) {
         let Some(store) = self.store.as_deref() else { return (Vec::new(), None) };
         let engines = crate::plugin_file::read_brush_engines(store, &host.id, &host.version);
-        let copier = crate::plugin_v2::read_code(store, &host.id, &host.version).map(|bytes| {
+        let copier = crate::plugin_v2::read_code(store, &host.id, &host.version).map(|(bytes, messages)| {
             let id = host.id.clone();
             let copier: crate::hooks::Copier = Arc::new(move |memory| {
                 let mut running = crate::plugin_run::Running::start_door_within(&bytes, &values, memory)?;
-                running.own(&id);
+                running.own(&id, messages.clone());
                 Ok(running)
             });
             copier
@@ -474,7 +479,7 @@ impl Plugins {
         let rows = grants.all().map(|(handle, grant)| super::PluginControl::Folder {
             control: super::PluginFolder {
                 key: granted_key(id, handle),
-                label: GRANTED_FOLDER.to_owned(),
+                label: crate::tr(GRANTED_FOLDER).to_owned(),
                 chosen: Some(grant.label.clone()),
                 location: Some(grant.location.clone()),
             },
@@ -520,7 +525,10 @@ impl Plugins {
     /// Version 2 plugin `name` made its first request before the person chose whether it may use
     /// the network: said, and its card (now showing its Network switch) shown again.
     pub(crate) fn network_asked(&self, name: &str) {
-        self.say(&format!("{name} asks to use the internet. To let it, turn on Network on its card in Plugins."));
+        self.say(&crate::trf(
+            "{0} asks to use the internet. To let it, turn on Network on its card in Plugins.",
+            &[("0", &name)],
+        ));
         self.hooks.bump();
     }
 
@@ -546,7 +554,14 @@ impl Plugins {
         (grant.asked || !domains.is_empty()).then(|| super::PluginControl::Switch {
             control: super::PluginSwitch {
                 key: network_key(id),
-                label: craft_plugin_host::network::label(domains),
+                label: {
+                    let shown = domains.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(", ");
+                    match domains.len() {
+                        0 => crate::tr("Network").to_owned(),
+                        1..=3 => crate::trf("Network: {0}", &[("0", &shown)]),
+                        n => crate::trf("Network: {0} and {1} more", &[("0", &shown), ("1", &(n - 3))]),
+                    }
+                },
                 on: grant.allowed,
                 starts: false,
             },
@@ -651,15 +666,17 @@ impl Plugins {
 
     /// Each version 2 plugin's card, as its plugin has it now: its settings, and its menu items.
     pub(crate) fn overlay_v2(&self, shown: &mut [PluginInfo]) {
-        let (cards, domains): (std::collections::HashSet<String>, std::collections::HashMap<String, Vec<String>>) = {
-            let list = self.listed();
-            let cards = list.shapes.iter().filter(|(_, shape)| shape.card).map(|(id, _)| id.clone()).collect();
-            (cards, list.shapes.iter().map(|(id, shape)| (id.clone(), shape.network.clone())).collect())
-        };
+        let cards: std::collections::HashMap<_, _> = self
+            .listed()
+            .shapes
+            .iter()
+            .map(|(id, shape)| (id.clone(), (shape.card, shape.network.clone(), shape.messages.clone())))
+            .collect();
         for plugin in shown.iter_mut().filter(|p| p.api > 0) {
             // a card's controls and actions are its manifest's, as version 1's; menu items it adds
             // as it runs come after; the folders granted to it, then its Network switch, last
-            let card = cards.contains(&plugin.id);
+            let shape = cards.get(&plugin.id);
+            let card = shape.is_some_and(|(card, _, _)| *card);
             match self.hooks.v2_host(&plugin.id).filter(|_| plugin.on) {
                 Some(host) => {
                     let registry = host.registry();
@@ -676,13 +693,20 @@ impl Plugins {
                     // off: its settings as it last gave them, at the values kept
                     let kept = crate::plugin_api::Kept::read(self.store.as_deref(), &plugin.id);
                     plugin.controls = kept.controls(&plugin.id);
+                    if let Some((_, _, messages)) = shape {
+                        crate::i18n::with_languages(|languages| {
+                            for control in &mut plugin.controls {
+                                control.localize(messages, languages);
+                            }
+                        });
+                    }
                     plugin.actions.clear();
                 }
             }
             let granted = self.granted_rows(&plugin.id);
             plugin.controls.extend(granted);
             plugin.controls.extend(crate::plugin_work::job_rows(&plugin.id));
-            let network = domains.get(&plugin.id).map_or(&[][..], Vec::as_slice);
+            let network = shape.map_or(&[][..], |(_, network, _)| network.as_slice());
             plugin.controls.extend(self.network_row(&plugin.id, network));
         }
     }
@@ -879,13 +903,14 @@ impl Plugins {
             return;
         }
         let code = self.store.as_deref().and_then(|s| crate::plugin_v2::read_code(s, &plugin.id, &plugin.version));
-        let Some(bytes) = code else {
+        let Some((bytes, messages)) = code else {
             self.hooks.failed(&plugin.id, Stop::Damaged);
             plugin.on = false;
-            plugin.problem = Some(Stop::Damaged.text().to_owned());
+            plugin.problem = Some(crate::plugin_run::stop_message(Stop::Damaged).to_owned());
             return;
         };
-        let shared = HostShared::new(plugin.id.clone(), plugin.version.clone(), self.store.clone(), self.me.clone());
+        let shared =
+            HostShared::new(plugin.id.clone(), plugin.version.clone(), self.store.clone(), self.me.clone(), messages);
         self.hooks.put_on_v2(Arc::clone(&shared));
         let (me, host) = (self.me.clone(), Arc::clone(&shared));
         let ended = Box::new(move |stop: Option<Stop>| {
@@ -897,7 +922,7 @@ impl Plugins {
             self.hooks.take_off_v2(&plugin.id);
             self.hooks.failed(&plugin.id, Stop::Damaged);
             plugin.on = false;
-            plugin.problem = Some(Stop::Damaged.text().to_owned());
+            plugin.problem = Some(crate::plugin_run::stop_message(Stop::Damaged).to_owned());
             return;
         }
         self.note_live();
@@ -928,7 +953,7 @@ impl Plugins {
     pub(crate) fn restricted_offer(&self, manifest: &crate::plugin_file::Manifest) -> Option<&'static str> {
         let list = self.listed();
         let own = list.shipped.apps_own(&manifest.id, Some(&manifest.shape.digest));
-        (self.is_restricted() && !own).then_some(RESTRICTED_OFFER)
+        (self.is_restricted() && !own).then(|| crate::tr(RESTRICTED_OFFER))
     }
 }
 
@@ -1094,7 +1119,7 @@ impl Plugins {
 
     /// What turning Restricted mode off asks first.
     pub fn full_access_warning(&self) -> String {
-        FULL_ACCESS_WARNING.to_owned()
+        crate::tr(FULL_ACCESS_WARNING).to_owned()
     }
 
     /// What to ask on this start, if the app last ended in the foreground with plugins running:
@@ -1106,7 +1131,15 @@ impl Plugins {
             let list = self.listed();
             ids.iter().filter_map(|id| list.files.iter().find(|p| p.id == *id).map(|p| p.name.clone())).collect()
         };
-        let message = craft_plugin_host::trust::safe_mode_question(&crate::plugin_v2::app(), &names);
+        let names_told = match names.split_last() {
+            None => crate::tr("some plugins").to_owned(),
+            Some((name, [])) => name.clone(),
+            Some((last, rest)) => crate::trf("{0} and {1}", &[("0", &rest.join(", ")), ("1", last)]),
+        };
+        let message = crate::trf(
+            "ProCraft closed unexpectedly while these plugins were on: {0}. Start with them turned off? You can turn each on again on the Plugins page.",
+            &[("0", &names_told)],
+        );
         Some(SafeModeOffer { ids, names, message })
     }
 

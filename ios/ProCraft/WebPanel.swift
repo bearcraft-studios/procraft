@@ -28,7 +28,7 @@ struct WebPanelView: View {
                     .foregroundStyle(Pc.panelTitle)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                Text(verbatim: "Done")
+                Text(verbatim: tr("Done"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.accent)
                     .lineLimit(1)

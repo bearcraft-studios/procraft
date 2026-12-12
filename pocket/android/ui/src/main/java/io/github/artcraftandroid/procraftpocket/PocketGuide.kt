@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -209,7 +211,7 @@ val GUIDE_UNITS = listOf(GuideUnit.MILLIMETERS to "MM", GuideUnit.CENTIMETERS to
 val GUIDE_KINDS = listOf(GuideType.GRID, GuideType.ISOMETRIC, GuideType.PERSPECTIVE, GuideType.SYMMETRY)
 
 /** The types of symmetry and their names. */
-val SYMMETRY_TYPES = listOf(SymmetryType.VERTICAL to "Vertical", SymmetryType.HORIZONTAL to "Horizontal", SymmetryType.QUADRANT to "Quadrant", SymmetryType.RADIAL to "Radial")
+val SYMMETRY_TYPES by localized { listOf(SymmetryType.VERTICAL to tr("Vertical"), SymmetryType.HORIZONTAL to tr("Horizontal"), SymmetryType.QUADRANT to tr("Quadrant"), SymmetryType.RADIAL to tr("Radial")) }
 
 /** What a guide editor's row is. */
 sealed class GuideRow {
@@ -233,7 +235,8 @@ fun guideRows(kind: GuideType): List<GuideRow> = when (kind) {
 fun guideRowsHeight(f: CardFrame): Dp = (f.height - GuideSize.RowsTop - GuideSize.RowsBottom).coerceAtLeast(0.dp)
 
 /** Symmetry's row: "Symmetry: Vertical". */
-fun symmetryText(t: SymmetryType): String = "Symmetry: " + (SYMMETRY_TYPES.firstOrNull { it.first == t }?.second ?: "Vertical")
+fun symmetryText(t: SymmetryType): String =
+    tr("Symmetry: {0}", SYMMETRY_TYPES.firstOrNull { it.first == t }?.second ?: tr("Vertical"))
 
 /** The colour bar's stops, as the engine's (dark through blue, green, orange, red, pink, white). */
 private val HUES = listOf(
@@ -296,12 +299,12 @@ fun BoxWithConstraintsScope.GuideEditor(vm: PocketViewModel) {
             val safeTop = androidx.compose.foundation.layout.WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
             val tall = if (vm.guideKeypad) maxHeight - footButtons() - CardSize.Bottom - safeTop - GuideKeypadSize.CardTop else CardSize.GuideHeight
             val f = cardFrame(maxWidth, maxHeight - footButtons(), tall)
-            ToolCard(k, f, { vm.guideTall = it }, { CardHeader("Drawing Guide", k, f) { vm.closeGuideEditor(it) } }) {
+            ToolCard(k, f, { vm.guideTall = it }, { CardHeader(tr("Drawing Guide"), k, f) { vm.closeGuideEditor(it) } }) {
                 GuideKinds(vm, g, k, f)
                 GuideRows(vm, g, k, f)
             }
         }
-        else -> CardBar("Drawing Guide", k, cardBarFrame(maxWidth, maxHeight - footButtons()), { vm.guideTall = it }) { vm.closeGuideEditor(it) }
+        else -> CardBar(tr("Drawing Guide"), k, cardBarFrame(maxWidth, maxHeight - footButtons()), { vm.guideTall = it }) { vm.closeGuideEditor(it) }
     }
     if (vm.guideKeypad) GuideKeypad(vm, g)
     GuideNodePopover(vm, g)
@@ -347,7 +350,7 @@ private fun BoxWithConstraintsScope.GuideNodePopover(vm: PocketViewModel, g: Gui
     val density = LocalDensity.current.density
     val at = guideNodeAt(g, n) ?: return
     val point = n.point
-    val items: List<Pair<String, () -> Unit>> = if (point != null) listOf("Delete" to { vm.deleteVanishingPoint(point) }, "Select" to { vm.guideNode = null }) else listOf("Reset" to { vm.resetGuidePlace() })
+    val items: List<Pair<String, () -> Unit>> = if (point != null) listOf(tr("Delete") to { vm.deleteVanishingPoint(point) }, tr("Select") to { vm.guideNode = null }) else listOf(tr("Reset") to { vm.resetGuidePlace() })
     val p = GuidePopSize
     val w = if (point != null) p.PointWidth else p.ResetWidth
     val hx = (at.x / density).dp
@@ -407,8 +410,8 @@ private fun BoxWithConstraintsScope.GuideKeypad(vm: PocketViewModel, g: GuideInf
             key(1 + i % 3, i / 3, s.Key, s.KeyHeight, digit, { vm.guideKey(GuideKey.Digit(d)) }) { Text("$d", color = ink, fontSize = 24.sp, maxLines = 1) }
         }
         key(1, 3, s.Zero, s.KeyHeight, digit, { vm.guideKey(GuideKey.Digit(0)) }) { Text("0", color = ink, fontSize = 24.sp, maxLines = 1) }
-        key(4, 0, s.Key, s.KeyHeight, grey, { vm.guideKey(GuideKey.Back) }) { Icon(PcIcons.HexBackspace, "Backspace", Modifier.size(26.dp), tint = ink) }
-        key(4, 1, s.Key, s.DoneHeight, grey, { vm.guideKey(GuideKey.Done) }) { Text("Done", color = ink, fontSize = 16.sp, maxLines = 1) }
+        key(4, 0, s.Key, s.KeyHeight, grey, { vm.guideKey(GuideKey.Back) }) { Icon(PcIcons.HexBackspace, tr("Backspace"), Modifier.size(26.dp), tint = ink) }
+        key(4, 1, s.Key, s.DoneHeight, grey, { vm.guideKey(GuideKey.Done) }) { Text(tr("Done"), color = ink, fontSize = 16.sp, maxLines = 1) }
     }
 }
 
@@ -441,9 +444,9 @@ private fun kindIcon(kind: GuideType): ImageVector = when (kind) {
 
 fun kindName(kind: GuideType): String = when (kind) {
     GuideType.GRID -> "2D"
-    GuideType.ISOMETRIC -> "Iso"
-    GuideType.PERSPECTIVE -> "Perspective"
-    GuideType.SYMMETRY -> "Symmetry"
+    GuideType.ISOMETRIC -> tr("Iso")
+    GuideType.PERSPECTIVE -> tr("Perspective")
+    GuideType.SYMMETRY -> tr("Symmetry")
 }
 
 /** The kind's rows in their card, scrolling when they don't fit. */
@@ -460,11 +463,11 @@ private fun GuideRows(vm: PocketViewModel, g: GuideInfo, k: CardColors, f: CardF
                 if (i > 0) Box(Modifier.padding(horizontal = GuideSize.LineInset).fillMaxWidth().height(GuideSize.Line).background(k.line))
                 when (row) {
                     GuideRow.Colour -> HueBar(g) { vm.changeGuide { s -> s.setGuideLook(g.opacity, g.thickness, g.size, it) } }
-                    GuideRow.Opacity -> GuideSlider("Opacity", g.opacity, percentText(g.opacity), k) { vm.changeGuide { s -> s.setGuideLook(it, g.thickness, g.size, g.hue) } }
-                    GuideRow.Thickness -> GuideSlider("Thickness", g.thickness, percentText(g.thickness), k) { vm.changeGuide { s -> s.setGuideLook(g.opacity, it, g.size, g.hue) } }
-                    GuideRow.GridSize -> GuideSlider("Grid size", g.sizeSlider, g.sizeLabel, k, pill = true, picked = vm.guideKeypad && vm.guideKeypadFresh, onPill = { vm.openGuideKeypad() }) { vm.changeGuide { s -> s.setGuideSizeSlider(it) } }
-                    GuideRow.Rotational -> GuideSwitch("Rotational Symmetry", g.rotational, k) { vm.changeGuide { s -> s.setGuideSymmetry(g.symmetry, it) } }
-                    GuideRow.Assisted -> GuideSwitch("Assisted Drawing", g.assisted, k) { vm.changeGuide { s -> s.setGuideAssisted(it) } }
+                    GuideRow.Opacity -> GuideSlider(tr("Opacity"), g.opacity, percentText(g.opacity), k) { vm.changeGuide { s -> s.setGuideLook(it, g.thickness, g.size, g.hue) } }
+                    GuideRow.Thickness -> GuideSlider(tr("Thickness"), g.thickness, percentText(g.thickness), k) { vm.changeGuide { s -> s.setGuideLook(g.opacity, it, g.size, g.hue) } }
+                    GuideRow.GridSize -> GuideSlider(tr("Grid size"), g.sizeSlider, g.sizeLabel, k, pill = true, picked = vm.guideKeypad && vm.guideKeypadFresh, onPill = { vm.openGuideKeypad() }) { vm.changeGuide { s -> s.setGuideSizeSlider(it) } }
+                    GuideRow.Rotational -> GuideSwitch(tr("Rotational Symmetry"), g.rotational, k) { vm.changeGuide { s -> s.setGuideSymmetry(g.symmetry, it) } }
+                    GuideRow.Assisted -> GuideSwitch(tr("Assisted Drawing"), g.assisted, k) { vm.changeGuide { s -> s.setGuideAssisted(it) } }
                     GuideRow.TypeOfSymmetry -> SymmetryTypeRow(g.symmetry, k) { vm.symmetryTypeOpen = true }
                 }
             }
@@ -572,9 +575,9 @@ private fun BoxScope.SymmetryTypeHeader(k: CardColors, onBack: () -> Unit) {
         Modifier.offset(x = GuideSize.BackX).size(CardSize.HeadButton).clip(CircleShape).background(k.headCancel).clickable(onClick = onBack),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(PcIcons.ChevronLeft, "Back", Modifier.size(22.dp), tint = k.cross)
+        Icon(PcIcons.ChevronLeft, tr("Back"), Modifier.size(22.dp), tint = k.cross)
     }
-    Text("Type of Symmetry", Modifier.align(Alignment.Center), color = k.ink, fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+    Text(tr("Type of Symmetry"), Modifier.align(Alignment.Center), color = k.ink, fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
 }
 
 /** Type of Symmetry: Vertical, Horizontal, Quadrant and Radial, the chosen one ticked. */

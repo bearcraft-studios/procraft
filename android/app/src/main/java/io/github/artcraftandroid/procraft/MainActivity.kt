@@ -101,6 +101,7 @@ class MainActivity : ComponentActivity() {
         }
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         super.onCreate(savedInstanceState)
+        updateLanguage(resources.configuration)
         // the log's file first, so that what follows is in it
         AppLog.start(this)
         // what Share and the exports left in the cache a day ago and more goes (#543)
@@ -125,6 +126,7 @@ class MainActivity : ComponentActivity() {
         vm.switchToPhone = phoneSwitcher
         // made here, not inside the flow's read-only snapshot, where its setup can't write state
         val model = vm
+        model.refreshBlendLabels()
         // laid out left to right in every language, as the original is: a right-to-left one
         // (Arabic, Hebrew) would otherwise mirror the bars
         setContent {
@@ -367,10 +369,10 @@ class MainActivity : ComponentActivity() {
             val items = group.rows.flatMap { row ->
                 row.combos.mapNotNull { c ->
                     val (code, modifiers) = systemShortcutKeys(c.key, c.command, c.shift, c.alt) ?: return@mapNotNull null
-                    android.view.KeyboardShortcutInfo(row.does, code, modifiers)
+                    android.view.KeyboardShortcutInfo(tr(row.does), code, modifiers)
                 }
             }
-            if (items.isNotEmpty()) data.add(android.view.KeyboardShortcutGroup(group.heading, items))
+            if (items.isNotEmpty()) data.add(android.view.KeyboardShortcutGroup(tr(group.heading), items))
         }
     }
 

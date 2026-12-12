@@ -3,6 +3,14 @@ pluginManagement {
     if (providers.gradleProperty("procraft.pocket").orNull == "true") {
         includeBuild("../pocket/android/build-logic")
     }
+    resolutionStrategy {
+        eachPlugin {
+            if (requested.id.id == "org.jetbrains.kotlin.plugin.compose") {
+                // The marker is a POM. Resolve its implementation without looking for a marker JAR.
+                requested.version?.let { useModule("org.jetbrains.kotlin:compose-compiler-gradle-plugin:$it") }
+            }
+        }
+    }
     repositories {
         google {
             content {

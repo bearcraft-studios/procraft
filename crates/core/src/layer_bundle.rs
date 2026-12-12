@@ -279,7 +279,7 @@ impl CanvasSession {
             })
             .collect();
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step("Imported Image");
+            canvas.name_next_step(crate::message!("Imported Image"));
             canvas.write_layer_parts_and_document(parts, before);
         }
         st.revision += 1;

@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -342,11 +343,11 @@ private fun EditMenu(vm: PocketViewModel, modifier: Modifier) {
                     Text(name, color = k.menuInk, fontSize = TextMenuSize.Font, maxLines = 1)
                 }
             }
-            MenuDisc(PcIcons.ChevronRight, "Forward", k, Modifier.padding(end = TextMenuSize.Pad)) { t.menuPage = 1 }
+            MenuDisc(PcIcons.ChevronRight, tr("Forward"), k, Modifier.padding(end = TextMenuSize.Pad)) { t.menuPage = 1 }
         } else {
-            MenuDisc(PcIcons.ChevronLeft, "Back", k, Modifier.padding(start = TextMenuSize.Pad)) { t.menuPage = 0 }
+            MenuDisc(PcIcons.ChevronLeft, tr("Back"), k, Modifier.padding(start = TextMenuSize.Pad)) { t.menuPage = 0 }
             Box(Modifier.width(110.dp).fillMaxHeight().clickable { t.selectAll() }, contentAlignment = Alignment.Center) {
-                Text("Select All", color = k.menuInk, fontSize = TextMenuSize.Font, maxLines = 1)
+                Text(tr("Select All"), color = k.menuInk, fontSize = TextMenuSize.Font, maxLines = 1)
             }
             Spacer(Modifier.width(TextMenuSize.Pad))
         }
@@ -407,17 +408,17 @@ fun BoxWithConstraintsScope.TextStyleSheet(vm: PocketViewModel) {
             Box(Modifier.padding(top = s.GrabberTop).size(PocketSize.GrabberWidth, 5.dp).clip(CircleShape).background(c.grabber))
         }
         val xs = textSheetButtons(frame.width)
-        SheetDisc(PcIcons.Cross, "Cancel", xs[0], s.CancelGlyph, k.button, k.glyph) { t.cancelStyle() }
-        SheetDisc(PcIcons.Keyboard, "Show Keyboard", xs[1], s.KeyboardGlyph, k.button, k.glyph) { t.showKeyboard() }
-        SheetDisc(PcIcons.TabImport, "Import", xs[2], s.ImportGlyph, k.button, k.glyph) {
+        SheetDisc(PcIcons.Cross, tr("Cancel"), xs[0], s.CancelGlyph, k.button, k.glyph) { t.cancelStyle() }
+        SheetDisc(PcIcons.Keyboard, tr("Show Keyboard"), xs[1], s.KeyboardGlyph, k.button, k.glyph) { t.showKeyboard() }
+        SheetDisc(PcIcons.TabImport, tr("Import"), xs[2], s.ImportGlyph, k.button, k.glyph) {
             importFont.launch(arrayOf("font/ttf", "font/otf", "font/sfnt", "font/collection", "application/font-sfnt", "application/x-font-ttf", "application/x-font-otf", "application/octet-stream"))
         }
-        SheetDisc(PcIcons.DoneTick, "Done", xs[3], s.DoneGlyph, if (c.light) TextDone else c.accent, Color.White) { t.end(true) }
+        SheetDisc(PcIcons.DoneTick, tr("Done"), xs[3], s.DoneGlyph, if (c.light) TextDone else c.accent, Color.White) { t.end(true) }
         // Typeface | Design | Attributes
         Row(
             Modifier.offset(s.Margin, s.SegmentTop).size(frame.width - s.Margin * 2, s.SegmentTall).clip(CircleShape).background(k.segmentTrack).padding(2.dp),
         ) {
-            listOf("Typeface", "Design", "Attributes").forEachIndexed { i, name ->
+            listOf(tr("Typeface"), tr("Design"), tr("Attributes")).forEachIndexed { i, name ->
                 Box(
                     Modifier.weight(1f).fillMaxHeight().clip(CircleShape).background(if (i == t.styleTab) c.accent else Color.Transparent).clickable { t.styleTab = i },
                     contentAlignment = Alignment.Center,
@@ -519,19 +520,19 @@ private fun DesignTab(t: PocketTextEdit, info: TextInfo, k: TextColors, accent: 
             .verticalScroll(rememberScrollState()),
     ) {
         Column(Modifier.padding(top = s.DesignFirstRow)) {
-            DesignRow("Size", r.sizePlace(size, dpi), pointsText(pt(size)), false, k, accent) { t.restyle(TextStyleChange.Size(r.sizeAt(it, dpi))) }
-            DesignRow("Kerning", r.bothPlace(kerning, r.SPACING_MOST), percentOne(kerning), true, k, accent) { t.restyle(TextStyleChange.Kerning(r.bothAt(it, r.SPACING_MOST))) }
-            DesignRow("Tracking", r.bothPlace(tracking, r.SPACING_MOST), percentOne(tracking), true, k, accent) { t.restyle(TextStyleChange.Tracking(r.bothAt(it, r.SPACING_MOST))) }
+            DesignRow(tr("Size"), r.sizePlace(size, dpi), pointsText(pt(size)), false, k, accent) { t.restyle(TextStyleChange.Size(r.sizeAt(it, dpi))) }
+            DesignRow(tr("Kerning"), r.bothPlace(kerning, r.SPACING_MOST), percentOne(kerning), true, k, accent) { t.restyle(TextStyleChange.Kerning(r.bothAt(it, r.SPACING_MOST))) }
+            DesignRow(tr("Tracking"), r.bothPlace(tracking, r.SPACING_MOST), percentOne(tracking), true, k, accent) { t.restyle(TextStyleChange.Tracking(r.bothAt(it, r.SPACING_MOST))) }
             // Leading and Baseline in pixels on their bars (the core keeps them in sizes)
             val offsetMost = r.offsetMost(dpi)
             val leadingPx = info.leading * info.size
-            DesignRow("Leading", r.bothPlace(leadingPx, offsetMost), wholePointsText(pt(leadingPx)), true, k, accent) { v ->
+            DesignRow(tr("Leading"), r.bothPlace(leadingPx, offsetMost), wholePointsText(pt(leadingPx)), true, k, accent) { v ->
                 t.change { it.copy(leading = r.offsetInSizes(r.bothAt(v, offsetMost), it.size)) }
             }
-            DesignRow("Baseline", r.bothPlace(baseline * size, offsetMost), wholePointsText(pt(baseline * size)), true, k, accent) {
+            DesignRow(tr("Baseline"), r.bothPlace(baseline * size, offsetMost), wholePointsText(pt(baseline * size)), true, k, accent) {
                 t.restyle(TextStyleChange.Baseline(r.offsetInSizes(r.bothAt(it, offsetMost), size)))
             }
-            DesignRow("Opacity", opacity.coerceIn(0f, 1f), percentOne(opacity), false, k, accent) { t.restyle(TextStyleChange.Opacity(it)) }
+            DesignRow(tr("Opacity"), opacity.coerceIn(0f, 1f), percentOne(opacity), false, k, accent) { t.restyle(TextStyleChange.Opacity(it)) }
         }
     }
 }
@@ -618,7 +619,7 @@ private fun AttributesTab(t: PocketTextEdit, info: TextInfo, sheetWidth: Dp, k: 
         TextAlignment.LEFT to PcIcons.AlignLeft, TextAlignment.CENTER to PcIcons.AlignCenter,
         TextAlignment.RIGHT to PcIcons.AlignRight, TextAlignment.JUSTIFY to PcIcons.AlignJustify,
     )
-    val names = listOf("Align Left", "Align Center", "Align Right", "Justify")
+    val names = listOf(tr("Align Left"), tr("Align Center"), tr("Align Right"), tr("Justify"))
     val toggle = textToggleWidth(sheetWidth)
     Box(Modifier.fillMaxWidth().height(s.AttrCardTall).clip(SmoothCornerShape(12.dp)).background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(k.cardTop, k.card)))) {
         Row(Modifier.offset(s.AttrInset, s.AlignTop).fillMaxWidth().padding(end = s.AttrInset * 2).height(s.AlignTall).clip(CircleShape).background(k.alignTrack).padding(2.dp)) {
@@ -630,15 +631,15 @@ private fun AttributesTab(t: PocketTextEdit, info: TextInfo, sheetWidth: Dp, k: 
             }
         }
         Row(Modifier.offset(s.AttrInset, s.ToggleTop), horizontalArrangement = Arrangement.spacedBy(s.ToggleGap)) {
-            AttrToggle(PcIcons.TextUnderline, "Underline", underline, toggle, s.UnderlineGlyph, k, accent) { t.restyle(TextStyleChange.Underline(!underline)) }
-            AttrToggle(PcIcons.TextOutline, "Text Outline", outline, toggle, s.OutlineGlyph, k, accent) { t.restyle(TextStyleChange.Outline(!outline)) }
-            AttrToggle(PcIcons.TextVertical, "Vertical", info.vertical, toggle, s.VerticalGlyph, k, accent) { t.change { it.copy(vertical = !it.vertical) } }
+            AttrToggle(PcIcons.TextUnderline, tr("Underline"), underline, toggle, s.UnderlineGlyph, k, accent) { t.restyle(TextStyleChange.Underline(!underline)) }
+            AttrToggle(PcIcons.TextOutline, tr("Text Outline"), outline, toggle, s.OutlineGlyph, k, accent) { t.restyle(TextStyleChange.Outline(!outline)) }
+            AttrToggle(PcIcons.TextVertical, tr("Vertical"), info.vertical, toggle, s.VerticalGlyph, k, accent) { t.change { it.copy(vertical = !it.vertical) } }
         }
         Row(
             Modifier.offset(y = s.UppercaseMiddle - 18.dp).fillMaxWidth().height(36.dp).padding(start = s.UppercaseX, end = s.UppercaseX),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("Uppercase", Modifier.weight(1f), color = k.ink, fontSize = 17.sp, maxLines = 1)
+            Text(tr("Uppercase"), Modifier.weight(1f), color = k.ink, fontSize = 17.sp, maxLines = 1)
             PocketSwitch(info.allCaps) { on -> t.change { it.copy(allCaps = on) } }
         }
     }

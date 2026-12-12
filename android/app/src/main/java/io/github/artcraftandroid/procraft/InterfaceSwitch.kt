@@ -16,7 +16,7 @@ object InterfaceSwitch {
     const val OPEN_ARTWORK = "io.github.artcraftandroid.procraft.OPEN_ARTWORK"
 
     /** Prefs' row: the interfaces it names, as the switch is called. */
-    val CHOICES = listOf("Pocket", "Full")
+    val CHOICES by localized { listOf("Pocket", tr("Full")) }
 
     /** The row's choice in the full interface: Full. */
     const val FULL_ROW = 1

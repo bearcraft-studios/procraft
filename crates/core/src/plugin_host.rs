@@ -248,6 +248,7 @@ struct Queue {
 pub(crate) struct HostShared {
     pub id: String,
     pub version: String,
+    pub(crate) messages: crate::i18n::PluginMessages,
     /// The plugin folder it is kept in.
     pub store: Option<PathBuf>,
     pub plugins: Weak<Plugins>,
@@ -281,7 +282,13 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl HostShared {
-    pub(crate) fn new(id: String, version: String, store: Option<PathBuf>, plugins: Weak<Plugins>) -> Arc<HostShared> {
+    pub(crate) fn new(
+        id: String,
+        version: String,
+        store: Option<PathBuf>,
+        plugins: Weak<Plugins>,
+        messages: crate::i18n::PluginMessages,
+    ) -> Arc<HostShared> {
         let kept = crate::plugin_api::Kept::read(store.as_deref(), &id);
         // what earlier runs' events handed it and it left (`export.done`'s files) goes
         if let Some(store) = &store {
@@ -292,6 +299,7 @@ impl HostShared {
             version,
             store,
             plugins,
+            messages,
             registry: Mutex::new(Registry::default()),
             events: AtomicU64::new(0),
             queue: Mutex::new(Queue::default()),
@@ -892,7 +900,7 @@ pub(crate) mod tests {
 
     /// What a plugin reaches, for calling the API with no app around it.
     pub(crate) fn state() -> HostState {
-        state_of(HostShared::new("jane.test".into(), "1.0.0".into(), None, Weak::new()))
+        state_of(HostShared::new("jane.test".into(), "1.0.0".into(), None, Weak::new(), Default::default()))
     }
 
     /// The state plugin `shared`'s calls are made in, without its thread.
@@ -937,7 +945,7 @@ pub(crate) mod tests {
 
     #[test]
     fn only_the_latest_of_a_coalescing_event_waits_and_the_queue_has_an_end() {
-        let shared = HostShared::new("jane.test".into(), "1.0.0".into(), None, Weak::new());
+        let shared = HostShared::new("jane.test".into(), "1.0.0".into(), None, Weak::new(), Default::default());
         shared.set_events(PluginEvent::ColourChange.bit() | PluginEvent::StrokeEnd.bit());
         shared.post_event(PluginEvent::ColourChange, &json!({ "rgb": 1 }));
         shared.post_event(PluginEvent::ColourChange, &json!({ "rgb": 2 }));
@@ -963,7 +971,7 @@ pub(crate) mod tests {
     /// with the message not yet done.
     #[test]
     fn a_plugin_is_never_idle_while_a_message_posted_to_it_is_still_to_be_done() {
-        let shared = HostShared::new("jane.test".into(), "1.0.0".into(), None, Weak::new());
+        let shared = HostShared::new("jane.test".into(), "1.0.0".into(), None, Weak::new(), Default::default());
         shared.started.store(true, Ordering::Release);
         let done = Arc::new(AtomicU64::new(0));
         let plugin = {
@@ -1010,7 +1018,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_timer_comes_when_it_is_due_and_again_if_it_repeats() {
-        let shared = HostShared::new("jane.test".into(), "1.0.0".into(), None, Weak::new());
+        let shared = HostShared::new("jane.test".into(), "1.0.0".into(), None, Weak::new(), Default::default());
         let once = shared.set_timer(Duration::from_millis(30), None);
         let every = shared.set_timer(Duration::from_millis(10), Some(Duration::from_millis(15)));
         let started = Instant::now();

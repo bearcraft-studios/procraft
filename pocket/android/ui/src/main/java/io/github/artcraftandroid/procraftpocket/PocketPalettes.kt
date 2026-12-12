@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.tr
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
@@ -99,7 +100,7 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
     private fun refresh() {
         palettes = store.list().map { p -> Palette(p.name, List(PALETTE_SLOTS) { i -> p.colors.getOrNull(i)?.toInt() }) }
         active = store.defaultPalette().toInt()
-        if (store.takeFailure() != null) say("Palettes", "couldn't be kept")
+        if (store.takeFailure() != null) say(tr("Palettes"), tr("couldn't be kept"))
     }
 
     /** Create new palette: an empty one named Untitled at the top of the list, made active. */
@@ -152,7 +153,7 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
                 store.importFile(bytes, fileName(app, uri))
             }.getOrNull() == true
         }
-        if (read) madeFirst() else say("Palette", "this file isn't one")
+        if (read) madeFirst() else say(tr("Palette"), tr("this file isn't one"))
     }
 
     /** New from photos: a palette of the picture's main colours. */
@@ -174,13 +175,13 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
                 }
             }.getOrNull() == true
         }
-        if (read) madeFirst() else say("Palette", "this picture can't be read")
+        if (read) madeFirst() else say(tr("Palette"), tr("this picture can't be read"))
     }
 
     /** Create palette from camera: a palette of the photo's main colours. */
     fun fromPhoto(bitmap: Bitmap) = scope.launch {
         val read = withContext(Dispatchers.IO) { runCatching { store.addFromArgb(paletteArgb(bitmap)) }.getOrNull() == true }
-        if (read) madeFirst() else say("Palette", "this photo has no colours")
+        if (read) madeFirst() else say(tr("Palette"), tr("this photo has no colours"))
     }
 
     /** Palette [i] as a swatches file, handed to the app the user picks. */
@@ -192,7 +193,7 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
                 File(freshShareFolder(context, "palette"), shareFileName(name, "swatches")).also { it.writeBytes(bytes) }
             }.getOrNull()
         }
-        if (file != null) shareFiles(context, listOf(file)) else say("Palette", "couldn't be shared")
+        if (file != null) shareFiles(context, listOf(file)) else say(tr("Palette"), tr("couldn't be shared"))
     }
 
     /** A palette just added (at the end) moves to the top, becomes active, and the list brings it into view. */
@@ -208,10 +209,10 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
 const val NEW_PALETTE_PLACE = 0
 
 /** What a new palette is called. */
-const val NEW_PALETTE_NAME = "Untitled"
+val NEW_PALETTE_NAME get() = tr("Untitled")
 
 /** A file name for [name] (letters, digits, spaces, _ and - kept) with [extension]. */
-fun shareFileName(name: String, extension: String): String = name.filter { it.isLetterOrDigit() || it in " _-" }.trim().ifEmpty { "Untitled" } + "." + extension
+fun shareFileName(name: String, extension: String): String = name.filter { it.isLetterOrDigit() || it in " _-" }.trim().ifEmpty { tr("Untitled") } + "." + extension
 
 private fun fileName(context: Context, uri: Uri): String? = runCatching {
     context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
@@ -379,28 +380,28 @@ fun PalettesPage(vm: PocketViewModel, modifier: Modifier) {
     val top = -s.Grabber
     Box(modifier.fillMaxWidth()) {
         Text(
-            "Palettes", Modifier.offset(PocketSize.SheetTitleX - PocketSize.SheetInset, top + s.TitleTop), color = c.title,
+            tr("Palettes"), Modifier.offset(PocketSize.SheetTitleX - PocketSize.SheetInset, top + s.TitleTop), color = c.title,
             fontSize = PocketSize.SheetTitleSize.value.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1,
         )
         val addAt = remember { AnchorBox() }
         // the buttons keep to the right edge on a wider phone
         val extra = LocalWidthExtra.current
         Box(Modifier.offset(stretched(s.CameraX, extra), top + s.ButtonsTop)) {
-            RoundButton(PcIcons.MenuCamera, "Create palette from camera", size = s.Button, fill = c.glass) { runCatching { camera.launch(null) } }
+            RoundButton(PcIcons.MenuCamera, tr("Create palette from camera"), size = s.Button, fill = c.glass) { runCatching { camera.launch(null) } }
         }
         Box(Modifier.offset(stretched(s.AddX, extra), top + s.ButtonsTop).anchored(addAt, density)) {
-            RoundButton(PcIcons.Add, "Add palette", size = s.Button, fill = c.glass) {
+            RoundButton(PcIcons.Add, tr("Add palette"), size = s.Button, fill = c.glass) {
                 val at = addAt.at ?: return@RoundButton
                 vm.menu = glassMenu(
                     listOf(
                         listOf(
-                            MenuItem("Create new palette", PcIcons.ModePalettes) { store.createNew() },
-                            MenuItem("New from file", PcIcons.MenuFolder) { runCatching { file.launch(arrayOf("*/*")) } },
-                            MenuItem("New from photos", PcIcons.MenuPhoto) {
+                            MenuItem(tr("Create new palette"), PcIcons.ModePalettes) { store.createNew() },
+                            MenuItem(tr("New from file"), PcIcons.MenuFolder) { runCatching { file.launch(arrayOf("*/*")) } },
+                            MenuItem(tr("New from photos"), PcIcons.MenuPhoto) {
                                 runCatching { photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
                             },
                         ),
-                        listOf(MenuItem("Restore example palettes", PcIcons.MenuRestore) { store.restoreExamples() }),
+                        listOf(MenuItem(tr("Restore example palettes"), PcIcons.MenuRestore) { store.restoreExamples() }),
                     ),
                     at, screenHeight,
                 )
@@ -422,7 +423,7 @@ private fun PaletteModes(cards: Boolean, modifier: Modifier, k: PaletteColors, o
     val c = LocalPocketColors.current
     val s = PaletteSize
     Row(modifier.size(stretched(s.ModesWidth, LocalWidthExtra.current), s.ModesHeight).clip(CircleShape).background(k.modes).padding(s.ModesInset)) {
-        for ((i, pair) in listOf("Compact" to PcIcons.CardCompact, "Cards" to PcIcons.CardStack).withIndex()) {
+        for ((i, pair) in listOf(tr("Compact") to PcIcons.CardCompact, tr("Cards") to PcIcons.CardStack).withIndex()) {
             val on = (i == 1) == cards
             Row(
                 Modifier.weight(1f).fillMaxSize().clip(CircleShape).background(if (on) c.accent else Color.Transparent).clickable { onChoose(i == 1) },
@@ -525,12 +526,12 @@ private fun PaletteNameField(old: String, k: PaletteColors, modifier: Modifier, 
 private fun paletteMenu(vm: PocketViewModel, context: Context, i: Int, active: Boolean): List<List<MenuItem>> {
     val store = vm.palettes
     val first = buildList {
-        if (!active) add(MenuItem("Set as active", PcIcons.MenuCheckCircle) { store.makeActive(i) })
-        add(MenuItem("Duplicate", PcIcons.MenuDuplicate) { store.duplicate(i) })
-        add(MenuItem("Share", PcIcons.MenuShare) { store.share(context, i) })
+        if (!active) add(MenuItem(tr("Set as active"), PcIcons.MenuCheckCircle) { store.makeActive(i) })
+        add(MenuItem(tr("Duplicate"), PcIcons.MenuDuplicate) { store.duplicate(i) })
+        add(MenuItem(tr("Share"), PcIcons.MenuShare) { store.share(context, i) })
     }
-    val delete = MenuItem("Delete", PcIcons.MenuTrash, danger = true) {
-        vm.alert = deleteAlert("Delete Palette", "Do you want to delete this palette? You can't undo this.") { store.delete(i) }
+    val delete = MenuItem(tr("Delete"), PcIcons.MenuTrash, danger = true) {
+        vm.alert = deleteAlert(tr("Delete Palette"), tr("Do you want to delete this palette? You can't undo this.")) { store.delete(i) }
     }
     return listOf(first, listOf(delete))
 }
@@ -564,7 +565,7 @@ private fun CompactGrid(vm: PocketViewModel, i: Int, p: Palette, k: PaletteColor
                     val (x, y) = paletteCell(slot, extra)
                     val cell = Anchor(grid.left + x - s.GridX, grid.top + y - s.GridTop, grid.left + x - s.GridX + paletteCellWidth(extra), grid.top + y - s.GridTop + s.Cell)
                     val (mx, my) = swatchMenuOrigin(cell, screenWidth)
-                    vm.menu = MenuShown(listOf(listOf(MenuItem("Clear swatch", PcIcons.MenuTrash, danger = true) { vm.palettes.setSwatch(i, slot, null) })), mx, my)
+                    vm.menu = MenuShown(listOf(listOf(MenuItem(tr("Clear swatch"), PcIcons.MenuTrash, danger = true) { vm.palettes.setSwatch(i, slot, null) })), mx, my)
                 },
             )
         },
@@ -616,7 +617,7 @@ private fun CardsGrid(vm: PocketViewModel, i: Int, p: Palette, k: PaletteColors,
                         onLongPress = {
                             val a = at.at ?: return@detectTapGestures
                             val (mx, my) = swatchMenuOrigin(a, screenWidth)
-                            vm.menu = MenuShown(listOf(listOf(MenuItem("Clear swatch", PcIcons.MenuTrash, danger = true) { vm.palettes.setSwatch(i, slot, null) })), mx, my)
+                            vm.menu = MenuShown(listOf(listOf(MenuItem(tr("Clear swatch"), PcIcons.MenuTrash, danger = true) { vm.palettes.setSwatch(i, slot, null) })), mx, my)
                         },
                     )
                 },

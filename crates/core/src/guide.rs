@@ -346,7 +346,11 @@ impl State {
             let before = self.doc.clone();
             self.doc.set_assisted(owner, on);
             if let Some(canvas) = self.canvas.as_mut() {
-                canvas.name_next_step(if on { "Drawing Assist on" } else { "Drawing Assist off" });
+                canvas.name_next_step(if on {
+                    crate::message!("Drawing Assist on")
+                } else {
+                    crate::message!("Drawing Assist off")
+                });
                 canvas.record_document(before);
             }
         }
@@ -474,7 +478,8 @@ impl CanvasSession {
     pub fn toggle_layer_assist(&self) -> String {
         let on = !self.shared.lock().guide_info().assisted;
         let now = self.set_guide_assisted(on).assisted;
-        if now { "Drawing Assist on" } else { "Drawing Assist off" }.to_owned()
+        crate::tr(if now { crate::message!("Drawing Assist on") } else { crate::message!("Drawing Assist off") })
+            .to_owned()
     }
 
     /// The guide's centre dragged to window point (`x`, `y`).

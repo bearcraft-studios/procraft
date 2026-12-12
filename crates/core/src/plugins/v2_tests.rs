@@ -219,8 +219,7 @@ fn a_plugin_the_app_comes_with_kept_from_an_earlier_build_s_file_of_its_version_
     let mut manifest: Value = serde_json::from_slice(package.manifest_text()).unwrap();
     let said = manifest["description"].as_str().unwrap().to_owned();
     manifest["description"] = json!(format!("{said} An earlier build."));
-    let code = package.file(crate::plugin_run::MODULE).unwrap();
-    let earlier = crate::plugin_file::tests::pack(&manifest, &[(crate::plugin_run::MODULE, code)]);
+    let earlier = package.repack_v1(&manifest);
     assert_eq!(crate::plugin_file::read_package(&earlier).unwrap().manifest.version, package.manifest.version);
     let shipped_then: Vec<(&str, &[u8])> =
         crate::bundled::BUNDLED.iter().map(|(n, b)| (*n, if *n == name { earlier.as_slice() } else { *b })).collect();
@@ -675,6 +674,14 @@ fn hello_panel() -> Vec<u8> {
 
 const EXAMPLE: &str = "example.hello-panel";
 
+fn plugin_canvas(side: u32, window: u32) -> (Arc<crate::CanvasSession>, bool) {
+    if let Some(session) = crate::tests::session(side, window) {
+        return (session, true);
+    }
+    assert!(std::env::var_os("PROCRAFT_TEST_PLUGIN_UNDO").is_none(), "plugin undo needs a GPU canvas");
+    (crate::CanvasSession::new(side, side), false)
+}
+
 #[test]
 fn the_example_plugin_runs_a_command_edits_pixels_shows_a_panel_and_is_told_events() {
     let dir = store("example");
@@ -690,11 +697,7 @@ fn the_example_plugin_runs_a_command_edits_pixels_shows_a_panel_and_is_told_even
     let layers_row = plugins.actions_in(PluginPlace::Layers);
     assert_eq!(layers_row.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["example.hello-panel.hello"]);
     // the artwork opened: on a GPU if there is one, to read its pixels
-    let gpu = crate::tests::session(64, 128);
-    if std::env::var_os("PROCRAFT_TEST_PLUGIN_UNDO").is_some() {
-        assert!(gpu.is_some(), "plugin undo needs a GPU canvas");
-    }
-    let session = gpu.clone().unwrap_or_else(|| crate::CanvasSession::new(64, 64));
+    let (session, on_gpu) = plugin_canvas(64, 128);
     session.set_color(1.0, 0.0, 0.0);
     session.use_plugins(Arc::clone(&plugins));
     until("it was told the artwork opened", || kept(&dir, EXAMPLE).storage.get("opened") == Some(&json!(1)));
@@ -716,7 +719,7 @@ fn the_example_plugin_runs_a_command_edits_pixels_shows_a_panel_and_is_told_even
     );
     let painted = kept(&dir, EXAMPLE).storage.get("painted").cloned();
     assert_eq!(kept(&dir, EXAMPLE).storage.get("hello_layer"), Some(&json!(hello.id)));
-    if gpu.is_some() {
+    if on_gpu {
         assert_eq!(painted, Some(json!(true)));
         assert_eq!(crate::tests::pixel(&session, 0, 0), [255, 0, 0, 255], "its frame, in the paint colour");
         assert_ne!(crate::tests::pixel(&session, 32, 32), [255, 0, 0, 255], "inside it, as it was");
@@ -955,7 +958,7 @@ fn a_plugin_wraps_or_replaces_the_app_s_commands_and_one_that_fails_never_takes_
 fn a_plugin_calls_the_app_s_own_methods_by_name() {
     let dir = store("app-api");
     let plugins = Plugins::with_store(dir.clone());
-    let session = crate::tests::session(64, 64).unwrap_or_else(|| crate::CanvasSession::new(64, 64));
+    let (session, on_gpu) = plugin_canvas(64, 64);
     session.use_plugins(Arc::clone(&plugins));
     let id = session.layers().first().map(|l| l.id).unwrap();
     let code = calling(
@@ -971,8 +974,10 @@ fn a_plugin_calls_the_app_s_own_methods_by_name() {
     until("it renamed the layer", || named().as_deref() == Some("Sky"));
     assert!(session.grey_view());
     until("its start was done", || session.shared.lock().plugin_stepping == 0);
-    session.undo();
-    assert_ne!(named().as_deref(), Some("Sky"), "one undo takes its change back");
+    if on_gpu {
+        session.undo();
+        assert_ne!(named().as_deref(), Some("Sky"), "one undo takes its change back");
+    }
     assert!(plugins.set_on(HELLO.into(), false));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -985,10 +990,10 @@ fn a_plugin_is_told_strokes_starting_layers_chosen_and_deleted_the_selection_the
     use crate::plugin_host::{HostShared, PluginEvent as Event};
     let dir = store("events-more");
     let plugins = Plugins::with_store(dir.clone());
-    let gpu = crate::tests::session(64, 64);
-    let session = gpu.clone().unwrap_or_else(|| crate::CanvasSession::new(64, 64));
+    let (session, on_gpu) = plugin_canvas(64, 64);
     session.use_plugins(Arc::clone(&plugins));
-    let shared = HostShared::new("jane.events".into(), "1.0.0".into(), None, Arc::downgrade(&plugins));
+    let shared =
+        HostShared::new("jane.events".into(), "1.0.0".into(), None, Arc::downgrade(&plugins), Default::default());
     let subscribed = [
         Event::StrokeStart,
         Event::LayerDelete,
@@ -1012,13 +1017,16 @@ fn a_plugin_is_told_strokes_starting_layers_chosen_and_deleted_the_selection_the
     assert_eq!(of("layer.delete").iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), [json!(added)]);
     assert!(of("layer.select").last().is_some_and(|m| m["id"] != json!(added)), "{waiting:?}");
     // undone, the delete brings it back; the add undone deletes it again
-    session.undo();
-    session.undo();
+    if on_gpu {
+        session.undo();
+        assert!(session.layers().iter().any(|l| l.id == added));
+        session.undo();
+        assert_eq!(told("layer.delete").iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), [json!(added)]);
+    }
     assert!(session.layers().iter().all(|l| l.id != added));
-    assert_eq!(told("layer.delete").iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), [json!(added)]);
     assert!(session.layers().iter().any(|l| l.id == first));
     // the selection (kept by an undo step on the GPU), and the same again: told once
-    if gpu.is_some() {
+    if on_gpu {
         use procraft_engine::{geom::Vec2, selection::Mask};
         let rect = || Mask::rect(64, 64, Vec2::new(4.0, 4.0), Vec2::new(20.0, 20.0));
         session.plugin_set_selection(Some(rect()));
@@ -1043,7 +1051,7 @@ fn a_plugin_is_told_strokes_starting_layers_chosen_and_deleted_the_selection_the
     session.stroke_end(vec![crate::tests::sample(12.0, 12.0, 0.016)]);
     assert_eq!(told("stroke.start").iter().map(|m| m["tool"].clone()).collect::<Vec<_>>(), [json!("paint")]);
     // the view turned, where there is one (on a GPU): told it, at most the latest waiting
-    if gpu.is_some() && session.turn_view_to(1.0) {
+    if on_gpu && session.turn_view_to(1.0) {
         for _ in 0..30 {
             let _ = crate::tests::frame_of(&session, 64);
         }
@@ -1082,7 +1090,13 @@ fn a_drawn_panel_is_asked_for_its_picture_shows_the_last_good_one_and_tells_touc
     let plugins = Plugins::with_store(dir.clone());
     assert!(plugins.set_restricted(false));
     assert_eq!(plugins.install(package_with_knob(&manifest(HELLO, "Hello"), &quiet())), None);
-    let shared = HostShared::new(HELLO.into(), "1.0.0".into(), Some(PathBuf::from(&dir)), Arc::downgrade(&plugins));
+    let shared = HostShared::new(
+        HELLO.into(),
+        "1.0.0".into(),
+        Some(PathBuf::from(&dir)),
+        Arc::downgrade(&plugins),
+        Default::default(),
+    );
     plugins.hooks.put_on_v2(Arc::clone(&shared));
     let mut state = crate::plugin_host::tests::state_of(Arc::clone(&shared));
     let draw = |panel: &str, w: f32, h: f32| json!({ "type": "draw", "panel": panel, "width": w, "height": h });
@@ -1258,7 +1272,13 @@ fn a_web_panel_serves_only_its_own_assets_holds_posts_until_its_page_loads_and_t
     let mut named = manifest(HELLO, "Hello");
     named["network"] = json!(["api.example.com"]);
     assert_eq!(plugins.install(package_with_page(&named, &quiet())), None);
-    let shared = HostShared::new(HELLO.into(), "1.0.0".into(), Some(PathBuf::from(&dir)), Arc::downgrade(&plugins));
+    let shared = HostShared::new(
+        HELLO.into(),
+        "1.0.0".into(),
+        Some(PathBuf::from(&dir)),
+        Arc::downgrade(&plugins),
+        Default::default(),
+    );
     plugins.hooks.put_on_v2(Arc::clone(&shared));
     let mut state = crate::plugin_host::tests::state_of(Arc::clone(&shared));
     let origin = "https://jane.hello.plugin.invalid";

@@ -35,8 +35,8 @@ struct BlockedLayer {
 /// happens on yes.
 struct Question {
     let title: String
-    var message = "It can't be brought back."
-    var action = "Delete"
+    var message = tr("It can't be brought back.")
+    var action = tr("Delete")
     var icon: PcIcon? = PcIcons.trash
     let perform: () -> Void
 }
@@ -366,7 +366,7 @@ final class CanvasModel {
     /// The library couldn't be kept and that was told: not again until it is kept once more.
     @ObservationIgnored private var libraryFailing = false
     /// Writes of the library, one at a time: each takes the library as it is when it runs.
-    private static let libraryWrites = DispatchQueue(label: "ProCraft.brushLibrary", qos: .utility)
+    private static let libraryWrites = DispatchQueue(label: tr("ProCraft.brushLibrary"), qos: .utility)
     /// The brush studio.
     @ObservationIgnored private(set) lazy var studio = StudioModel(model: self)
     @ObservationIgnored private(set) lazy var drop = ColorDrop(model: self)
@@ -523,13 +523,12 @@ final class CanvasModel {
         if panel == .brushes {
             panel = .none
         }
-        let doing: String
-        switch target {
-        case .paint: doing = "Painting"
-        case .smudge: doing = "Smudging"
-        case .erase: doing = "Erasing"
+        let said = switch target {
+        case .paint: tr("Painting with the current brush")
+        case .smudge: tr("Smudging with the current brush")
+        case .erase: tr("Erasing with the current brush")
         }
-        showDone("\(doing) with the current brush")
+        showDone(said)
     }
 
     func select(_ next: ToolKind) {
@@ -640,7 +639,7 @@ final class CanvasModel {
             libraryFailing = false
         } else if !libraryFailing {
             libraryFailing = true
-            showNotice("The brush library couldn't be kept.", warning: true)
+            showNotice(tr("The brush library couldn't be kept."), warning: true)
         }
     }
 
@@ -848,7 +847,7 @@ final class CanvasModel {
 
     /// The library in use's name, and its place among them.
     var libraryName: String {
-        brushLibraries.first { $0.current }?.name ?? "Brush library"
+        brushLibraries.first { $0.current }?.name ?? tr("Brush library")
     }
 
     var libraryPlace: Int {
@@ -907,32 +906,32 @@ final class CanvasModel {
     func openLibrary(_ i: Int) {
         showingLibraries = false
         guard brushLibraries.indices.contains(i), !brushLibraries[i].current else { return }
-        libraryWork(changed: true, failure: "This library can't be opened.") { $0.openBrushLibrary(index: UInt32(i)) }
+        libraryWork(changed: true, failure: tr("This library can't be opened.")) { $0.openBrushLibrary(index: UInt32(i)) }
     }
 
     func renameLibrary(_ i: Int, name: String) {
         renamingLibrary = nil
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, brushLibraries.indices.contains(i), brushLibraries[i].name != trimmed else { return }
-        libraryWork(changed: false, failure: "The library couldn't be renamed.") { $0.renameBrushLibrary(index: UInt32(i), name: name) }
+        libraryWork(changed: false, failure: tr("The library couldn't be renamed.")) { $0.renameBrushLibrary(index: UInt32(i), name: name) }
     }
 
     func newLibrary() {
-        libraryWork(changed: false, failure: "A new library couldn't be made.") { $0.newBrushLibrary() != nil }
+        libraryWork(changed: false, failure: tr("A new library couldn't be made.")) { $0.newBrushLibrary() != nil }
     }
 
     func duplicateLibrary(_ i: Int) {
-        libraryWork(changed: false, failure: "The library couldn't be copied.") { $0.duplicateBrushLibrary(index: UInt32(i)) != nil }
+        libraryWork(changed: false, failure: tr("The library couldn't be copied.")) { $0.duplicateBrushLibrary(index: UInt32(i)) != nil }
     }
 
     func deleteLibrary(_ i: Int) {
         let current = brushLibraries.indices.contains(i) && brushLibraries[i].current
-        libraryWork(changed: current, failure: "The library couldn't be deleted.") { $0.deleteBrushLibrary(index: UInt32(i)) }
+        libraryWork(changed: current, failure: tr("The library couldn't be deleted.")) { $0.deleteBrushLibrary(index: UInt32(i)) }
     }
 
     /// The library as it ships, back beside the others.
     func restoreLibraries() {
-        libraryWork(changed: false, failure: "The library couldn't be put back.") { $0.restoreStockBrushLibrary() != nil }
+        libraryWork(changed: false, failure: tr("The library couldn't be put back.")) { $0.restoreStockBrushLibrary() != nil }
     }
 
     /// The library in use written to a library file and handed to the share sheet; told if it
@@ -950,7 +949,7 @@ final class CanvasModel {
                 if let made {
                     Sharing.share([made])
                 } else {
-                    self?.showNotice("This library couldn't be shared.", warning: true)
+                    self?.showNotice(tr("This library couldn't be shared."), warning: true)
                 }
             }
         }
@@ -1019,7 +1018,7 @@ final class CanvasModel {
                 if let made {
                     Sharing.share([made])
                 } else {
-                    self?.showNotice("The brush couldn't be exported.", warning: true)
+                    self?.showNotice(tr("The brush couldn't be exported."), warning: true)
                 }
             }
         }
@@ -1091,13 +1090,13 @@ final class CanvasModel {
                     self.importShown = nil
                 }
                 if case let .failure(error) = copied {
-                    ImportProblem.tell("\(name): this file couldn't be read.", reason: ImportProblem.reason(error))
+                    ImportProblem.tell(tr("{0}: this file couldn't be read.", name), reason: ImportProblem.reason(error))
                 } else if let read {
                     self.brushesRead.append(read)
                     self.addBrushesRead()
                     self.tellEngine(reading)
                 } else {
-                    self.showNotice(reading.notice() ?? "This file has no brushes in it.", warning: true)
+                    self.showNotice(reading.notice() ?? tr("This file has no brushes in it."), warning: true)
                 }
             }
         }
@@ -1162,7 +1161,7 @@ final class CanvasModel {
         for read in brushesRead {
             // a library of its own is brought into use off the main thread (its files written)
             if read.isLibrary() {
-                libraryWork(changed: true, failure: "This library couldn't be added.") { $0.addBrushesRead(read: read, shown: 0) != nil }
+                libraryWork(changed: true, failure: tr("This library couldn't be added.")) { $0.addBrushesRead(read: read, shown: 0) != nil }
                 continue
             }
             joined = true
@@ -1173,7 +1172,7 @@ final class CanvasModel {
         brushesRead = []
         libraryChanged()
         if joined {
-            showDone("Brushes added to the library.")
+            showDone(tr("Brushes added to the library."))
         }
     }
 
@@ -1541,7 +1540,7 @@ final class CanvasModel {
         guard session.reloadSelection() else { return }
         feedback()
         selection.reloaded()
-        showDone("Selection reloaded")
+        showDone(tr("Selection reloaded"))
     }
 
     /// Window pixels to canvas pixels through the view, or none when it cannot be inverted.
@@ -1650,7 +1649,7 @@ final class CanvasModel {
         let painted = adjustShown?.pencil == true
         _ = session.adjustmentEnd(commit: commit)
         if commit {
-            showDone("Adjustment applied")
+            showDone(tr("Adjustment applied"))
         }
         readAdjust()
         adjustment = nil
@@ -1664,7 +1663,7 @@ final class CanvasModel {
     func applyAdjustment() {
         guard adjustment != nil else { return }
         session.adjustmentApply()
-        showDone("Adjustment applied")
+        showDone(tr("Adjustment applied"))
         readAdjust()
         refresh()
     }
@@ -2030,7 +2029,7 @@ final class CanvasModel {
         closePanels()
         refresh()
         if cut != nil {
-            showDone("Layer cut")
+            showDone(tr("Layer cut"))
         }
         return cut
     }
@@ -2044,7 +2043,7 @@ final class CanvasModel {
         let copied = session.copyLayer()
         closePanels()
         if copied != nil {
-            showDone("Layer copied")
+            showDone(tr("Layer copied"))
         }
         return copied
     }
@@ -2076,7 +2075,7 @@ final class CanvasModel {
             DispatchQueue.main.async {
                 guard let self, let copied else { return }
                 self.keepCopy(copied)
-                self.showDone("Canvas copied")
+                self.showDone(tr("Canvas copied"))
             }
         }
     }
@@ -2099,7 +2098,7 @@ final class CanvasModel {
     private func pasteSystemPicture(isPrivate: Bool) {
         closePanels()
         guard let bytes = systemPictureBytes() else {
-            showNotice("This picture can't be opened.", warning: true)
+            showNotice(tr("This picture can't be opened."), warning: true)
             return
         }
         // a mask that takes what is pasted has no use for a copy of the picture (on a model it is
@@ -2219,12 +2218,12 @@ final class CanvasModel {
     /// Says the canvas holds no more layers, and how many it holds.
     func noRoomSaid() -> String {
         let info = session.info()
-        return "This canvas holds at most \(layersFor(width: max(info.width, 1), height: max(info.height, 1))) layers."
+        return tr("This canvas holds at most {0} layers.", layersFor(width: max(info.width, 1), height: max(info.height, 1)))
     }
 
     func noRoomForLayers() {
         let info = session.info()
-        showNotice("This canvas holds at most \(layersFor(width: max(info.width, 1), height: max(info.height, 1))) layers.", warning: true)
+        showNotice(tr("This canvas holds at most {0} layers.", layersFor(width: max(info.width, 1), height: max(info.height, 1))), warning: true)
     }
 
     func selectLayer(_ id: UInt64) {
@@ -2386,7 +2385,7 @@ final class CanvasModel {
     func previousColor() {
         guard let before = Self.colourHistory.previous(current: colorRgb()) else { return }
         setRgb(before)
-        showDone("Previous colour")
+        showDone(tr("Previous colour"))
     }
 
     func clearHistory() {
@@ -2617,7 +2616,7 @@ final class CanvasModel {
         _ = session.selectLayer(id: l.id)
         session.clearLayer()
         refresh()
-        showDone("Layer cleared")
+        showDone(tr("Layer cleared"))
     }
 
     /// Layer Select held at window point (`x`, `y`): the layer drawn there becomes current; more
@@ -2630,7 +2629,7 @@ final class CanvasModel {
         }
         let ids = session.layersAt(x: x, y: y)
         guard let first = ids.first else {
-            showNotice("Nothing is drawn there.")
+            showNotice(tr("Nothing is drawn there."))
             return
         }
         selectLayer(first)
@@ -2815,31 +2814,12 @@ final class CanvasModel {
 
     // MARK: QuickShape
 
-    /// What a stroke snapped to, for the band under the top bar.
-    private func snappedTo(_ kind: QuickShapeKind) -> String {
-        let shape: String
-        switch kind {
-        case .line: shape = "a line"
-        case .polyline: shape = "a polyline"
-        case .arc: shape = "an arc"
-        case .ellipse: shape = "an ellipse"
-        case .circle: shape = "a circle"
-        case .triangle: shape = "a triangle"
-        case .equilateralTriangle: shape = "an equilateral triangle"
-        case .quadrilateral: shape = "a quadrilateral"
-        case .rectangle: shape = "a rectangle"
-        case .square: shape = "a square"
-        case .curve: shape = "a curve"
-        }
-        return "Snapped to \(shape)"
-    }
-
     /// The stroke held still snapped to a shape (the canvas's touches did it).
     func quickShapeSnapped() {
         guard let info = session.quickshapeInfo() else { return }
         quickShape = info
         quickShapeEditing = false
-        showDone(snappedTo(info.kind))
+        showDone(quickshapeSnappedNotice(kind: info.kind))
     }
 
     /// The snapped shape changed (dragged, or a finger down while it is held).
@@ -2859,7 +2839,7 @@ final class CanvasModel {
         guard let info = session.quickshapeLast() else { return }
         quickShape = info
         quickShapeEditing = false
-        showDone(snappedTo(info.kind))
+        showDone(quickshapeSnappedNotice(kind: info.kind))
         refreshFlags()
     }
 
