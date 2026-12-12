@@ -485,6 +485,11 @@ impl Package {
     pub(crate) fn manifest_text(&self) -> &[u8] {
         &self.text
     }
+
+    pub(crate) fn repack_v1(&self, manifest: &serde_json::Value) -> Vec<u8> {
+        let files: Vec<_> = self.files.iter().map(|(path, data)| (path.as_str(), data.as_slice())).collect();
+        tests::pack(manifest, &files)
+    }
 }
 
 /// A plugin the app came with and added to the store once, as if imported: `off`, it starts off
@@ -3465,9 +3470,8 @@ pub(crate) mod tests {
         };
         assert_eq!(package.manifest.layer_kinds, [kind]);
         assert_eq!(package.manifest.hooks, [Hook::Layers], "on the layers hook, not named");
-        let module = package.file(MODULE).unwrap().to_vec();
         let manifest: Value = serde_json::from_slice(package.manifest_text()).unwrap();
-        let of = |path: &str, value: Value| refusal(&a_coded_file(&with(manifest.clone(), path, value), &module));
+        let of = |path: &str, value: Value| refusal(&package.repack_v1(&with(manifest.clone(), path, value)));
         // an older interface has no kinds of layer; each key once, words to show, not too many
         assert_eq!(of("/compat/procraft/interface", json!(2)), Refusal::Described);
         let twice = json!([{ "key": "a", "label": "A" }, { "key": "a", "label": "B" }]);
@@ -3483,7 +3487,7 @@ pub(crate) mod tests {
         assert_eq!(of("/layer_kinds", badged(json!({ "dots": [0.5] }))), Refusal::Described);
         assert_eq!(of("/layer_kinds", badged(json!({}))), Refusal::Described);
         let plain = json!([{ "key": "a", "label": "A" }]);
-        let unbadged = read_package(&a_coded_file(&with(manifest.clone(), "/layer_kinds", plain), &module)).unwrap();
+        let unbadged = read_package(&package.repack_v1(&with(manifest.clone(), "/layer_kinds", plain))).unwrap();
         assert_eq!(unbadged.manifest.layer_kinds[0].badge, None);
         // the Layers panel's + shows a kind's badge beside it, or a plug when it draws none
         let listed = package.manifest.layer_kinds[0].clone();
@@ -3492,7 +3496,7 @@ pub(crate) mod tests {
         // exports with a key, words, a short plain extension and a media type
         let exported = |e: Value| json!([{ "key": "a", "label": "A", "exports": [e] }]);
         let good = json!({ "key": "svg", "label": "SVG", "extension": "svg", "mime": "image/svg+xml" });
-        assert!(read_package(&a_coded_file(&with(manifest.clone(), "/layer_kinds", exported(good)), &module)).is_ok());
+        assert!(read_package(&package.repack_v1(&with(manifest.clone(), "/layer_kinds", exported(good)))).is_ok());
         let dotted = json!({ "key": "svg", "label": "SVG", "extension": ".svg", "mime": "image/svg+xml" });
         assert_eq!(of("/layer_kinds", exported(dotted)), Refusal::Described);
         let bare = json!({ "key": "svg", "label": "SVG", "extension": "svg", "mime": "svg" });

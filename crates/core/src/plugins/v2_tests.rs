@@ -219,8 +219,7 @@ fn a_plugin_the_app_comes_with_kept_from_an_earlier_build_s_file_of_its_version_
     let mut manifest: Value = serde_json::from_slice(package.manifest_text()).unwrap();
     let said = manifest["description"].as_str().unwrap().to_owned();
     manifest["description"] = json!(format!("{said} An earlier build."));
-    let code = package.file(crate::plugin_run::MODULE).unwrap();
-    let earlier = crate::plugin_file::tests::pack(&manifest, &[(crate::plugin_run::MODULE, code)]);
+    let earlier = package.repack_v1(&manifest);
     assert_eq!(crate::plugin_file::read_package(&earlier).unwrap().manifest.version, package.manifest.version);
     let shipped_then: Vec<(&str, &[u8])> =
         crate::bundled::BUNDLED.iter().map(|(n, b)| (*n, if *n == name { earlier.as_slice() } else { *b })).collect();

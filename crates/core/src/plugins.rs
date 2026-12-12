@@ -4271,12 +4271,7 @@ mod tests {
         let package = plugin_file::read_package(bytes).unwrap();
         let mut manifest: Value = serde_json::from_slice(package.manifest_text()).unwrap();
         manifest["version"] = json!(version);
-        let listed = package.manifest.shape.filters.iter().map(|f| f.code.as_str());
-        let kept =
-            [plugin_file::FILTER_CODE, crate::plugin_run::MODULE, plugin_file::PICTURE_CODE, plugin_file::BRUSH_SET];
-        let inside = kept.into_iter().chain(listed);
-        let files: Vec<(&str, &[u8])> = inside.filter_map(|path| Some((path, package.file(path)?))).collect();
-        pack(&manifest, &files)
+        package.repack_v1(&manifest)
     }
 
     /// Every file the app comes with, as it comes.
@@ -5795,8 +5790,7 @@ mod tests {
         manifest["compat"]["procraft"]["interface"] = json!(16);
         manifest["hooks"].as_array_mut().unwrap().retain(|hook| hook != "view_smooth");
         manifest["controls"].as_array_mut().unwrap().retain(|control| control["key"] != "smooth_zoom");
-        let module = package.file(crate::plugin_run::MODULE).unwrap();
-        let before = pack(&manifest, &[(crate::plugin_run::MODULE, module)]);
+        let before = package.repack_v1(&manifest);
         let dir = store("bundled-smooth-newer");
         let mut first = all_bundled();
         first.retain(|(name, _)| *name != "view-tools");
