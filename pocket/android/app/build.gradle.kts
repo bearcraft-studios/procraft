@@ -17,6 +17,13 @@ val rustAbis: List<String> =
 val appVersion: String = requireNotNull(pocketProperty("pocket.version"))
 val appVersionCode: Int = AppVersion.code(appVersion, "pocket.version", pocketProperty("pocket.versionCode"), "pocket.versionCode", rustAbis)
 
+// The release key, the tablet app's, when the build is given one (the release workflow passes it
+// from the repository's secrets). Without one a release build is signed with the debug key: it
+// installs, but it can't update a published release; or, with -Pprocraft.unsigned=true, not signed
+// at all.
+val releaseKeystore: String? = providers.environmentVariable("PROCRAFT_KEYSTORE").orNull
+val unsignedRelease: Boolean = providers.gradleProperty("procraft.unsigned").orNull == "true"
+
 android {
     namespace = "io.github.artcraftandroid.procraftpocket.app"
     compileSdk = 37
@@ -30,6 +37,17 @@ android {
         ndk { abiFilters.addAll(rustAbis) }
     }
 
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = providers.environmentVariable("PROCRAFT_KEYSTORE_PASSWORD").orNull
+                keyAlias = providers.environmentVariable("PROCRAFT_KEY_ALIAS").orNull
+                keyPassword = providers.environmentVariable("PROCRAFT_KEY_PASSWORD").orNull
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
@@ -38,8 +56,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
-            // no release key yet: signed with the debug key, it installs but can't update a release
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (unsignedRelease) null else signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             vcsInfo { include = false }
         }
     }

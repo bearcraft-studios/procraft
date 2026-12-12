@@ -4,6 +4,11 @@
 #
 #   procraft-<version>-android-arm64.apk          64-bit ARM tablets, signed with the release key
 #   procraft-<version>-android-legacy-armeabi-v7a.apk   older 32-bit ARM tablets, signed likewise (named to list after arm64)
+#   procraft-pocket-<pocket version>-android-arm64.apk                ProCraft Pocket, the phone app
+#   procraft-pocket-<pocket version>-android-legacy-armeabi-v7a.apk   (pocket/), the same two, signed
+#                                                 likewise; at Pocket's own version
+#                                                 (pocket/android/version.properties), a nightly's
+#                                                 date and number added (0.0.1-alpha-nightly.20261211.1)
 #   procraft-<version>-windows-x64.msi            the desktop app's installer (packaging/windows)
 #   procraft-<version>-windows-x64-portable.zip   the desktop app to run from anywhere
 #   procraft-<version>-windows-arm64.msi          the same for Windows on ARM (Snapdragon PCs)
@@ -163,6 +168,15 @@ jobs:
           for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a; do
             ./gradlew --no-daemon :app:assembleRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION"
             cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist/procraft-$VERSION-android-${build#*:}.apk"
+          done
+          # ProCraft Pocket, the phone app (pocket/, only in builds given -Pprocraft.pocket=true, so
+          # the tablet's above have none of it): its own app ID and version, a nightly's date and
+          # number added as the tablet app's are, and the same key
+          pocket="$(sed -n 's/^pocket\.version=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
+          case "$VERSION" in *-nightly.*) pocket="$pocket-nightly.${VERSION##*-nightly.}" ;; esac
+          for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a; do
+            ./gradlew --no-daemon -Pprocraft.pocket=true :pocket-app:assembleRelease "-Pprocraft.abis=${build%:*}" "-Ppocket.version=$pocket"
+            cp ../pocket/android/app/build/outputs/apk/release/pocket-app-release.apk "$GITHUB_WORKSPACE/dist/procraft-pocket-$pocket-android-${build#*:}.apk"
           done
 
       - name: APK
