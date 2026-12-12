@@ -2102,7 +2102,7 @@ pub(crate) fn read_folder(folder: &Path, id: &str, version: &str) -> Option<Mani
         if let Some(stamps) = stamps {
             hold_up(folder, stamps, &manifest);
         }
-        return Some(manifest);
+        return Some(manifest.localized());
     }
     let text = read_capped(&folder.join(MANIFEST), MOST_MANIFEST)?;
     let mut manifest = read_manifest(&text).ok()?;

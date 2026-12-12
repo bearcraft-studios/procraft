@@ -230,7 +230,7 @@ pub(crate) fn read_folder(folder: &Path, id: &str, version: &str, found: &[Strin
         let data = read_capped(&folder.join(plugin_file::LOCALES_FILE), plugin_file::MOST_LOCALES)?;
         manifest.shape.messages = plugin_file::read_locales(&data).ok()?;
     }
-    Some(manifest.localized())
+    Some(manifest)
 }
 
 /// The module of the version 2 plugin `id` at `version` in `dir`, if all of it holds up as it did.
