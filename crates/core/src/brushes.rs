@@ -9,6 +9,7 @@ use procraft_engine::stroke::{InputSettings, LEAST_ROUNDNESS, MOST_ROUNDNESS, St
 use procraft_gpu::{Canvas, StrokeStyle, StrokeTool};
 
 use crate::layers::ThumbnailImage;
+use crate::work_scheduler::WorkKind;
 use crate::{CanvasSession, State, ToolKind};
 
 /// The brush cursor's fill while the pen hovers ([`CanvasSession::hover_fill`]): how big, a share
@@ -335,7 +336,10 @@ pub(crate) fn warm_pictures<'a>(brushes: impl IntoIterator<Item = &'a procraft_e
         return;
     }
     let thread = std::thread::Builder::new().name("procraft-brush-pictures".to_owned());
-    if let Err(e) = thread.spawn(move || draw_side_by_side(&waiting)) {
+    if let Err(e) = thread.spawn(move || {
+        let _work = crate::work_scheduler::global().enter(WorkKind::BrushPreparation);
+        draw_side_by_side(&waiting);
+    }) {
         log::warn!("drawing a brush's pictures ahead: {e}");
     }
 }
@@ -692,6 +696,7 @@ impl CanvasSession {
 
     /// Chooses the brush the current tool uses.
     pub fn select_brush(&self, set: u32, index: u32) -> bool {
+        let _work = crate::work_scheduler::global().enter(WorkKind::BrushPreparation);
         let mut st = self.shared.lock();
         let (set, index) = (set as usize, index as usize);
         if st.library.get(set).and_then(|s| s.brushes.get(index)).is_none() {
@@ -1081,6 +1086,7 @@ impl CanvasSession {
         // own, its shape and grain arrays made again with it (a library's card asks for a dozen
         // strokes at once); the canvas staying while it waits
         let _pending = PreviewPending::new(&self.shared);
+        let _work = crate::work_scheduler::global().enter(WorkKind::Preview);
         let _drawing = PREVIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // (drawn meanwhile, by an ask for it made before this one)
         if let Some(kept) = kept_stroke() {
@@ -1227,6 +1233,7 @@ impl CanvasSession {
         // one at a time: beside the stroke being drawn, a few drawn side by side held more of the
         // heap at once than a library's first set may (the GPU's drawing is what they hide behind)
         let warm = move || {
+            let _work = crate::work_scheduler::global().enter(WorkKind::BrushPreparation);
             for p in &pictures {
                 drop(p.shared());
             }

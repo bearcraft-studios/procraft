@@ -234,6 +234,7 @@ mod watch_notes;
 #[cfg(target_os = "android")]
 mod window;
 mod worst;
+mod work_scheduler;
 // the iPad app's window is its layer: taken and drawn into as Android's is
 #[cfg(target_os = "ios")]
 use layer as window;
@@ -4727,6 +4728,7 @@ impl CanvasSession {
     /// The tool chosen; the one it replaces is kept as the last used (a pen's "switch to the
     /// previous tool" goes back to it).
     pub fn set_tool(&self, tool: ToolKind) {
+        let _work = crate::work_scheduler::global().enter(crate::work_scheduler::WorkKind::BrushPreparation);
         let mut st = self.shared.lock();
         let changed = st.tool != tool;
         if changed {
