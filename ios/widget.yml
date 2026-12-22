@@ -44,7 +44,7 @@ targets:
       path: Generated/RecentWidget-Info.plist
       properties:
         CFBundleDisplayName: Recent artwork
-        CFBundleLocalizations: [en, ar, bn, de, es, fil, fr, hi, id, it, ja, ko, mr, ms, pa-Guru, pl, pt-BR, ru, sw, ta, te, th, tr, uk, ur, vi, zh-Hans, zh-Hant]
+        CFBundleLocalizations: [en, ar, bn, cs, de, es, fil, fr, hi, id, it, ja, ko, mr, ms, pa-Guru, pl, pt-BR, ru, sw, ta, te, th, tr, uk, ur, vi, zh-Hans, zh-Hant]
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:

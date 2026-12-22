@@ -135,6 +135,23 @@
       "Vector layers": "ভেক্টর স্তর",
       "Whole": "পুরো স্ট্রোক"
     },
+    "cs": {
+      " px": " px",
+      "Cut": "Vyříznutí",
+      "Eraser": "Guma",
+      "Fills close gaps": "Výplně uzavírají mezery",
+      "Layers whose strokes stay strokes: drawn with any brush, then moved, restyled, cut or hidden as strokes, and filled by dropping a colour in them.": "Vrstvy, v nichž tahy zůstávají tahy: nakreslíte je libovolným štětcem a pak je jako tahy přesouváte, měníte jejich styl, vyřezáváte nebo skrýváte a vyplňujete je přetažením barvy.",
+      "Mask": "Maska",
+      "Off": "Vypnuto",
+      "SVG (vector layers)": "SVG (vektorové vrstvy)",
+      "Selections take masks": "Výběr zahrnuje masky",
+      "Selections take touching strokes": "Výběr zahrnuje i dotčené tahy",
+      "Smudge nudges strokes": "Rozmazání posouvá tahy",
+      "Soft mask": "Měkká maska",
+      "Vector layer": "Vektorová vrstva",
+      "Vector layers": "Vektorové vrstvy",
+      "Whole": "Celý tah"
+    },
     "de": {
       " px": " px",
       "Cut": "Ausschneiden",

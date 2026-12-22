@@ -79,6 +79,42 @@ STRINGS
 "Tap Assistance - Initial Touch Location Support" = "ট্যাপ সহায়তা - প্রথম স্পর্শের অবস্থান ধরুন";
 STRINGS
 
+  mkdir -p "$OUT/App/cs.lproj" "$OUT/Settings.bundle/cs.lproj"
+  cat >"$OUT/App/cs.lproj/InfoPlist.strings" <<'STRINGS'
+"CFBundleDisplayName" = "ProCraft";
+"NSCameraUsageDescription" = "Z pořízené fotografie můžete vytvořit paletu jejích barev.";
+"ProCraft artwork" = "Dílo ProCraft";
+"ProCraft plugin" = "Zásuvný modul ProCraft";
+"Artwork, brushes and palettes" = "Díla, štětce a palety";
+"Pictures" = "Obrázky";
+"3D models" = "3D modely";
+"Layered artwork" = "Dílo s vrstvami";
+"Brushes" = "Štětce";
+"Palette" = "Paleta";
+STRINGS
+
+  cat >"$OUT/Settings.bundle/cs.lproj/Root.strings" <<'STRINGS'
+"Keep Paint Moved Off Canvas" = "Zachovat malbu přesunutou mimo plátno";
+"Accessibility" = "Přístupnost";
+"Canvas Orientation Memory" = "Pamatovat orientaci plátna";
+"Color Description Notifications" = "Oznámení s popisem barvy";
+"Disable Time-lapse" = "Vypnout časosběr";
+"Drag and Drop export" = "Export přetažením";
+"Feedback Sounds" = "Zvuková odezva";
+"Fit Canvas Inside Interface" = "Přizpůsobit plátno volné ploše rozhraní";
+"JPEG" = "JPEG";
+"Maximum Speed Distance" = "Dráha pro maximální rychlost";
+"PNG" = "PNG";
+"PSD" = "PSD";
+"Preferred file format" = "Upřednostňovaný formát souboru";
+"Preferred image format" = "Upřednostňovaný formát obrázku";
+"ProCraft" = "ProCraft";
+"Simplified Undos" = "Zjednodušené vracení zpět";
+"Single Touch Gestures Companion" = "Pomocník pro gesta jedním prstem";
+"TIFF" = "TIFF";
+"Tap Assistance - Initial Touch Location Support" = "Asistence klepnutí – podpora místa prvního dotyku";
+STRINGS
+
   mkdir -p "$OUT/App/de.lproj" "$OUT/Settings.bundle/de.lproj"
   cat >"$OUT/App/de.lproj/InfoPlist.strings" <<'STRINGS'
 "CFBundleDisplayName" = "ProCraft";
@@ -1007,6 +1043,16 @@ STRINGS
   cat >"$OUT/Widget/bn.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "সাম্প্রতিক শিল্পকর্ম";
 "Opens ProCraft at the artwork you worked on last." = "শেষ যে শিল্পকর্মে কাজ করেছিলেন, ProCraft সেটি খুলবে।";
+STRINGS
+
+  mkdir -p "$OUT/Widget/cs.lproj"
+  cat >"$OUT/Widget/cs.lproj/InfoPlist.strings" <<'STRINGS'
+"CFBundleDisplayName" = "Poslední dílo";
+STRINGS
+
+  cat >"$OUT/Widget/cs.lproj/Localizable.strings" <<'STRINGS'
+"Recent artwork" = "Poslední dílo";
+"Opens ProCraft at the artwork you worked on last." = "Otevře ProCraft u díla, na kterém jste pracovali naposledy.";
 STRINGS
 
   mkdir -p "$OUT/Widget/de.lproj"

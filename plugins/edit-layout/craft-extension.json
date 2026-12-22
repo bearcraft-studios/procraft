@@ -199,6 +199,28 @@
       "The Layers panel, the brush library and the colour panel float where you put them, snap to the edges and to each other, fold to a tab and can make room for the canvas.": "স্তর প্যানেল, ব্রাশ লাইব্রেরি ও রঙের প্যানেল যেখানে রাখবেন সেখানেই ভাসবে। কিনারায় ও একে অন্যের সঙ্গে মেলে এবং ক্যানভাসের জায়গা খালি করতে গুটিয়ে রাখা যায়।",
       "Tool Belt": "টুল বেল্ট"
     },
+    "cs": {
+      " pt": " pt",
+      "A bar or window against a side gets a button that slides it into that side, leaving a slim tab: tap the tab or pull it out to bring it back. Collapse All in Edit Layout and each window's menu.": "Lišta nebo okno u okraje dostane tlačítko, kterým se zasune za okraj, a zůstane po něm jen úzké ouško: klepnutím nebo vytažením ho vrátíte zpět. Příkaz Sbalit vše najdete v režimu Upravit rozvržení a v nabídce každého okna.",
+      "A belt at the bottom left where floating panels park: let one go on it to park it as a chip, tap a chip to put it back, or drag it off anywhere.": "Pás vlevo dole, kam se odkládají plovoucí panely: pusťte na něj panel a odloží se jako štítek, klepnutím na štítek ho vrátíte na místo, nebo ho odtud přetáhněte kamkoli.",
+      "A touch on the canvas with a panel open paints at once and leaves the panel open; the panel's own button closes it.": "Dotyk plátna při otevřeném panelu rovnou maluje a panel nechá otevřený; zavřete ho jeho vlastním tlačítkem.",
+      "All panels float": "Všechny panely plovoucí",
+      "Brush library can float": "Plovoucí knihovna štětců",
+      "Collapse to edge": "Sbalení k okraji",
+      "Docked panels make room": "Ukotvené panely uvolní místo",
+      "Edit Layout in the Canvas tab: drag the top bar's two halves and the side bar anywhere, a bar against a side standing upright; panels open from where their buttons went. Reset puts them back.": "Upravit rozvržení na kartě Plátno: obě poloviny horní lišty i boční lištu přetáhněte kamkoli, lišta u bočního okraje se postaví na výšku; panely se otevírají z nového místa svých tlačítek. Obnovit vrátí vše zpět.",
+      "Edit layout": "Upravit rozvržení",
+      "Every other panel tears off and floats too: Actions, Adjustments, each adjustment's controls and the Selection, Transform and Liquify bars, each window with Fold, Hide, Pin to Top and Reset Position.": "Odtrhnout a nechat plavat lze i všechny ostatní panely: Akce, Korekce, ovládání jednotlivých korekcí a lišty Výběr, Transformace a Zkapalnění. Každé okno má příkazy Sbalit, Skrýt, Připnout nahoru a Obnovit polohu.",
+      "Layers panel can float": "Plovoucí panel Vrstvy",
+      "Movable panels": "Přesouvatelné panely",
+      "Panels fold to a tab": "Panely lze sbalit do ouška",
+      "Panels stay open": "Panely zůstávají otevřené",
+      "Panels that float, snap to the edges and to each other, fold to a tab and make room for the canvas, and bars you move anywhere, kept for each way the screen turns.": "Panely, které plavou, přichytávají se k okrajům i k sobě navzájem, sbalují se do ouška a uvolňují místo plátnu, a lišty, které přesunete kamkoli. Rozvržení se pamatuje pro každou orientaci obrazovky.",
+      "Snap distance": "Vzdálenost přichycení",
+      "Snap to edges and panels": "Přichytávat k okrajům a panelům",
+      "The Layers panel, the brush library and the colour panel float where you put them, snap to the edges and to each other, fold to a tab and can make room for the canvas.": "Panel Vrstvy, knihovna štětců a panel barev plavou tam, kam je umístíte, přichytávají se k okrajům i k sobě navzájem, sbalují se do ouška a mohou uvolnit místo plátnu.",
+      "Tool Belt": "Pás nástrojů"
+    },
     "de": {
       " pt": " pt",
       "A bar or window against a side gets a button that slides it into that side, leaving a slim tab: tap the tab or pull it out to bring it back. Collapse All in Edit Layout and each window's menu.": "Am Rand angedockte Leisten und Fenster lassen sich bis auf einen schmalen Reiter einklappen. Tippe auf den Reiter oder ziehe ihn heraus, um sie wieder zu öffnen. Alle einklappen findest du unter Layout bearbeiten und im jeweiligen Fenstermenü.",

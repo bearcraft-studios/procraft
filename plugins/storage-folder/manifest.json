@@ -88,6 +88,18 @@
       "Storage folder": "স্টোরেজ ফোল্ডার",
       "The storage folder can't be reached. Pick the folder again on its card to keep using it.": "সংরক্ষণস্থল ফোল্ডারে প্রবেশ করা সম্ভব হয়নি। ব্যবহার চালিয়ে যাওয়ার জন্য ফোল্ডারটি তার কার্ড থেকে পুনরায় বেছে নিন।"
     },
+    "cs": {
+      "A time-lapse video you export also goes into the folder.": "Do složky se uloží také každé časosběrné video, které exportujete.",
+      "After each save, the artwork is written to the folder as one file, as Share makes it, named after it and kept up to date. A file there the app didn't write is never written over.": "Po každém uložení se dílo zapíše do složky jako jeden soubor, stejný jako při sdílení, pojmenovaný podle díla a průběžně aktualizovaný. Soubor, který nevytvořila aplikace, se nikdy nepřepíše.",
+      "Bring in changes from the folder": "Načítat změny ze složky",
+      "Careful: as the gallery opens, a newer file there replaces the gallery's copy, and new files come in. Changed in both places, both are kept. Nothing in the folder is deleted.": "Pozor: při otevření galerie nahradí novější soubor ze složky kopii v galerii a nové soubory se přidají. Pokud se dílo změnilo na obou místech, zachovají se obě verze. Ze složky se nic neodstraní.",
+      "Folder": "Složka",
+      "Keep artworks in a folder": "Ukládat díla do složky",
+      "Keeps your artworks and time-lapse videos in a folder you pick, such as one a sync app keeps the same on your other devices, and brings in what changed there.": "Ukládá vaše díla a časosběrná videa do vybrané složky, například takové, kterou synchronizační aplikace udržuje stejnou i na vašich dalších zařízeních, a načítá změny, které v ní vznikly.",
+      "Save time-lapse videos there": "Ukládat tam časosběrná videa",
+      "Storage folder": "Složka úložiště",
+      "The storage folder can't be reached. Pick the folder again on its card to keep using it.": "Složka úložiště není dostupná. Chcete-li ji dál používat, vyberte ji znovu na její kartě."
+    },
     "de": {
       "A time-lapse video you export also goes into the folder.": "Exportierte Zeitraffervideos werden ebenfalls in diesem Ordner gespeichert.",
       "After each save, the artwork is written to the folder as one file, as Share makes it, named after it and kept up to date. A file there the app didn't write is never written over.": "Nach jedem Speichern wird das Bild unter seinem Namen in den Ordner exportiert, genau wie über Teilen. Die Datei bleibt auf dem neuesten Stand. ProCraft überschreibt keine Dateien, die es nicht selbst erstellt hat.",
