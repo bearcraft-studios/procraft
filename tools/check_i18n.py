@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 APP_CATALOGS = {
     "ar": "arabic",
     "bn": "bengali",
+    "cs": "czech",
     "de": "german",
     "es": "spanish",
     "fil": "tagalog",

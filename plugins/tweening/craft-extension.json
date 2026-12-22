@@ -53,6 +53,13 @@
       "Slide the drawings": "আঁকা অংশগুলো সরান",
       "Tweening": "মধ্যবর্তী ফ্রেম তৈরি"
     },
+    "cs": {
+      "%": "%",
+      "Animation Assist's frame options get In-between: a frame drawn between a frame and the next, the drawings slid and faded between them. Tap again for more.": "V možnostech snímku Asistence animace přibude Mezisnímek: snímek dokreslený mezi daný a následující snímek, kresby se mezi nimi posunou a prolnou. Dalším klepnutím přidáte další.",
+      "Nearer the next frame": "Blíže k dalšímu snímku",
+      "Slide the drawings": "Posouvat kresby",
+      "Tweening": "Mezisnímky"
+    },
     "de": {
       "%": "%",
       "Animation Assist's frame options get In-between: a frame drawn between a frame and the next, the drawings slid and faded between them. Tap again for more.": "In den Einzelbildoptionen des Animationsassistenten erzeugt Zwischenbild eine weiche Überblendung mit Verschiebung zwischen zwei Bildern. Tippe erneut, um weitere Zwischenbilder einzufügen.",

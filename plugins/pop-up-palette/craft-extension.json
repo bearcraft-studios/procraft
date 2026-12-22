@@ -72,6 +72,14 @@
       "Recent brushes": "সাম্প্রতিক ব্রাশ",
       "Recent colours": "সাম্প্রতিক রং"
     },
+    "cs": {
+      "A ring of your recent colours and brushes that opens where the pen is: set a pen button to Pop-up palette in Prefs, Pen buttons, then tap a colour or a brush to take it.": "Kruh nedávných barev a štětců, který se otevře v místě pera: v části Předvolby, Tlačítka pera nastavte tlačítku pera funkci Vyskakovací paleta a pak barvu nebo štětec vyberte klepnutím.",
+      "Close once one is picked": "Zavřít po výběru",
+      "None": "Žádné",
+      "Pop-up palette": "Vyskakovací paleta",
+      "Recent brushes": "Nedávné štětce",
+      "Recent colours": "Nedávné barvy"
+    },
     "de": {
       "A ring of your recent colours and brushes that opens where the pen is: set a pen button to Pop-up palette in Prefs, Pen buttons, then tap a colour or a brush to take it.": "Öffnet eine runde Palette mit zuletzt verwendeten Farben und Pinseln an der Stiftposition. Weise unter Einst. > Stifttasten einer Taste die Pop-up-Palette zu und tippe dort auf eine Farbe oder einen Pinsel.",
       "Close once one is picked": "Nach Auswahl schließen",

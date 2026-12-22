@@ -270,6 +270,7 @@ abstract class LocalizedResources : DefaultTask() {
             "Arte recente",
             "Abre o ProCraft na última arte em que você trabalhou."
         )
+        writeWidgetStrings("cs", "Poslední dílo", "Otevře ProCraft u díla, na kterém jste pracovali naposledy.")
         writeWidgetStrings("de", "Letztes Bild", "Öffnet das zuletzt bearbeitete Bild in ProCraft.")
         writeWidgetStrings("es", "Última obra", "Abre en ProCraft la última obra que editaste.")
         for (qualifier in listOf("tl", "b+fil")) {

@@ -5,6 +5,7 @@ mod arabic;
 mod bengali;
 mod brazilian_portuguese;
 mod brush_names;
+mod czech;
 mod french;
 mod german;
 mod hindi;
@@ -37,6 +38,7 @@ type Catalog = (&'static str, &'static Messages);
 const CATALOGS: &[Catalog] = &[
     ("ar", arabic::MESSAGES),
     ("bn", bengali::MESSAGES),
+    ("cs", czech::MESSAGES),
     ("de", german::MESSAGES),
     ("es", spanish::MESSAGES),
     ("fil", tagalog::MESSAGES),
@@ -136,6 +138,7 @@ const CHOICES: &[(&str, &str)] = &[
     ("en", "English"),
     ("ar", "العربية"),
     ("bn", "বাংলা"),
+    ("cs", "Čeština"),
     ("de", "Deutsch"),
     ("es-419", "Español (Latinoamérica)"),
     ("es-ES", "Español (España)"),

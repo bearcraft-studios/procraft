@@ -62,6 +62,23 @@
       "That key stays as it is: {0}.": "এই বোতামটি আগের মতোই থাকবে: {0}।",
       "There are no shortcuts to change.": "বদলানোর মতো কোনো শর্টকাট নেই।"
     },
+    "cs": {
+      "As it came": "Původní",
+      "Back": "Zpět",
+      "Change shortcuts": "Změnit zkratky",
+      "Every shortcut is as it came.": "Všechny zkratky jsou původní.",
+      "Keyboard shortcuts": "Klávesové zkratky",
+      "Lets you change which keys do what, and give keys to zooming, turning and panning the canvas: pick a shortcut and press the new keys.": "Umožní změnit, co které klávesy dělají, a přiřadit klávesy přiblížení, otáčení a posouvání plátna: vyberte zkratku a stiskněte nové klávesy.",
+      "No keys": "Bez kláves",
+      "Now": "Nyní",
+      "Press the new keys. Escape goes back.": "Stiskněte nové klávesy. Klávesou Escape se vrátíte zpět.",
+      "Reset all": "Obnovit vše",
+      "Shortcuts": "Zkratky",
+      "Step": "Krok",
+      "Taken from {0}.": "Převzato od zkratky: {0}.",
+      "That key stays as it is: {0}.": "Tato klávesa zůstává beze změny: {0}.",
+      "There are no shortcuts to change.": "Nejsou tu žádné zkratky, které by šlo změnit."
+    },
     "de": {
       "As it came": "Original",
       "Back": "Zurück",
