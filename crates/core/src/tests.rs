@@ -17397,6 +17397,36 @@ fn a_dropped_colour_fills_up_to_lines_and_is_one_undo_step() {
 }
 
 #[test]
+fn assisted_colour_drop_on_paint_layer() {
+    use crate::guide::{GuideType, SymmetryType};
+    let s = session(100, 100).expect("test needs canvas");
+    s.set_brush_size(0.4);
+    s.stroke_begin(PointerKind::Finger, vec![sample(50.0, -10.0, 0.0)]);
+    s.stroke_add((1..30).map(|i| sample(50.0, -10.0 + i as f32 * 4.0, i as f64 * 8.0)).collect());
+    s.stroke_end(vec![sample(50.0, 110.0, 250.0)]);
+    s.set_guide_on(true);
+    s.set_guide_kind(GuideType::Symmetry);
+    s.set_guide_symmetry(SymmetryType::Vertical, false);
+    s.set_guide_assisted(true);
+    assert!(s.pour_drop(20.0, 50.0, 1.0, 0.0, 0.0, 0.1));
+    s.pour_threshold(0.65);
+    s.pour_threshold(0.35);
+    s.pour_end(true, None);
+    for x in [20, 80] {
+        assert_eq!(pixel(&s, x, 50), [255, 0, 0, 255]);
+    }
+    assert_eq!(pixel(&s, 50, 50), [0, 0, 0, 255]);
+    s.undo();
+    for x in [20, 80] {
+        assert_eq!(pixel(&s, x, 50), [255; 4]);
+    }
+    s.set_guide_assisted(false);
+    assert!(s.pour_begin(20.0, 50.0, 1.0, 0.0, 0.0, 0.35));
+    assert_eq!(pixel(&s, 80, 50), [255; 4]);
+    s.pour_end(false, None);
+}
+
+#[test]
 fn a_dragged_threshold_leaves_the_layer_as_a_pour_made_at_it() {
     let Some(s) = session(120, 120) else { return };
     s.set_brush_size(0.6);

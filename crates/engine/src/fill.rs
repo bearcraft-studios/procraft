@@ -153,6 +153,19 @@ impl Flood {
     /// width, height) and how many pixels that was. None once it has filled more than `most`
     /// pixels (a large fill is quicker on every core, [`Flood::by_runs`]).
     fn by_scanlines(&self, threshold: f32, most: usize) -> Option<(Mask, [u32; 4], usize)> {
+        self.scan_from(threshold, most, &[])
+    }
+
+    /// Use one distance field and one coverage mask, including where copies overlap.
+    pub fn mask_with_copies(&self, threshold: f32, copies: &[(u32, u32)]) -> (Mask, Option<[u32; 4]>) {
+        if copies.is_empty() {
+            return self.mask_bounded(threshold);
+        }
+        let (mask, bounds, _) = self.scan_from(threshold, usize::MAX, copies).expect("unlimited scan");
+        (mask, Some(bounds))
+    }
+
+    fn scan_from(&self, threshold: f32, most: usize, copies: &[(u32, u32)]) -> Option<(Mask, [u32; 4], usize)> {
         let weights = weights(threshold);
         // the farthest distance the fill reaches (the weights only fall with distance)
         let cut = weights.iter().rposition(|&v| v > 0).unwrap_or(0) as u8;
@@ -169,6 +182,8 @@ impl Flood {
         // scanlines: each span filled whole, then the runs above and below it seeded; each row
         // looked along as a slice
         let mut stack = vec![(self.seed.0 as usize, self.seed.1 as usize)];
+        stack.extend(copies.iter().filter(|&&(x, y)| x < self.width && y < self.height)
+            .map(|&(x, y)| (x as usize, y as usize)));
         let mut filled = 0;
         // what it filled: least and most across and down
         let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);

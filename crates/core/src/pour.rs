@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use procraft_engine::document::LayerId;
 use procraft_engine::fill::{self, Flood};
 use procraft_engine::geom::{IRect, Vec2};
+use procraft_engine::guide::{Guide, GuideKind};
 use procraft_engine::selection::Mask;
 
 use crate::hooks::Hooks;
@@ -82,6 +83,7 @@ impl Finishing {
 
 /// A pour under way.
 pub(crate) struct Pour {
+    symmetry: Option<Guide>,
     layer: LayerId,
     /// The canvas's width and height, and the part of it the pour reads (x, y, width, height):
     /// `before`, `elsewhere`, the flood and the masks are that part's, until the pour outgrows it
@@ -114,7 +116,24 @@ pub(crate) struct Pour {
     pub(crate) finishing: Option<Arc<Finishing>>,
 }
 
+fn assisted_fill(st: &State) -> bool {
+    st.doc.guide.kind == GuideKind::Symmetry && st.doc.is_assisted(st.doc.current())
+}
+
 impl Pour {
+    fn fill_mask(&self, flood: &Flood, threshold: f32) -> (Mask, Option<[u32; 4]>) {
+        let Some(guide) = &self.symmetry else { return flood.mask_bounded(threshold) };
+        let (x, y) = flood.seed();
+        let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+        let mut seeds = Vec::new();
+        for (q, _, _) in guide.copies(p) {
+            if q.x >= 0.0 && q.y >= 0.0 && q.x < self.canvas.0 as f32 && q.y < self.canvas.1 as f32 {
+                seeds.push((q.x as u32, q.y as u32));
+            }
+        }
+        flood.mask_with_copies(threshold, &seeds)
+    }
+
     /// The colour poured at `threshold`, as the rectangle of the layer it changes now joined with
     /// the one it changed last (put back as it was where it no longer pours): that rectangle (x, y,
     /// width, height) and its pixels; none if neither changes anything. With `same_flood` (only
@@ -130,7 +149,7 @@ impl Pour {
             let (mut m, mut within) = match &self.closed {
                 Some(closed) => (closed.clone(), None),
                 None => {
-                    let (m, within) = flood.mask_bounded(threshold);
+                    let (m, within) = self.fill_mask(flood, threshold);
                     if within.or_else(|| m.bounds()).is_some_and(|r| self.outgrows(r)) {
                         return Err(Outgrown);
                     }
@@ -784,7 +803,14 @@ impl CanvasSession {
         // first only the part of the canvas about the point (a fill that comes near its edge reads
         // the rest)
         let full = [0, 0, w, h];
-        let area = if all_layers || whole_at_once() { full } else { pour_area(seed, (w, h)) };
+        let symmetry = assisted_fill(st).then(|| {
+            let mut g = st.doc.guide.clone();
+            g.on = true;
+            g.assisted = true;
+            g.radial = st.hooks.as_ref().and_then(|hooks| hooks.radial_segments());
+            g
+        });
+        let area = if symmetry.is_some() || all_layers || whole_at_once() { full } else { pour_area(seed, (w, h)) };
         let read = |st: &mut State, id: LayerId| {
             if area == full { st.layer_pixels(id) } else { st.layer_part(id, area_rect(area)) }
         };
@@ -811,6 +837,7 @@ impl CanvasSession {
             (Some(_), None) => Measured::Own,
         };
         let mut pour = Pour {
+            symmetry,
             layer: current,
             canvas: (w, h),
             area,
@@ -867,7 +894,7 @@ impl CanvasSession {
                 return None;
             }
             let reference = st.doc.reference().filter(|&r| r != current);
-            let area = if whole_at_once() { [0, 0, w, h] } else { pour_area(seed, (w, h)) };
+            let area = if assisted_fill(st) || whole_at_once() { [0, 0, w, h] } else { pour_area(seed, (w, h)) };
             let before = st.start_layer_part(current, area_rect(area))?;
             let other = match reference {
                 Some(r) => Some(st.start_layer_part(r, area_rect(area))?),
@@ -915,7 +942,7 @@ impl CanvasSession {
         let Some(pour) = st.pour.as_mut() else { return false };
         let threshold = pour.shown as f32 / 1000.0;
         let Some(flood) = pour.flood.as_ref() else { return false };
-        let (mask, seed) = (flood.mask(threshold), flood.seed());
+        let (mask, seed) = (pour.fill_mask(flood, threshold).0, flood.seed());
         let finishing = Arc::new(Finishing::default());
         let (shared, ended, name) = (Arc::clone(&self.shared), Arc::clone(&finishing), name.clone());
         let work = move || {
