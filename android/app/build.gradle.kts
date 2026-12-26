@@ -375,6 +375,7 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.input.motionprediction)
     implementation(libs.androidx.webkit)
+    implementation(libs.mlkit.subject.segmentation)
     implementation(libs.jna) { artifact { type = "aar" } }
     testImplementation(libs.junit)
     testImplementation(platform(libs.androidx.compose.bom))
