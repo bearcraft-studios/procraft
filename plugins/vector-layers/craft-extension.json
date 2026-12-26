@@ -534,7 +534,7 @@
       "Layers where you can edit strokes after drawing them.": "画完后仍可编辑笔画的图层。",
       "Mask": "蒙版",
       "Off": "关闭",
-      "SVG (vector layers)": "SVG (矢量图层)",
+      "SVG (vector layers)": "SVG（矢量图层）",
       "Selections take masks": "选区用作蒙版",
       "Selections take touching strokes": "选中与选区相交的笔画",
       "Smudge nudges strokes": "涂抹时推动笔画",

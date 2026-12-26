@@ -473,7 +473,7 @@
       "Back": "返回",
       "Change shortcuts": "修改快捷键",
       "Every shortcut is as it came.": "所有快捷键已恢复为初始设置。",
-      "Hold Shift, Ctrl (⌘) or Alt (⌥), or some together, and let go. Escape goes back.": "按住 Shift、Ctrl（⌘）或 Alt（⌥），或同时按住其中几个，然后松开。按 Esc 返回。",
+      "Hold Shift, Ctrl (⌘) or Alt (⌥), or some together, and let go. Escape goes back.": "按住 Shift、Ctrl (⌘) 或 Alt (⌥)，或同时按住其中几个，然后松开。按 Esc 返回。",
       "Keyboard shortcuts": "键盘快捷键",
       "Change your keyboard shortcuts.": "更改键盘快捷键。",
       "No keys": "未分配按键",
@@ -482,7 +482,7 @@
       "Reset all": "全部重置",
       "Shortcuts": "快捷键",
       "Step": "步进",
-      "Taken from {0}.": "已取消 {0} 原先的按键绑定。",
+      "Taken from {0}.": "已取消{0}原先的按键绑定。",
       "That key stays as it is: {0}.": "此按键将保留原功能：{0}。",
       "There are no shortcuts to change.": "没有可修改的快捷键。"
     },
