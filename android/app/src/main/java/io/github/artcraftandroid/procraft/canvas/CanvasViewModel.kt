@@ -11517,6 +11517,25 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         offerPaste()
     }
 
+    /**
+     * Segments the main subject of [l] offline using ML Kit Subject Segmentation and places the
+     * cutout (with transparent background) onto a new layer.
+     */
+    fun cutoutSubject(l: LayerInfo) {
+        val s = session ?: return
+        val source = s.copyLayerContents(l.id) ?: return
+        closePanels()
+        viewModelScope.launch {
+            val cutout = runCatching { SubjectCutout.removeBackground(source) }.getOrNull()
+            if (cutout != null) {
+                paste(cutout, private = false, fromSelection = true)
+                showDone(tr("Subject extracted"))
+            } else {
+                showDone(tr("No subject found"))
+            }
+        }
+    }
+
     fun fillLayer(l: LayerInfo) = layerChange { it.fillLayer(l.id) }
 
     fun invertLayer(l: LayerInfo) = layerChange { it.invertLayer(l.id) }

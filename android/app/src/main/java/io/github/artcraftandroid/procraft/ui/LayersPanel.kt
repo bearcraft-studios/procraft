@@ -1443,7 +1443,13 @@ private fun LayerOptions(open: Boolean, vm: CanvasViewModel, l: LayerInfo, rowY:
                     LayerOption.MERGE_MASK -> { { vm.mergeMask(l) } }
                 }
                 OptionLine(r.label, checked = r.switchOn, enabled = r.enabled) { act(); onDone() }
-            } + actions.map { action -> OptionLine(action.label) { onDone(); vm.runPluginAction(action.key) } }
+            } + listOfNotNull(
+                if (l.kind == LayerType.PAINT && !l.text && l.filter == null) {
+                    OptionLine("Motiv freistellen") { vm.cutoutSubject(l); onDone() }
+                } else {
+                    null
+                },
+            ) + actions.map { action -> OptionLine(action.label) { onDone(); vm.runPluginAction(action.key) } }
             LayerOptionsCard(look, lines, top, onDone)
         }
     }
