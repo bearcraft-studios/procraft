@@ -4560,11 +4560,16 @@ impl CanvasSession {
         // known)
         let scale = st.brush_scale();
         let second_across = second.as_ref().filter(|_| laid.is_none()).map(|(_, _, across)| across * scale);
+        let pattern_frame = st.doc.stroke_guide().pattern_frame();
         let Some(canvas) = st.canvas.as_mut() else { return };
-        let (style, second) = match laid {
+        let (mut style, mut second) = match laid {
             Some(laid) => laid,
             None => (style, second.map(|(_, s, _)| s)),
         };
+        style.pattern_frame = pattern_frame;
+        if let Some(other) = &mut second {
+            other.style.pattern_frame = pattern_frame;
+        }
         match second {
             Some(second) => canvas.begin_dual_stroke(current, style, second),
             None => canvas.begin_stroke(current, style),

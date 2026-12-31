@@ -13334,3 +13334,110 @@ fn a_small_second_doesnt_wait_and_takes_no_longer_and_a_big_one_takes_less() {
     assert!(wrong.is_empty(), "{wrong:?}");
     assert!(!waited[0].1 && waited.last().unwrap().1, "the smallest doesn't wait, the biggest does: {waited:?}");
 }
+
+#[test]
+fn mirror_pattern_fixed_grain() {
+    use procraft_engine::guide::{Guide, GuideKind, SymmetryKind};
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    for (wet_pull, laid_in_place) in [(None, false), (Some(0.5), false), (None, true)] {
+        let mut guide = Guide {
+            on: true,
+            assisted: true,
+            kind: GuideKind::Symmetry,
+            symmetry: SymmetryKind::Vertical,
+            ..Guide::new(128, 64)
+        };
+        for enabled in [false, true] {
+            guide.mirror_pattern = enabled;
+            let mut doc = Document::new(128, 64);
+            let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+            let mut style = StrokeStyle {
+                wet_pull,
+                laid_in_place,
+                rendering: Rendering::Gradual,
+                pattern_frame: guide.pattern_frame(),
+                ..StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0)
+            };
+            half_grain(&mut canvas, &gpu, &mut style, 72.0);
+            canvas.begin_stroke(doc.current(), style);
+            canvas.add_stamps(&[dot(Vec2::new(32.0, 32.0), 28.0), dot(Vec2::new(96.0, 32.0), 28.0)]);
+            canvas.end_stroke();
+            canvas.render(&gpu, &mut doc, None);
+            let layer = canvas.read_layer(&gpu, doc.current()).unwrap();
+            let alpha = |x| pixel(&layer, 128, x, 32)[3];
+            assert!(alpha(25) > 200 && alpha(51) < 40);
+            if enabled {
+                for x in 12..54 {
+                    assert!(
+                        alpha(x).abs_diff(alpha(127 - x)) <= 2,
+                        "{wet_pull:?} {laid_in_place} x={x}, {} vs {}",
+                        alpha(x),
+                        alpha(127 - x)
+                    );
+                }
+            } else {
+                assert!(alpha(76) > 200 && alpha(114) < 40);
+            }
+        }
+    }
+}
+
+#[test]
+fn mirror_pattern_moved_and_angled() {
+    use procraft_engine::guide::{Guide, GuideKind, SymmetryKind};
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    for (kind, angle, rotational) in [
+        (SymmetryKind::Vertical, 0.0, false),
+        (SymmetryKind::Horizontal, 0.0, false),
+        (SymmetryKind::Horizontal, std::f32::consts::FRAC_PI_4, false),
+        (SymmetryKind::Quadrant, 0.0, false),
+        (SymmetryKind::Radial, 0.0, false),
+        (SymmetryKind::Quadrant, 0.0, true),
+    ] {
+        let mut guide = Guide {
+            on: true,
+            assisted: true,
+            kind: GuideKind::Symmetry,
+            mirror_pattern: true,
+            symmetry: kind,
+            centre: [60.0, 55.0],
+            angle,
+            rotational,
+            ..Guide::new(128, 128)
+        };
+        let mut doc = Document::new(128, 128);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let mut style = StrokeStyle {
+            pattern_frame: guide.pattern_frame(),
+            ..StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0)
+        };
+        guide.assisted = false;
+        assert_eq!(guide.pattern_frame(), [0.0; 4]);
+        guide.assisted = true;
+        half_grain(&mut canvas, &gpu, &mut style, 23.0);
+        style.grain_rotation = 0.23;
+        canvas.begin_stroke(doc.current(), style);
+        canvas.add_stamps(&[dot(Vec2::new(60.0, 55.0), 50.0)]);
+        canvas.end_stroke();
+        canvas.render(&gpu, &mut doc, None);
+        let layer = canvas.read_layer(&gpu, doc.current()).unwrap();
+        let mut count = 0;
+        let mut dark = 0;
+        for x in 36..84 {
+            for y in 31..79 {
+                let a = pixel(&layer, 128, x, y)[3];
+                if a > 200 {
+                    dark += 1;
+                }
+                for (q, _, _) in guide.copies(Vec2::new(x as f32 + 0.5, y as f32 + 0.5)) {
+                    let b = pixel(&layer, 128, q.x as u32, q.y as u32)[3];
+                    assert!(a.abs_diff(b) < 6, "{kind:?} {rotational} {angle} {x} {y}: {a} vs {b}");
+                    count += 1;
+                }
+            }
+        }
+        assert!(dark > 30 && dark < 2274 && count >= 2304, "{kind:?} {dark} {count}");
+    }
+}

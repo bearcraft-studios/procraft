@@ -21,6 +21,7 @@ const THICKNESS_STEP: &str = crate::message!("Thickness");
 const SIZE_STEP: &str = crate::message!("Grid size");
 const COLOUR_STEP: &str = crate::message!("Color");
 const SYMMETRY_STEP: &str = crate::message!("Type of Symmetry");
+const MIRROR_PATTERN_STEP: &str = crate::message!("Mirror Pattern");
 const ASSISTED_STEP: &str = crate::message!("Assisted Drawing");
 
 /// A guide's kind chosen, by the kind's name.
@@ -93,6 +94,7 @@ pub struct GuideInfo {
     pub color: Vec<f32>,
     pub symmetry: SymmetryType,
     pub rotational: bool,
+    pub mirror_pattern: bool,
     pub assisted: bool,
     pub centre: Vec<f32>,
     pub handle: Vec<f32>,
@@ -327,6 +329,7 @@ impl State {
                 SymmetryKind::Radial => SymmetryType::Radial,
             },
             rotational: g.rotational,
+            mirror_pattern: g.mirror_pattern,
             assisted: self.guide_assist.map_or_else(|| self.doc.is_assisted(self.doc.current()), |a| a.for_done),
             centre: point(c).to_vec(),
             handle: point(c + up).to_vec(),
@@ -505,6 +508,10 @@ impl CanvasSession {
                 look.size = kept_size(at.powi(3) * span, span);
             }
         })
+    }
+
+    pub fn set_mirror_pattern(&self, enabled: bool) -> GuideInfo {
+        self.change_guide(once(MIRROR_PATTERN_STEP), |g| g.mirror_pattern = enabled)
     }
 
     pub fn set_guide_symmetry(&self, kind: SymmetryType, rotational: bool) -> GuideInfo {

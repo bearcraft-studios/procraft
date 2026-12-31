@@ -61,6 +61,7 @@ struct LayerUniform {
     paper: vec4<f32>,
     // where the grain fixed to the canvas starts, in tiles (xy): a fill's place of its own
     grain_start: vec4<f32>,
+    pattern_frame: vec4<f32>,
 }
 
 // in stroke_blend: the stroke mixed in by its coverage in squared colour (nearer to light)
@@ -187,7 +188,7 @@ fn stroke_pixel(p: vec2<i32>, under: vec4<f32>) -> StrokePixel {
     }
     let built = s.a;
     if (lu.grain >= 0) {
-        let at = (vec2<f32>(p) + 0.5) / lu.scaled.x + lu.scaled.yz;
+        let at = pattern_point((vec2<f32>(p) + 0.5) / lu.scaled.x + lu.scaled.yz, lu.pattern_frame);
         let gc = cos(lu.grain_rotation);
         let gs = sin(lu.grain_rotation);
         let uv = vec2<f32>(at.x * gc - at.y * gs, at.x * gs + at.y * gc) / lu.grain_scale + lu.grain_start.xy;

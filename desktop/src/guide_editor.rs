@@ -493,7 +493,7 @@ impl GuideEditor {
     ) {
         let kinds = [SymmetryType::Vertical, SymmetryType::Horizontal, SymmetryType::Quadrant, SymmetryType::Radial];
         let chosen = kinds.iter().position(|k| *k == g.symmetry).unwrap_or(0);
-        let height = 44.0 * 4.0 + 3.0 + 14.0 + 40.0 * 2.0;
+        let height = 44.0 * 4.0 + 3.0 + 14.0 + 40.0 * 3.0;
         let mut open = true;
         options_menu(ctx, &mut open, button, tr("Guide Options"), height, |ui, inner| {
             let group = Rect::from_min_size(inner.min, vec2(inner.width(), 44.0 * 4.0 + 3.0));
@@ -503,9 +503,13 @@ impl GuideEditor {
             {
                 session.set_guide_symmetry(*kind, g.rotational);
             }
-            for (i, (label, on)) in [(tr("Rotational Symmetry"), g.rotational), (tr("Assisted Drawing"), g.assisted)]
-                .into_iter()
-                .enumerate()
+            for (i, (label, on)) in [
+                (tr("Rotational Symmetry"), g.rotational),
+                (tr("Mirror Pattern"), g.mirror_pattern),
+                (tr("Assisted Drawing"), g.assisted),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let row = Rect::from_min_size(
                     pos2(inner.left(), group.bottom() + 14.0 + 40.0 * i as f32),
@@ -524,6 +528,8 @@ impl GuideEditor {
                 if ui.interact(row, ui.scope_id().with(("symmetry switch", i)), Sense::click()).clicked() {
                     if i == 0 {
                         session.set_guide_symmetry(g.symmetry, !g.rotational);
+                    } else if i == 1 {
+                        session.set_mirror_pattern(!g.mirror_pattern);
                     } else {
                         session.set_guide_assisted(!g.assisted);
                     }

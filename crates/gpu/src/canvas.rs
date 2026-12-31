@@ -90,7 +90,7 @@ const STROKE_LUMINANCE: u32 = 0x100;
 const STROKE_MIXES: u32 = 0x200;
 
 /// The largest uniform block a shader reads.
-const UNIFORM_SIZE: u64 = 176;
+const UNIFORM_SIZE: u64 = 192;
 const _: () = assert!(
     size_of::<LayerUniform>() as u64 <= UNIFORM_SIZE
         && size_of::<StampUniform>() as u64 <= UNIFORM_SIZE
@@ -599,6 +599,8 @@ pub struct StrokeStyle {
     /// Where a grain fixed to the canvas starts, in tiles each way: a place of the stroke's own,
     /// for a fill whose brush's grain starts somewhere new each stroke; [0, 0] for any other.
     pub grain_start: [f32; 2],
+    /// Active drawing guide for fixed grain, captured at pen down.
+    pub pattern_frame: [f32; 4],
     /// No grain filtering: the grain read pixel by pixel, sharp, as from a finer image.
     pub grain_sharp: bool,
     /// A brush file's grain to read in place of the brush images (see
@@ -738,6 +740,7 @@ impl StrokeStyle {
             burnt_blend: MULTIPLY_MODE,
             grain_rotation: 0.0,
             grain_start: [0.0; 2],
+            pattern_frame: [0.0; 4],
             grain_sharp: false,
             full_grain: None,
             grain_side: TEXTURE_SIZE as f32,
@@ -815,6 +818,7 @@ impl StrokeStyle {
             // each stamp's own: `Stamp::grain_turn`)
             grain_rotation: brush.setting("grain_turn").clamp(-1.0, 1.0) * std::f32::consts::PI,
             grain_start: [0.0; 2],
+            pattern_frame: [0.0; 4],
             grain_sharp: brush.setting("grain_filtering") < 0.5,
             full_grain: None,
             grain_side: TEXTURE_SIZE as f32,
@@ -2508,6 +2512,7 @@ struct LayerUniform {
     paper: [f32; 4],
     /// Where the grain fixed to the canvas starts, in tiles (x, y; the rest unused).
     grain_start: [f32; 4],
+    pattern_frame: [f32; 4],
 }
 
 impl Default for LayerUniform {
@@ -2542,6 +2547,7 @@ impl Default for LayerUniform {
             scaled: [1.0, 0.0, 0.0, 0.0],
             paper: [0.0, 1.0, 0.0, 0.0],
             grain_start: [0.0; 4],
+            pattern_frame: [0.0; 4],
         }
     }
 }
@@ -2615,7 +2621,14 @@ impl LayerUniform {
             Some((g, scale, depth)) => {
                 let start = s.grain_start.map(|t| if t.is_finite() { t.rem_euclid(1.0) } else { 0.0 });
                 let grain_start = [start[0], start[1], 0.0, 0.0];
-                LayerUniform { grain: g as i32, grain_scale: scale, grain_depth: depth, grain_start, ..look }
+                LayerUniform {
+                    grain: g as i32,
+                    grain_scale: scale,
+                    grain_depth: depth,
+                    grain_start,
+                    pattern_frame: s.pattern_frame,
+                    ..look
+                }
             }
             None => look,
         }
@@ -3423,6 +3436,7 @@ fn smudge_uniform(s: &StampInstance, style: &StrokeStyle, bbox: IRect, (width, h
         room: [0; 2],
         // (the canvas's, as it is laid)
         paper: [0.0, 1.0, 0.0, 0.0],
+        pattern_frame: style.pattern_frame,
     }
 }
 
@@ -3566,6 +3580,7 @@ struct SmudgeUniform {
     /// The paper wet paint takes, as a stroke's uniform has it ([`LayerUniform::paper`]): set as
     /// the stamp is laid (see `Canvas::paper_look`).
     paper: [f32; 4],
+    pattern_frame: [f32; 4],
 }
 
 const _: () = assert!(size_of::<SmudgeUniform>().is_multiple_of(16));

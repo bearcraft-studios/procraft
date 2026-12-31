@@ -81,6 +81,9 @@ pub struct Guide {
     pub symmetry: SymmetryKind,
     /// Symmetry turns copies round instead of mirroring them.
     pub rotational: bool,
+    /// Fold canvas-fixed grain into a single guide sector for assisted strokes.
+    #[serde(default)]
+    pub mirror_pattern: bool,
     pub assisted: bool,
     /// Perspective's vanishing points (canvas pixels), one to three.
     pub vanishing: Vec<[f32; 2]>,
@@ -227,11 +230,32 @@ impl Guide {
             angle: 0.0,
             symmetry: SymmetryKind::Vertical,
             rotational: false,
+            mirror_pattern: false,
             assisted: false,
             vanishing: Vec::new(),
             set_up: false,
             radial: None,
         }
+    }
+
+    fn symmetry_geometry(&self) -> (usize, f32) {
+        match self.symmetry {
+            SymmetryKind::Vertical => (2, self.angle + PI / 2.0),
+            SymmetryKind::Horizontal => (2, self.angle),
+            SymmetryKind::Quadrant => (4, self.angle),
+            SymmetryKind::Radial => (self.radial_parts() as usize, self.angle),
+        }
+    }
+
+    /// Guide centre, axis angle and signed sector count. Negative counts rotate only.
+    /// A consistent sector across strokes keeps the texture registered as the pen changes sides.
+    pub fn pattern_frame(&self) -> [f32; 4] {
+        if !self.mirror_pattern || !self.on || !self.assisted || self.kind != GuideKind::Symmetry {
+            return [0.0; 4];
+        }
+        let (parts, axis) = self.symmetry_geometry();
+        let n = parts as f32;
+        [self.centre[0], self.centre[1], axis, if self.rotational { -n } else { n }]
     }
 
     /// How many parts radial symmetry makes: eight, or as asked for (2 to 64; even, when copies
@@ -406,13 +430,7 @@ impl Guide {
             let (s, co) = ((2.0 * a).sin(), (2.0 * a).cos());
             c + Vec2::new(d.x * co + d.y * s, d.x * s - d.y * co)
         };
-        let base = self.angle;
-        let (count, axis) = match self.symmetry {
-            SymmetryKind::Vertical => (2, base + PI / 2.0),
-            SymmetryKind::Horizontal => (2, base),
-            SymmetryKind::Quadrant => (4, base),
-            SymmetryKind::Radial => (self.radial_parts() as usize, base),
-        };
+        let (count, axis) = self.symmetry_geometry();
         if self.rotational || count > 2 {
             // turned copies; mirrored ones in between for a kaleidoscope unless only turning
             let step = TAU / count as f32;
@@ -499,6 +517,29 @@ mod tests {
 
     fn on(kind: GuideKind) -> Guide {
         Guide { on: true, kind, assisted: true, ..Guide::new(200, 100) }
+    }
+
+    #[test]
+    fn mirror_pattern_requires_assisted_symmetry_and_defaults_off() {
+        let mut guide = on(GuideKind::Symmetry);
+        assert_eq!(guide.pattern_frame(), [0.0; 4]);
+        guide.mirror_pattern = true;
+        guide.symmetry = SymmetryKind::Quadrant;
+        assert_eq!(guide.pattern_frame()[3], 4.0);
+        guide.rotational = true;
+        assert_eq!(guide.pattern_frame()[3], -4.0);
+        let mut saved = serde_json::to_value(&guide).unwrap();
+        assert!(serde_json::from_value::<Guide>(saved.clone()).unwrap().mirror_pattern);
+        saved.as_object_mut().unwrap().remove("mirror_pattern");
+        assert!(!serde_json::from_value::<Guide>(saved).unwrap().mirror_pattern);
+        guide.assisted = false;
+        assert_eq!(guide.pattern_frame(), [0.0; 4]);
+        guide.assisted = true;
+        guide.kind = GuideKind::Grid;
+        assert_eq!(guide.pattern_frame(), [0.0; 4]);
+        guide.kind = GuideKind::Symmetry;
+        guide.on = false;
+        assert_eq!(guide.pattern_frame(), [0.0; 4]);
     }
 
     #[test]

@@ -158,6 +158,7 @@ struct SmudgeStamp {
     // hollows take the paint away (0: none), how many canvas pixels a pixel of its tile covers, (its
     // depth under the art, not read here) and its tooth
     paper: vec4<f32>,
+    pattern_frame: vec4<f32>,
 }
 
 // a pass of wet paint's stamps: middle, radius and turn; roundness, pull, mixture and final
@@ -661,6 +662,8 @@ fn grain_plain(d: Dab, p: vec2<f32>) -> f32 {
             from_middle.y = -from_middle.y;
         }
         at = from_middle + d.grain_offset;
+    } else {
+        at = pattern_point(p, st.pattern_frame);
     }
     let gc = cos(d.grain_rotation);
     let gs = sin(d.grain_rotation);

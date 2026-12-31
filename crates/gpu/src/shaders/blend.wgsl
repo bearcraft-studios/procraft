@@ -491,3 +491,29 @@ fn round_cover(r: f32, d: f32, hardness: f32, lod_cap: f32, sharp: bool) -> f32 
     }
     return cover;
 }
+
+// Read a canvas grain from the same point for every symmetry copy. Work in
+// guide space before applying the brush's scale, rotation or tile offset.
+fn pattern_point(p: vec2<f32>, frame: vec4<f32>) -> vec2<f32> {
+    if (frame.w == 0.0) { return p; }
+    let delta = p - frame.xy;
+    var axis = vec2<f32>(cos(frame.z), sin(frame.z));
+    // Keep snapped guides exact even at high resolution.
+    if (abs(axis.x) < 0.000001) { axis = vec2<f32>(0.0, sign(axis.y)); }
+    if (abs(axis.y) < 0.000001) { axis = vec2<f32>(sign(axis.x), 0.0); }
+    let normal = vec2<f32>(-axis.y, axis.x);
+    let x = dot(delta, axis);
+    let y = dot(delta, normal);
+    if (frame.w == 2.0) { return p - 2.0 * min(0.0, y) * normal; }
+    if (frame.w == 4.0) { return frame.xy + abs(x)*axis + abs(y)*normal; }
+    if (frame.w == -2.0) {
+        return select(p, frame.xy - delta, y < 0.0 || (y == 0.0 && x < 0.0));
+    }
+    if (x == 0.0 && y == 0.0) { return p; }
+    let step_angle = 6.28318530718 / abs(frame.w);
+    let period = select(step_angle, 2.0 * step_angle, frame.w > 0.0);
+    let a = atan2(y, x);
+    let b = a - period * floor(a / period);
+    let t = select(b, min(b, period - b), frame.w > 0.0);
+    return frame.xy + length(delta) * (cos(t)*axis + sin(t)*normal);
+}
