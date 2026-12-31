@@ -11,6 +11,7 @@ macro_rules! names {
 const CATALOGS: &[(&str, &str)] = &[
     names!("ar"),
     names!("bn"),
+    names!("cs"),
     names!("de"),
     names!("es-419"),
     names!("es-ES"),

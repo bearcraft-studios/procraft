@@ -199,6 +199,28 @@
       "Move the top bar and side bar anywhere": "ওপরের বার ও সাইডবার যেখানে খুশি সরান",
       "Tuck bars and panels into the side of the screen": "বার ও প্যানেল পর্দার পাশে গুটিয়ে রাখুন"
     },
+    "cs": {
+      " pt": " pt",
+      "All panels float": "Všechny panely plovoucí",
+      "Brush library can float": "Plovoucí knihovna štětců",
+      "Collapse to edge": "Sbalení k okraji",
+      "Docked panels make room": "Ukotvené panely uvolní místo",
+      "Edit layout": "Upravit rozvržení",
+      "Layers panel can float": "Plovoucí panel Vrstvy",
+      "Movable panels": "Přesouvatelné panely",
+      "Panels fold to a tab": "Panely lze sbalit do ouška",
+      "Panels stay open": "Panely zůstávají otevřené",
+      "Move panels and toolbars wherever you want them.": "Panely a lišty si přesunete, kam potřebujete.",
+      "Snap distance": "Vzdálenost přichycení",
+      "Snap to edges and panels": "Přichytávat k okrajům a panelům",
+      "Tool Belt": "Pás nástrojů",
+      "Move the layers, brush and colour panels anywhere": "Panely vrstev, štětců a barev lze přesunout kamkoli",
+      "Let every other panel float too": "Plovoucí mohou být i všechny ostatní panely",
+      "Keep panels open while you draw": "Panely zůstanou při kreslení otevřené",
+      "Park floating panels at the bottom left": "Plovoucí panely lze odložit vlevo dole",
+      "Move the top bar and side bar anywhere": "Horní a boční lištu lze přesunout kamkoli",
+      "Tuck bars and panels into the side of the screen": "Lišty a panely lze zasunout za okraj obrazovky"
+    },
     "de": {
       " pt": " pt",
       "All panels float": "Alle Bedienfelder schweben",

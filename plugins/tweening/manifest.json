@@ -42,6 +42,13 @@
       "Slide the drawings": "আঁকা অংশগুলো সরান",
       "Tweening": "মধ্যবর্তী ফ্রেম তৈরি"
     },
+    "cs": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Dokreslí za vás mezisnímky animace.",
+      "Nearer the next frame": "Blíže k dalšímu snímku",
+      "Slide the drawings": "Posouvat kresby",
+      "Tweening": "Mezisnímky"
+    },
     "de": {
       "%": "%",
       "Draws the in-between frames of an animation for you.": "Zeichnet die Zwischenbilder einer Animation für dich.",

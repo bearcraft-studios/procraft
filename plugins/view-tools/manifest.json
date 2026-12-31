@@ -188,6 +188,28 @@
       "Turn your canvas upright or lock its rotation": "ক্যানভাস সোজা করুন বা ঘোরানো লক করুন",
       "Smooth out pixels when zoomed in": "জুম করলে পিক্সেল মসৃণ দেখান"
     },
+    "cs": {
+      "%": "%",
+      "Contrast": "Kontrast",
+      "Lock rotation while pinching": "Zamknout otočení při sevření prstů",
+      "Nearest 90°": "Nejbližších 90°",
+      "No fit on a quick pinch": "Nepřizpůsobovat při rychlém sevření",
+      "Reference windows": "Referenční okna",
+      "Reset rotation": "Obnovit otočení",
+      "Reset to": "Obnovit na",
+      "Rotation reset": "Obnovení otočení",
+      "Smooth when zoomed": "Vyhlazení při přiblížení",
+      "Upright": "Základní poloha",
+      "Value check": "Kontrola tónových hodnot",
+      "Values only": "Jen tónové hodnoty",
+      "Check values in grey, open more references, reset rotation.": "Kontrola tónových hodnot ve stupních šedi, více referenčních oken a obnovení otočení.",
+      "View tools": "Nástroje zobrazení",
+      "Windows at once": "Oken najednou",
+      "See your canvas in grey to check values": "Zobrazí plátno ve stupních šedi pro kontrolu tónových hodnot",
+      "Open more than one Reference window": "Umožní otevřít více referenčních oken",
+      "Turn your canvas upright or lock its rotation": "Srovná plátno do základní polohy nebo zamkne jeho otočení",
+      "Smooth out pixels when zoomed in": "Vyhladí pixely při přiblížení"
+    },
     "de": {
       "%": "%",
       "Contrast": "Kontrast",

@@ -779,7 +779,7 @@ fn a_page_s_lines_are_a_label_with_a_colon_and_a_value_in_every_language() {
             read += 1;
         }
     }
-    assert_eq!(read, 27 * 4);
+    assert_eq!(read, 28 * 4);
 }
 
 /// Hello's README's paragraph, "Says **hello**.".

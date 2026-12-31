@@ -89,6 +89,18 @@
       "Save exported time-lapse videos there too": "রপ্তানি করা টাইমল্যাপ্স ভিডিওও সেখানে রাখুন",
       "Careful: newer files in the folder replace the ones in your gallery": "সতর্কতা: ফোল্ডারের নতুন ফাইল গ্যালারির ফাইলের জায়গা নেয়"
     },
+    "cs": {
+      "Bring in changes from the folder": "Načítat změny ze složky",
+      "Folder": "Složka",
+      "Keep artworks in a folder": "Ukládat díla do složky",
+      "Save your artworks to a folder you choose.": "Ukládá vaše díla do složky, kterou vyberete.",
+      "Save time-lapse videos there": "Ukládat tam časosběrná videa",
+      "Storage folder": "Složka úložiště",
+      "The storage folder can't be reached. Pick the folder again on its card to keep using it.": "Složka úložiště není dostupná. Chcete-li ji dál používat, vyberte ji znovu na její kartě.",
+      "Save a copy of your artworks to your folder": "Ukládá kopie vašich děl do vaší složky",
+      "Save exported time-lapse videos there too": "Ukládá tam i exportovaná časosběrná videa",
+      "Careful: newer files in the folder replace the ones in your gallery": "Pozor: novější soubory ve složce nahradí ty v galerii"
+    },
     "de": {
       "Bring in changes from the folder": "Änderungen aus dem Ordner übernehmen",
       "Folder": "Ordner",
