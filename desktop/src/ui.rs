@@ -238,6 +238,7 @@ pub struct Interface {
     more_references: Vec<crate::reference::Reference>,
     /// Crop and Resize.
     crop: crate::crop::Crop,
+    pub(crate) ruler: crate::ruler::Ruler,
     /// The drawing guide's editor.
     guide_editor: crate::guide_editor::GuideEditor,
     /// The artwork's folder in the gallery.
@@ -396,6 +397,7 @@ impl Interface {
             reference: crate::reference::Reference::default(),
             more_references: Vec::new(),
             crop: crate::crop::Crop::default(),
+            ruler: Default::default(),
             guide_editor: crate::guide_editor::GuideEditor::default(),
             artwork_dir: None,
             held: None,
@@ -496,6 +498,8 @@ impl Interface {
 
     /// `session` is shown now (at `scale` window pixels a point): it paints in the colour chosen.
     pub fn opened(&mut self, session: &Arc<CanvasSession>, scale: f32) {
+        self.ruler = Default::default();
+        session.set_ruler(None);
         // each artwork its own Reference windows, none if it never had one
         self.reference.restore(session);
         self.more_references =
@@ -807,6 +811,7 @@ impl Interface {
             crate::adjustments::layer_opacity_bar(&ctx, opacity, crate::panel::bar_shown(&ctx));
         }
         let lit = Lit {
+            ruler: self.ruler.active,
             actions: self.open == Some(Popover::Actions),
             transform: self.transform.on,
             // while the selection tool is open, or while something is selected
@@ -834,6 +839,9 @@ impl Interface {
         // a plugin changed a brush (its own studio's): read again and kept
         if session.take_brushes_changed() {
             self.library.library_changed();
+        }
+        if self.ruler.active && (self.studio.open || self.lighting.open || self.crop.open || self.guide_editor.open) {
+            self.ruler.suspend(session);
         }
         if self.studio.open {
             self.canvas_rect = Rect::NOTHING;
@@ -910,6 +918,13 @@ impl Interface {
         }
         // the drawing guide over the canvas, under the bars (and shown full screen too)
         guide_lines(ui.painter(), session);
+        if self.ruler.active {
+            if !self.selection.on && !self.transform.on && session.adjustment_shown().adjustment.is_none() {
+                self.ruler.show(ui, session);
+            } else {
+                self.ruler.suspend(session);
+            }
+        }
         if self.bars_hidden {
             // full screen: the canvas alone (the overlays still show)
             self.canvas_rect = Rect::EVERYTHING;
@@ -984,6 +999,14 @@ impl Interface {
         self.gallery_button = bar.rect(BarButton::Gallery);
         let held = self.tool_hold(&ctx, session, &bar);
         match bar.pressed.filter(|_| !held) {
+            Some(BarButton::Ruler) => {
+                if !self.ruler.active {
+                    self.switch_modes(session, ModeButton::Tool);
+                }
+                self.open = None;
+                self.ruler.toggle(session);
+                ctx.request_repaint();
+            }
             Some(BarButton::Gallery) => self.actions.push(Action::Gallery),
             Some(BarButton::Actions) => self.toggle(session, Popover::Actions),
             Some(BarButton::Layers) => self.toggle(session, Popover::Layers),
@@ -5266,6 +5289,7 @@ mod tests {
                 BarButton::Layers => 1.0,
                 BarButton::Erase => 2.0,
                 BarButton::Smudge => 3.0,
+                BarButton::Ruler => 5.0,
                 _ => 4.0,
             };
             let x =

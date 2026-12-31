@@ -74,6 +74,7 @@ mod questions;
 mod quick_menu;
 mod recolor;
 mod reference;
+mod ruler;
 mod screen;
 mod scroll;
 mod selection;
@@ -799,6 +800,15 @@ impl ApplicationHandler for App {
         screen.egui.set_clipboard_shortcuts(!canvas_keys);
         // a finger landing on the interface while a hand rests on the canvas takes the pointer over
         let canvas = self.ui.canvas_rect;
+        if let Some(s) = session.as_ref() {
+            let enabled = !self.ui.popover_open && !self.ui.editing_layout();
+            if self.ui.ruler.event(&event, s, self.modifiers.shift_key(), |p| {
+                enabled && !screen.over_interface(p, canvas)
+            }) {
+                screen.window.request_redraw();
+                return;
+            }
+        }
         let heard = self.interface_touches.route(event.clone(), |p| screen.over_interface(p, canvas));
         let mut response = egui_winit::EventResponse { consumed: false, repaint: false };
         for each in &heard {

@@ -310,7 +310,9 @@ impl CanvasSession {
     pub fn cursor_point(&self, x: f32, y: f32) -> Vec<f32> {
         let hooks = self.shared.cursor.hooks.lock().clone();
         let (x, y) = hooks.map_or((x, y), |hooks| hooks.position(x, y));
-        vec![x, y]
+        let edge = self.shared.try_lock().and_then(|st| st.ruler);
+        let point = crate::ruler_project(crate::Vec2::new(x, y), edge);
+        vec![point.x, point.y]
     }
 
     /// How big the brush cursor's outline is while a stroke is painted: its newest stamp's radius

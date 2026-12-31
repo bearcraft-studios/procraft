@@ -27,6 +27,7 @@ pub enum BarButton {
     Adjustments,
     Selection,
     Transform,
+    Ruler,
     Paint,
     Smudge,
     Erase,
@@ -37,6 +38,7 @@ pub enum BarButton {
 /// Which of the top bar's buttons are lit.
 #[derive(Default)]
 pub struct Lit {
+    pub ruler: bool,
     pub actions: bool,
     pub adjustments: bool,
     pub selection: bool,
@@ -173,6 +175,10 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
             // a 44 frame shown as it is, over the 38 tall button
             look.icon(ui, icon, rect.center(), 44.0, mix(argb(pc::BAR_GLYPH), argb(pc::BAR_GLYPH_SELECTED), l));
         }
+        x -= pc::BAR_BUTTON_WIDTH + tool_gap;
+        let ruler = button(x, pc::BAR_BUTTON_WIDTH);
+        tap(ui, BarButton::Ruler, ruler);
+        crate::ruler::icon(ui, ruler.center(), lit.ruler);
         bar.rects.push((BarButton::Colour, to_window.mul_rect(colour_rect)));
         look.set_zoom(ui.layer_id(), 1.0);
         // what it drew, at its scale, clipped to where it shows
@@ -236,7 +242,7 @@ pub fn half_length(left: bool, width: f32) -> f32 {
     if left {
         HALF_END * 2.0 + pc::GALLERY_WIDTH + (pc::BAR_BUTTON_WIDTH + action_gap) * 4.0
     } else {
-        HALF_END * 2.0 + pc::BAR_BUTTON_WIDTH * 5.0 + tool_gap * 4.0
+        HALF_END * 2.0 + pc::BAR_BUTTON_WIDTH * 6.0 + tool_gap * 5.0
     }
 }
 
@@ -352,6 +358,9 @@ pub fn top_bar_halves(
                     look.icon(ui, icon, rect.center(), glyph, mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l));
                 }
             } else {
+                let ruler = next(pc::BAR_BUTTON_WIDTH);
+                tap(ui, BarButton::Ruler, ruler);
+                crate::ruler::icon(ui, ruler.center(), lit.ruler);
                 let tools = [
                     (BarButton::Paint, &icons::BRUSH, !lit.panel_open && tool == ToolKind::Paint),
                     (BarButton::Smudge, &icons::SMUDGE, !lit.panel_open && tool == ToolKind::Smudge),

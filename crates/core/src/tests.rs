@@ -31849,3 +31849,47 @@ fn tapping_the_modify_button_set_to_assist_turns_the_layers_drawing_assist_over(
     assert_eq!(s.undo().as_deref(), Some("Drawing Assist on"));
     assert_eq!(current(&s), Some(false));
 }
+
+#[test]
+fn ruler_projects_onto_either_side_of_an_infinite_line() {
+    use crate::{Vec2, ruler_project};
+    let p = Vec2::new(12.0, 8.0);
+    let a = Vec2::new(1.0, 1.0);
+    let b = Vec2::new(2.0, 2.0);
+    assert_eq!(ruler_project(p, Some([a, b])), Vec2::new(10.0, 10.0));
+    assert_eq!(ruler_project(p, Some([b, a])), Vec2::new(10.0, 10.0));
+    assert_eq!(ruler_project(p, Some([a, a])), p);
+    assert_eq!(ruler_project(p, None), p);
+}
+
+#[test]
+fn ruler_projects_before_symmetry_and_undo() {
+    use crate::guide::{GuideType, SymmetryType};
+    let Some(s) = session(100, 100) else { return };
+    s.set_brush_size(0.4);
+    s.set_guide_on(true);
+    s.set_guide_kind(GuideType::Symmetry);
+    s.set_guide_symmetry(SymmetryType::Vertical, false);
+    s.set_guide_assisted(true);
+    s.set_ruler(Some([(25.0, 10.0), (25.0, 90.0)]));
+    assert_eq!(s.cursor_point(42.0, 52.0), vec![25.0, 52.0]);
+    s.stroke_begin(PointerKind::Finger, vec![sample(42.0, -10.0, 0.0)]);
+    let moves = (1..30)
+        .map(|i| sample(if i % 2 == 0 { 39.0 } else { 12.0 }, -10.0 + i as f32 * 4.0, i as f64 * 8.0));
+    s.stroke_add(moves.collect());
+    s.stroke_end(vec![sample(40.0, 110.0, 250.0)]);
+    for y in [20, 50, 80] {
+        for x in [25, 75] {
+            assert_ne!(pixel(&s, x, y), [255; 4]);
+        }
+        for x in [10, 42, 58, 90] {
+            assert_eq!(pixel(&s, x, y), [255; 4]);
+        }
+    }
+    s.undo();
+    for x in [25, 75] {
+        assert_eq!(pixel(&s, x, 50), [255; 4]);
+    }
+    s.set_ruler(None);
+    assert_eq!(s.cursor_point(42.0, 52.0), vec![42.0, 52.0]);
+}

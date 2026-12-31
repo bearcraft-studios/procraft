@@ -193,7 +193,7 @@ pub mod pc {
 
     /// The width it takes for the bar's two ends not to meet, its buttons (`tool`, `action`) apart.
     pub fn bar_needs((tool, action): (f32, f32)) -> f32 {
-        BAR_MARGIN * 2.0 + GALLERY_WIDTH + (BAR_BUTTON_WIDTH + action) * 4.0 + BAR_BUTTON_WIDTH * 5.0 + tool * 4.0
+        BAR_MARGIN * 2.0 + GALLERY_WIDTH + (BAR_BUTTON_WIDTH + action) * 4.0 + BAR_BUTTON_WIDTH * 6.0 + tool * 5.0
     }
 }
 
@@ -1538,17 +1538,17 @@ mod tests {
     fn the_top_bars_ends_never_meet_and_a_wide_enough_window_keeps_its_measured_step() {
         assert_eq!(pc::bar_gaps(720.0), (8.0, 14.0));
         assert_eq!(pc::bar_gaps(1200.0), (26.0, 14.0));
-        // the step for this width has gaps of 26 and 14, which would take 694
-        assert_eq!(pc::bar_gaps(650.0), (8.0, 14.0));
+        // the step for this width has gaps of 26 and 14, which would take 764
+        assert_eq!(pc::bar_gaps(680.0), (8.0, 14.0));
         assert_eq!(pc::bar_gaps(610.0), (2.0, 4.0));
-        for width in 558..2000 {
+        for width in 604..2000 {
             let width = width as f32;
             let (tool, action) = pc::bar_gaps(width);
             let needs = pc::BAR_MARGIN * 2.0
                 + pc::GALLERY_WIDTH
                 + (pc::BAR_BUTTON_WIDTH + action) * 4.0
-                + pc::BAR_BUTTON_WIDTH * 5.0
-                + tool * 4.0;
+                + pc::BAR_BUTTON_WIDTH * 6.0
+                + tool * 5.0;
             assert!(needs <= width, "{width}");
         }
     }

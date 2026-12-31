@@ -1376,6 +1376,8 @@ pub(crate) struct State {
     force_assist: bool,
     /// Where the stroke began (canvas pixels), for assisted drawing.
     assist_from: Option<Vec2>,
+    /// The selected edge of the desktop ruler, in window pixels. Never part of the artwork.
+    ruler: Option<[Vec2; 2]>,
     /// The direction (radians) an assisted stroke is kept to, once it has gone far enough to
     /// tell: chosen then and kept to its end, so a wavering hand doesn't switch it.
     assist_angle: Option<f32>,
@@ -2107,13 +2109,21 @@ impl State {
 
     /// Samples in canvas pixels.
     fn to_canvas(&self, samples: &[PenSample]) -> Vec<Sample> {
+        self.mapped_samples(samples, None)
+    }
+
+    fn stroke_points(&self, samples: &[PenSample]) -> Vec<Sample> {
+        self.mapped_samples(samples, self.ruler)
+    }
+
+    fn mapped_samples(&self, samples: &[PenSample], ruler: Option<[Vec2; 2]>) -> Vec<Sample> {
         let Some(inv) = self.view.and_then(|v| v.to_screen().inverse()) else { return Vec::new() };
         samples
             .iter()
             .map(|s| {
                 let (x, y) = self.hooks.as_ref().map_or((s.x, s.y), |hooks| hooks.position(s.x, s.y));
                 Sample {
-                    pos: inv.apply(Vec2::new(x, y)),
+                    pos: inv.apply(ruler_project(Vec2::new(x, y), ruler)),
                     pressure: s.pressure,
                     tilt: s.tilt,
                     azimuth: s.orientation,
@@ -4038,6 +4048,7 @@ impl CanvasSession {
             unkept_shape: None,
             force_assist: false,
             assist_from: None,
+            ruler: None,
             assist_angle: None,
             guide_before: None,
             guide_assist: None,
@@ -4324,7 +4335,25 @@ impl CanvasSession {
     }
 }
 
+/// The ruler stays on the screen as the canvas turns. Project after position hooks and
+/// before mapping to the canvas, so the cursor and the stroke use the same edge.
+fn ruler_project(point: Vec2, line: Option<[Vec2; 2]>) -> Vec2 {
+    let Some([a, b]) = line else { return point };
+    let d = b - a;
+    let squared = d.x * d.x + d.y * d.y;
+    if squared < 1e-12 || !squared.is_finite() {
+        return point;
+    }
+    let offset = point - a;
+    a + d * ((offset.x * d.x + offset.y * d.y) / squared)
+}
+
 impl CanvasSession {
+    /// Constrain future brush samples to an infinite edge in window pixels, or release it.
+    pub fn set_ruler(&self, edge: Option<[(f32, f32); 2]>) {
+        self.shared.lock().ruler = edge.map(|ends| ends.map(|(x, y)| Vec2::new(x, y)));
+    }
+
     /// A move of the open stroke's pen while its input waits for the frames (see
     /// [`Shared::pen_waits_for_frames`]): `samples` put by for the next frame, and where it put
     /// the brush (`at`, window pixels) for a clone source following it.
@@ -4488,7 +4517,7 @@ impl CanvasSession {
             second.as_ref().map(|(b, _, d)| make(st, b.clone(), d * st.brush_scale(), seed ^ 0x5eed_0002));
         // a brush a plugin's brush engine made is drawn by it while it is on: its stamps, how they
         // are laid and its second stroke are the engine's
-        let first = st.to_canvas(samples.get(..1).unwrap_or_default()).first().map(|s| (s.pos.x, s.pos.y));
+        let first = st.stroke_points(samples.get(..1).unwrap_or_default()).first().map(|s| (s.pos.x, s.pos.y));
         let outside = if fill.is_none() {
             st.outside_stroke(&brush, tool, current, pointer, diameter, seed, first)
         } else {
@@ -4509,7 +4538,7 @@ impl CanvasSession {
             }
             None => None,
         };
-        let canvas_samples = st.to_canvas(&samples);
+        let canvas_samples = st.stroke_points(&samples);
         st.assist_from = canvas_samples.first().map(|s| s.pos);
         st.assist_angle = None;
         let canvas_samples = st.assisted(canvas_samples);
@@ -4744,7 +4773,7 @@ impl Shared {
             return false;
         }
         st.keep_pad_input(&samples);
-        let canvas_samples = st.assisted(st.to_canvas(&samples));
+        let canvas_samples = st.assisted(st.stroke_points(&samples));
         // a snapped shape stays open to be edited, until the next thing done keeps it
         if st.shape.is_some() {
             if let Some(to) = canvas_samples.iter().rev().find(|s| s.is_finite()).map(|s| s.pos) {
@@ -4837,7 +4866,7 @@ impl Shared {
         if let (Some(airbrush), Some(last)) = (st.airbrush.as_mut(), samples.last()) {
             airbrush.1 = *last;
         }
-        let canvas_samples = st.assisted(st.to_canvas(&samples));
+        let canvas_samples = st.assisted(st.stroke_points(&samples));
         // a snapped shape turns and grows with the pen still holding it
         if st.shape.is_some() {
             if let Some(to) = canvas_samples.iter().rev().find(|s| s.is_finite()).map(|s| s.pos)
@@ -4893,7 +4922,7 @@ impl Shared {
         if st.shape.is_some() || st.filling.as_ref().is_some_and(|f| f.shown == lasso_fill::FillShown::Growing) {
             return;
         }
-        let canvas_samples = st.to_canvas(&samples);
+        let canvas_samples = st.stroke_points(&samples);
         st.predicting = !canvas_samples.is_empty();
         if st.stroke.is_none() || st.canvas.is_none() {
             return;
