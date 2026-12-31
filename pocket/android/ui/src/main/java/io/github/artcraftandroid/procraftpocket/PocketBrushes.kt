@@ -126,7 +126,7 @@ fun BrushLibrarySheet(vm: PocketViewModel, session: CanvasSession) {
                         val at = addAt.at ?: return@RoundButton
                         vm.menu = glassMenu(
                             librariesAddMenu(
-                                create = { session.newBrushLibrary(); vm.changed() },
+                                create = { session.newBrushLibrary(); vm.libraryChanged() },
                                 import = importFile,
                             ),
                             at, screenHeight,
@@ -141,8 +141,8 @@ fun BrushLibrarySheet(vm: PocketViewModel, session: CanvasSession) {
             ) {
                 libraries.forEachIndexed { i, lib ->
                     LibraryCard(session, i, lib, if (lib.current) inUse.set.toInt() to inUse.index.toInt() else null) {
-                        if (!lib.current) session.openBrushLibrary(i.toUInt())
-                        vm.changed()
+                        if (!lib.current) session.openBrushLibraryById(lib.id)
+                        vm.libraryChanged()
                         detent = Detent.Full
                     }
                 }
@@ -360,7 +360,7 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, i
     val madeSet = remember(rev) { vm.libraryAdding.takeShown() }
     var shown by remember(rev) { mutableIntStateOf(libraryShownSet(madeSet, current.set.toInt(), sets.size)) }
     var query by remember { mutableStateOf("") }
-    var swiped by remember { mutableStateOf<Pair<UInt, UInt>?>(null) }
+    var swiped by remember { mutableStateOf<ULong?>(null) }
     var renaming by remember { mutableStateOf(false) }
     // Back: the name being typed is let go, a swiped row closes, then the sheet goes
     InnerBack(renaming || swiped != null, vm) { if (renaming) renaming = false else swiped = null }
@@ -376,8 +376,8 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, i
         LibraryNameField(libraryName) { name ->
             renaming = false
             if (name != null && name.isNotBlank() && name.trim() != libraryName && inUse >= 0) {
-                session.renameBrushLibrary(inUse.toUInt(), name.trim())
-                vm.changed()
+                session.renameBrushLibraryById(libraries[inUse].id, name.trim())
+                vm.libraryChanged()
             }
         }
     } else {
@@ -402,7 +402,7 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, i
                     vm.menu = glassMenu(
                         libraryAddMenu(
                             hasSets = sets.isNotEmpty(),
-                            newBrush = { vm.newBrush(shown, sets.size) },
+                            newBrush = { vm.newBrush(sets.getOrNull(shown)?.id) },
                             newSet = { vm.newBrushSet() },
                             import = importFile,
                         ),
@@ -469,22 +469,21 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, i
             val listed = if (query.isBlank()) sets.getOrNull(shown)?.brushes.orEmpty() else searched(sets.flatMap { it.brushes }, query) { it.name }
             listed.forEach { b ->
                 val on = b.set == current.set && b.index == current.index
-                val place = b.set to b.index
                 BrushRow(
-                    session, b.set, b.index, b.name, on, tints, rowWidth, open = swiped == place,
-                    onOpen = { open -> swiped = brushSwiped(swiped, place, open) },
+                    session, b.set, b.index, b.name, on, tints, rowWidth, open = swiped == b.id,
+                    onOpen = { open -> swiped = brushSwiped(swiped, b.id, open) },
                     onAct = { i ->
                         swiped = null
                         when (i) {
-                            0 -> scope.launch { if (!shareBrush(context, session, b.set, b.index, b.name)) vm.say(b.name, tr("couldn't be shared")) }
+                            0 -> scope.launch { if (!shareBrush(context, session, b.id, b.name)) vm.say(b.name, tr("couldn't be shared")) }
                             1 -> {
-                                session.duplicateBrush(b.set, b.index)
-                                vm.changed()
+                                session.duplicateBrushById(b.id)
+                                vm.libraryChanged()
                             }
                             else -> {
                                 vm.alert = deleteBrushAlert {
-                                    session.deleteBrush(b.set, b.index)
-                                    vm.changed()
+                                    session.deleteBrushById(b.id)
+                                    vm.libraryChanged()
                                 }
                             }
                         }
@@ -494,7 +493,7 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, i
                     if (swiped != null) {
                         swiped = null
                     } else {
-                        if (on) vm.openStudio() else vm.selectBrush(b.set, b.index)
+                        if (on) vm.openStudio() else vm.selectBrush(b.id)
                         vm.changed()
                     }
                 }
@@ -890,31 +889,25 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
     var second by remember { mutableStateOf(session.studioShowsSecond()) }
     // a plugin's: Randomise beside Cancel, the brush's settings set at random
     val randomises = remember { studioRandomises(vm.plugins.plugins) }
-    // closed by Back or another panel: kept, as Done keeps it (a brush just made too)
-    DisposableEffect(Unit) {
-        onDispose {
-            if (!closed) {
-                session.studioEnd(true)
-                vm.libraryAdding.studioClosed(session, true)
-            }
-        }
-    }
     // the pages with the rows plugins add, as the studio opens
     val pages = remember { studioPages(pocketBrushControls(vm.plugins.list)) }
     val keys = remember { studioKeys(pages) }
     val values = remember(tick) { keys.zip(session.studioSettings(keys)).toMap() }
     fun close(keep: Boolean) {
         closed = true
-        session.studioEnd(keep)
-        val renamed = typedName.value.trim()
-        if (keep && renamed.isNotEmpty() && renamed != name.trim()) {
-            val b = session.currentBrush()
-            session.renameBrush(b.set, b.index, renamed)
-        }
-        // a brush just made and cancelled goes again
-        vm.libraryAdding.studioClosed(session, keep)
+        endStudio(session, vm.libraryAdding, keep, name, typedName.value)
         vm.open(null)
-        vm.changed()
+        vm.libraryChanged()
+    }
+    // closed by Back or another panel: kept, as Done keeps it (a brush just made, or its new name, too)
+    DisposableEffect(Unit) {
+        onDispose {
+            if (!closed) {
+                // (the canvas left with the studio open: its session may be closed)
+                runCatching { endStudio(session, vm.libraryAdding, true, name, typedName.value) }
+                if (vm.session === session) vm.libraryChanged()
+            }
+        }
     }
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val s = studioColors()
@@ -932,7 +925,7 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
                     Modifier.padding(top = 2.dp).height(40.dp).clip(CircleShape).background(c.capsule)
                         .clickable { if (session.studioRandomise()) tick++ }.padding(horizontal = 14.dp),
                     contentAlignment = Alignment.Center,
-                ) { Text(tr("Randomise"), color = c.glyph, fontSize = 17.sp, maxLines = 1) }
+                ) { Text(tr("Randomize"), color = c.glyph, fontSize = 17.sp, maxLines = 1) }
                 Spacer(Modifier.width(9.dp))
             }
             Row(

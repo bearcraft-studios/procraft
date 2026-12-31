@@ -66,6 +66,15 @@ contributor. `LucideIcons` keeps the Lucide set beside them.
 | Help | a question mark in a ring |
 | Plugins | a puzzle piece drawn hollow, its edge a line 1.5 wide (the sockets' necks left open): a round knob out of its top and its right, a socket cut into its left and its bottom |
 
+## A plugin's card
+
+In outline, as heavy as the tabs above them (lines 2 units thick).
+
+| Control | Idea |
+|---|---|
+| Remove | a bin, two lines down it |
+| Settings | a gear with six round teeth, its axle a ring |
+
 ## The Selection toolbar
 
 | Control | Idea |
@@ -241,6 +250,7 @@ contributor. `LucideIcons` keeps the Lucide set beside them.
 | Brush swipe: Share / Duplicate | the tray and rising arrow / the Duplicate sheets |
 | Recent set | an hourglass, its sand run down |
 | Recent swipe: Find / Pin / Unpin / Clear | a target / a thumbtack standing on its point / the tack struck through / a broom sweeping two specks |
+| A plugin's settings | a cog of eight teeth round a wide hole |
 | A pinned brush's mark | the standing thumbtack |
 | An alert's question | a disc with a question mark cut out |
 

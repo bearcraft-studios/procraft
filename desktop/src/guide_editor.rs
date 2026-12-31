@@ -213,7 +213,8 @@ impl GuideEditor {
         self.node_menu = None;
     }
 
-    fn end(&mut self, session: &CanvasSession, keep: bool) {
+    /// Closes the editor, keeping what was changed or (`keep` false) putting the guide back.
+    pub fn end(&mut self, session: &CanvasSession, keep: bool) {
         session.set_touch_guide_editing(false);
         session.guide_edit_end(keep);
         self.open = false;
@@ -364,6 +365,10 @@ impl GuideEditor {
             && keypad.show(ctx, session, glass)
         {
             self.keypad = None;
+        }
+        // a slider dragged is one undo step there, a size typed on the keypad another
+        if self.keypad.is_none() && ctx.input(|i| i.pointer.any_released()) {
+            session.editor_let_go();
         }
         if let Some(keep) = ended {
             self.end(session, keep);

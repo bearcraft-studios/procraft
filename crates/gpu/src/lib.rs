@@ -18,6 +18,7 @@ mod kept;
 mod lighting;
 mod pass_times;
 mod placed;
+mod proof;
 mod scene;
 mod sent;
 mod slow_model;
@@ -27,6 +28,7 @@ mod sphere;
 #[cfg(not(target_vendor = "apple"))]
 mod spirv_shapes;
 mod stale;
+mod work_here;
 mod work_said;
 
 pub use filter_times::take_filter_times;
@@ -36,11 +38,18 @@ pub use fresh_check::FreshFound;
 #[doc(hidden)]
 pub use pass_times::PASS_TIMES_BYTES;
 pub use pass_times::{PASSES, Pass, PassTimesSaid};
-pub use slow_model::{SlowModel, model_slow, model_slow_by_piece};
+pub use slow_model::{
+    PixelRates, SlowModel, model_own_whiles, model_pixels, model_slow, model_slow_by_piece, model_work,
+    take_most_behind,
+};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+#[doc(hidden)]
+pub use work_here::{WorkHere, work_here};
 pub use work_said::WorkSaid;
 
+#[doc(hidden)]
+pub use canvas::ShownCost;
 pub use canvas::filter_layers::{FilterReach, FilterTable, LayerFilterProgram, MOST_LAYER_FILTER_VALUES};
 pub use canvas::history_file::{
     HistoryKept, HistoryNow, HistoryPiece, PendingPiece, PiecePixels, PieceReads, StepNow, fresh_history_key,
@@ -55,9 +64,9 @@ pub use canvas::plugin_picture::{PictureCode, PictureProgram, PictureStop, read_
 pub use canvas::{
     Backdrop, Canvas, CanvasBorder, DisplayLut, FillPreview, Filter, FineThumbnail, LayerStore, LayerThumbnailStep,
     LiquifyMode, LiquifyStamp, MOST_TIPS, OutsideTransform, PendingAlphas, PendingThumbnail, ProvisionalRoom, Readback,
-    ReadyToPark, RemakeStats, RenderNote, Resample, STORE_LIT, SecondStroke, SelectionLook, SharedStroke, SmallScene,
-    Stripes, StrokeLeft, StrokeStyle, StrokeTool, SurroundGrid, Target, Thumbnail, TipKind, VEIL_GRID, VeilCell,
-    VeilCells, grey_levels, most_resident, read_texture, start_reading, textures_bytes,
+    ReadyToPark, RemakeStats, RenderNote, Resample, STORE_LIT, SecondStroke, SelectionLook, ShareSaid, SharedStroke,
+    SmallScene, Stripes, StrokeLeft, StrokeStyle, StrokeTool, SurroundGrid, Target, Thumbnail, TipKind, VEIL_GRID,
+    VeilCell, VeilCells, grey_levels, most_resident, read_texture, start_reading, textures_bytes,
 };
 pub use canvas::{BoardMark, BoardQuad, BoardShown, BoardTexture, board_texture_bytes};
 pub use canvas::{
@@ -71,9 +80,10 @@ pub use choice::{
 pub use kept::{forget_kept_pipelines, keep_pipelines_for, keep_pipelines_in};
 pub use lighting::Lighting;
 pub use scene::{
-    GrainLook, Light, MOST_LIGHTS, MaterialLook, MeshView, Orbit, ShownSelection, SurfaceMap, material_source,
+    GrainLook, Light, MOST_LIGHTS, MaterialLook, MeshView, Orbit, ShownSelection, StrokeCarry, SurfaceMap,
+    material_source,
 };
-pub use sent::{Queue, work_sent_here};
+pub use sent::{Queue, WaitsForNone, waits_for_none, work_sent_here};
 pub use sphere::{SphereLook, SpherePreview, preview_environment};
 pub use stale::{STALE, StaleTextures, clears_new_textures, draws_copies, starts_stale};
 pub use wgpu;
@@ -147,6 +157,7 @@ fn caught<T>(call: impl FnOnce() -> T) -> std::thread::Result<T> {
 /// [`WAIT_SLICE`]); one without end gives up after [`WAIT_MOST`]: a GPU that hasn't finished by then
 /// never will (a hung driver), and what waits on it (an export, a save) fails, saying so, rather
 /// than wait for good.
+#[track_caller]
 pub fn poll(device: &wgpu::Device, how: wgpu::PollType) -> Result<wgpu::PollStatus, GpuError> {
     let waits = matches!(how, wgpu::PollType::Wait { .. });
     let began = std::time::Instant::now();
@@ -652,6 +663,8 @@ pub struct Gpu {
     /// Buffers pixels came back from the GPU through, kept for the next readback (see
     /// [`Gpu::readback_buffer`]).
     readbacks: Arc<std::sync::Mutex<Vec<wgpu::Buffer>>>,
+    /// What shows that a readback's work was done (see `proof.rs`).
+    marks: Arc<proof::Marks>,
     /// Made as an old GPU's (see [`Gpu::headless_old`]).
     old: bool,
     /// Whether its copies are made as Direct3D 12 without unrestricted copy pitches makes them
@@ -1139,6 +1152,7 @@ impl Gpu {
             canvas_pipelines: Arc::default(),
             kept: Arc::default(),
             readbacks: Arc::default(),
+            marks: Arc::default(),
             old,
             placed: Arc::default(),
             stale: Arc::new(stale::Stale::new(stale, drawn)),
@@ -1162,10 +1176,11 @@ impl Gpu {
         Ok(gpu)
     }
 
-    /// A buffer of `size` bytes or more to read pixels back through: one kept from an earlier
-    /// readback, or a new one. Making one the size of a layer each time took twice the read
+    /// A buffer of `size` bytes or more, and its mark's (see `proof.rs`), to read pixels back
+    /// through: one kept from an earlier readback, or a new one. Making one the size of a layer each time took twice the read
     /// itself on a tablet.
     pub(crate) fn readback_buffer(&self, size: u64) -> wgpu::Buffer {
+        let size = self.marked_size(size);
         let mut kept = self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let best =
             kept.iter().enumerate().filter(|(_, b)| b.size() >= size).min_by_key(|(_, b)| b.size()).map(|(i, _)| i);
@@ -1185,6 +1200,7 @@ impl Gpu {
     /// copies in a hold of whatever guards what it reads makes them before it, so the memory is
     /// got (and cleared by the system, a large buffer's slowest part) with nothing waiting on it.
     pub fn keep_readbacks(&self, size: u64, count: usize) {
+        let size = self.marked_size(size);
         let have = {
             let kept = self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             kept.iter().filter(|b| b.size() >= size).count()
@@ -1248,6 +1264,16 @@ impl Gpu {
         self.is_lost()
             || (!slow_model::busy(&self.device)
                 && matches!(poll(&self.device, wgpu::PollType::Poll), Ok(wgpu::PollStatus::QueueEmpty)))
+    }
+
+    /// Of the submissions since last asked: the most in flight as one was sent (itself among them,
+    /// and any done that nobody has seen done), how many waited for those before them (past 32, see
+    /// `sent::MOST_IN_FLIGHT`), and the longest and all of those waits, ms. A modelled GPU's full
+    /// queue ([`SlowModel::queue_ms`]) holds a submission before it is counted here: not among them,
+    /// nor are [`Queue::catch_up`]'s waits.
+    #[doc(hidden)]
+    pub fn take_flight_notes(&self) -> (usize, u64, f64, f64) {
+        self.queue.take_flight_notes()
     }
 
     /// When the device was lost, if it has been (as its driver told it, which can be before the

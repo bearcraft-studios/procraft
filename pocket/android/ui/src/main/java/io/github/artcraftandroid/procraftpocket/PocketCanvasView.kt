@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.core.CanvasSessionInterface
 import io.github.artcraftandroid.procraft.tr
 import android.annotation.SuppressLint
 import android.content.Context
@@ -10,6 +11,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.ui.geometry.Offset
 import io.github.artcraftandroid.procraft.canvas.NativeWindows
+import io.github.artcraftandroid.procraft.canvas.JoinedTouch
 import io.github.artcraftandroid.procraft.canvas.palmContact
 import io.github.artcraftandroid.procraft.canvas.penSamples
 import io.github.artcraftandroid.procraft.canvas.pointerKindOf
@@ -110,8 +112,10 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
     private val palms = mutableSetOf<Int>()
 
     private val touchTick = Runnable {
-        obey(session.touchTick(SystemClock.uptimeMillis().toDouble()))
-        scheduleTouchTick()
+        guardTouch(session) {
+            obey(session.touchTick(SystemClock.uptimeMillis().toDouble()))
+            scheduleTouchTick()
+        }
     }
 
     init {
@@ -174,8 +178,23 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
         onCursor(at?.get(0) ?: e.x, at?.get(1) ?: e.y, session.cursorRadius())
     }
 
+    /** Tells the canvas's fingers from those on the interface over it (a thumb on a slider while a finger paints). */
+    private val joined = JoinedTouch()
+
+    /** A pointer landed, [here] on the canvas or on the interface over it: told before the touch comes. */
+    fun landed(e: MotionEvent, here: Boolean) {
+        if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN) joined.landed(e.getPointerId(e.actionIndex), here)
+    }
+
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean = joined.own(e) { super.dispatchTouchEvent(it) }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        guardTouch(session) { touchEvent(e) }
+        return true
+    }
+
+    private fun touchEvent(e: MotionEvent) {
         val s = session
         touching = e.actionMasked != MotionEvent.ACTION_UP && e.actionMasked != MotionEvent.ACTION_CANCEL
         val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat()
@@ -232,7 +251,6 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
             onChanged()
         }
         scheduleTouchTick()
-        return true
     }
 
     override fun onHoverEvent(e: MotionEvent): Boolean {
@@ -290,5 +308,18 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
 
     private companion object {
         const val TAG = "ProCraftPocket"
+    }
+}
+
+/**
+ * Does [touch] to [session]; one that fails (in the core or here) is let go with the rest of its touches, the reason
+ * in the log, rather than ending the app.
+ */
+internal fun guardTouch(session: CanvasSessionInterface, touch: () -> Unit) {
+    try {
+        touch()
+    } catch (fault: Exception) {
+        Log.e("ProCraftPocket", "a touch failed; its touches let go", fault)
+        runCatching { session.touchCancel() }
     }
 }

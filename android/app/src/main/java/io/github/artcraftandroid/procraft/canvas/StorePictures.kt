@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CoroutineDispatcher
@@ -13,8 +14,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Where a picture of the plugin store shows, and the most pixels along a side it is read at for that: a card, a plugin's page, the whole window. */
-enum class StorePictureSize(val side: Int) { CARD(480), PAGE(1600), WINDOW(3072) }
+/** Where a picture of the plugin store shows, and the most pixels along a side it is read at for that: a plugin's page, the whole window. */
+enum class StorePictureSize(val side: Int) { PAGE(1600), WINDOW(3072) }
 
 /** A picture of the plugin store: still on its way, here, or not to be had. */
 sealed interface StorePicture {
@@ -24,7 +25,7 @@ sealed interface StorePicture {
 }
 
 /**
- * The pictures on the plugin store's cards and pages (docs/plugin-store.md), read one after the other
+ * The pictures on the plugin store's pages (docs/plugin-store.md), read one after the other
  * on [io] once they are to show ([want]), so the words are there first. [read] is the core's: the
  * picture at an address checked, from its copy kept or the network. A page's go as it is left
  * ([leavePage]). Everything else here is the main thread's.
@@ -46,6 +47,14 @@ class StorePictures(
     var opened by mutableStateOf<String?>(null)
         private set
 
+    /** The one that is off its page, over the window: [opened], and until it is back in its place once closed ([landed]). */
+    var lifted by mutableStateOf<String?>(null)
+        private set
+
+    /** Where on the screen the picture opened stands on its page; none if it isn't there (now). */
+    var place: () -> Rect? = { null }
+        private set
+
     fun at(address: String, size: StorePictureSize): StorePicture = pictures[Key(address, size)] ?: StorePicture.Coming
 
     /** The picture at [address] is to show at [size]: read if it isn't here, after those already asked for. */
@@ -64,14 +73,16 @@ class StorePictures(
         scope.launch {
             val image = withContext(io) { runCatching { read(key.address)?.let { decode(it, key.size.side) } }.getOrNull() }
             reading = null
-            if (key.size == StorePictureSize.CARD || page == pages) pictures[key] = image?.let(StorePicture::Here) ?: StorePicture.Missing
+            if (page == pages) pictures[key] = image?.let(StorePicture::Here) ?: StorePicture.Missing
             next()
         }
     }
 
-    /** The picture at [address] shown over the window. */
-    fun open(address: String) {
+    /** The picture at [address] shown over the window, from its [place] on the page. */
+    fun open(address: String, place: () -> Rect? = { null }) {
         opened = address
+        lifted = address
+        this.place = place
         want(address, StorePictureSize.WINDOW)
     }
 
@@ -80,15 +91,18 @@ class StorePictures(
         drop { it.size == StorePictureSize.WINDOW }
     }
 
+    /** The picture closed is back in its place on the page. */
+    fun landed() {
+        if (opened == null) lifted = null
+    }
+
     /** A plugin's page left: its pictures go. */
     fun leavePage() {
         pages++
         opened = null
-        drop { it.size != StorePictureSize.CARD }
+        lifted = null
+        drop { true }
     }
-
-    /** Browse opened again: cards whose picture couldn't be had ask for it again. */
-    fun askAgain() = drop { pictures[it] == StorePicture.Missing }
 
     private fun drop(which: (Key) -> Boolean) {
         wanted.removeAll(which)

@@ -324,7 +324,7 @@ fun CustomCanvasPage(vm: PocketViewModel) {
             horizontalArrangement = Arrangement.spacedBy(cancelX - importX - InfoSize.CancelWidth), verticalAlignment = Alignment.CenterVertically,
         ) {
             if (tab == 1) {
-                Box(Modifier.size(InfoSize.CancelWidth, InfoSize.CancelHeight).clickable { importer.launch(arrayOf("*/*")) }, contentAlignment = Alignment.Center) {
+                Box(Modifier.size(InfoSize.CancelWidth, InfoSize.CancelHeight).clickable { runCatching { importer.launch(arrayOf("*/*")) } }, contentAlignment = Alignment.Center) {
                     Icon(PcIcons.TabImport, tr("Import"), Modifier.size(24.dp), tint = if (c.light) Color.Black else k.ink)
                 }
             }
@@ -465,7 +465,7 @@ private fun ChoiceRow(k: CustomColors, accent: Color, onAccent: Color, label: St
 private fun SwitchRow(k: CustomColors, label: String, on: Boolean, fill: Color = k.card, onChange: (Boolean) -> Unit) {
     Box(Modifier.fillMaxWidth().height(CustomSize.Row).background(fill)) {
         Text(label, Modifier.align(Alignment.CenterStart).padding(start = CustomSize.LabelX), color = k.ink, fontSize = 15.sp, maxLines = 1)
-        Box(Modifier.align(Alignment.CenterEnd).padding(end = 12.dp)) { PocketSwitch(on, onChange) }
+        Box(Modifier.align(Alignment.CenterEnd).padding(end = 12.dp)) { PocketSwitch(on, onChange = onChange) }
     }
 }
 

@@ -80,6 +80,10 @@ fn told(shared: &Shared, e: &procraft_gpu::GpuError) -> bool {
 /// one made for the window (`reopening`: after the session's was lost or refused its canvas, the
 /// artwork then opened again on it).
 fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
+    // (the window gone already: nothing more is made for it)
+    if shared.lock().stop {
+        return Ended::Stopped;
+    }
     // the session's own device lost (perhaps while the app was away): a new one first
     if shared.lock().gpu.as_ref().is_some_and(Gpu::is_lost) {
         return Ended::Lost;
@@ -163,6 +167,10 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
         }
     };
     drop(kept);
+    // the window gone as the device was made: the canvas is made with the next one
+    if shared.lock().stop {
+        return Ended::Stopped;
+    }
     // (reopening on one made meanwhile for the session, as an export's)
     let device = device.or_else(|| reopening.then(|| shared.lock().gpu.clone()).flatten());
     match device {
@@ -185,8 +193,9 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
     if !reopening {
         // a canvas that can't be made isn't told yet: a device lost making it is made anew (the
         // artwork opened on the next as it was), and one Vulkan refuses is made on OpenGL ES, before
-        // the app says the device can't draw it
-        match shared.make_canvas_untold() {
+        // the app says the device can't draw it; one being made ahead as the artwork opened is
+        // waited for, and what went wrong there taken as if it went wrong here
+        match shared.canvas_for_window() {
             Ok(()) => {}
             Err(procraft_gpu::GpuError::Lost) => return Ended::Lost,
             Err(e) => {
@@ -200,6 +209,10 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
     }
     let queue = {
         let mut st = shared.lock();
+        // the window gone as its canvas was made or waited for: nothing is drawn into it
+        if st.stop {
+            return Ended::Stopped;
+        }
         st.reconfigure = true;
         st.needs_frame = true;
         st.gpu.as_ref().map(|g| (g.queue.clone(), g.clone()))
@@ -216,6 +229,8 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
         in_flight: crate::frame_loop::InFlight::new(overlap),
         #[cfg(target_os = "android")]
         refreshes: crate::window::Refreshes::start(),
+        #[cfg(target_os = "ios")]
+        told: Arc::clone(&shared.refreshes),
     };
     let mut pipelines_kept = false;
     let ended = crate::frame_loop::draw_loop(shared, &mut screen, || {
@@ -244,6 +259,9 @@ struct WindowScreen {
     in_flight: crate::frame_loop::InFlight<procraft_gpu::Sent>,
     #[cfg(target_os = "android")]
     refreshes: Option<crate::window::Refreshes>,
+    /// The screen's refreshes as the iPad app's display link tells them (see `told_refreshes.rs`).
+    #[cfg(target_os = "ios")]
+    told: Arc<crate::told_refreshes::ToldRefreshes>,
 }
 
 impl crate::frame_loop::Screen for WindowScreen {
@@ -275,13 +293,24 @@ impl crate::frame_loop::Screen for WindowScreen {
         self.in_flight.shown(self.gpu.sent());
     }
 
-    fn laid(&mut self, light: bool) {
-        self.in_flight.laid(light);
+    fn laid(&mut self, load: crate::frame_loop::Load) {
+        self.in_flight.laid(load);
     }
 
     #[cfg(target_os = "android")]
     fn refreshes(&mut self, drawing: bool) -> Option<crate::pacing::Timeline> {
         self.refreshes.as_ref().and_then(|r| r.timeline(drawing))
+    }
+
+    #[cfg(target_os = "ios")]
+    fn refreshes(&mut self, drawing: bool) -> Option<crate::pacing::Timeline> {
+        self.told.timeline(drawing, std::time::Instant::now())
+    }
+
+    // (the layer's three images are just what frames timed to the refreshes need)
+    #[cfg(target_os = "ios")]
+    fn image_waits_miss(&self) -> bool {
+        true
     }
 
     #[cfg(target_os = "android")]

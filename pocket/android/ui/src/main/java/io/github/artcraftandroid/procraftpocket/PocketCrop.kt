@@ -154,7 +154,7 @@ fun BoxWithConstraintsScope.CropOverlay(vm: PocketViewModel) {
 /** The card pulled up: the size (its aspect locked or not), DPI, Resample canvas, Snapping and the turn. */
 @Composable
 private fun CropCard(vm: PocketViewModel, crop: CropShown, k: CardColors, f: CardFrame) {
-    ToolCard(k, f, { vm.cropTall = it }, { CardHeader("Crop & Resize", k, f) { vm.endCrop(it) } }) {
+    ToolCard(k, f, { vm.cropTall = it }, { CardHeader("Crop & Resize", k, f) { vm.endCrop(it) } }, vm::editorLetGo) {
         val field = cropFieldWidth(f.width)
         Row(Modifier.offset(CropSize.FieldInset, CropSize.FieldsTop).height(CropSize.FieldHeight), verticalAlignment = Alignment.CenterVertically) {
             NumberField(k, "${crop.sizeWidth}", "px", Modifier.width(field).height(CropSize.FieldHeight)) { t -> t.toIntOrNull()?.let { v -> vm.changeCrop { it.cropSetSize(v.coerceAtLeast(1).toUInt(), null) } } }
@@ -187,7 +187,7 @@ private fun CropSwitchRow(k: CardColors, label: String, on: Boolean, height: Dp,
     Box(Modifier.fillMaxWidth().height(1.dp).background(k.card))
     Row(Modifier.fillMaxWidth().height(height - 1.dp).padding(start = 12.dp, end = CropSize.SwitchEnd), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), color = k.ink, fontSize = 17.sp)
-        PocketSwitch(on, onChange)
+        PocketSwitch(on, onChange = onChange)
     }
 }
 

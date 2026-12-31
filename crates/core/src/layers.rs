@@ -733,6 +733,7 @@ impl CanvasSession {
     /// Copies of the current and picked layers, together above the top of them; the copies are
     /// what is chosen then. False if there is no room for them.
     pub fn duplicate_picked(&self) -> bool {
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
@@ -745,6 +746,7 @@ impl CanvasSession {
         }
         st.doc = trial;
         note_layers(crate::message!("duplicate layers"), before.layers().len(), &st.doc);
+        st.copies_made(&pairs);
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.name_next_step(crate::message!("duplicate layers"));
             canvas.duplicate_layers(pairs, before);
@@ -778,8 +780,9 @@ impl CanvasSession {
     }
 
     /// Removes layer `id` with its mask, or a group with everything in it (one undo step); never a
-    /// locked one. The canvas keeps a layer: a group holding every layer goes with an empty layer
-    /// taking its place, and the last layer stays.
+    /// locked one. The canvas keeps a layer: a group holding every layer, the last layer with a group
+    /// beside or around it, and an only layer that can't be cleared (text, a filter) go with an empty
+    /// layer taking their place; an only layer of paint stays (its row clears it).
     pub fn delete_layer(&self, id: u64) -> bool {
         self.change(crate::message!("delete layer"), |d| {
             let id = LayerId(id);
@@ -789,7 +792,8 @@ impl CanvasSession {
             if d.delete_layer(id) {
                 return Some(());
             }
-            if d.layer(id).is_none_or(|l| l.kind != LayerKind::Group) {
+            let rows = d.layers().iter().filter(|l| l.kind != LayerKind::Mask).count();
+            if rows == 1 && d.layer(id).is_none_or(|l| l.kind != LayerKind::Group && !l.drawn_from_data()) {
                 return None;
             }
             let mut trial = d.clone();
@@ -844,6 +848,7 @@ impl CanvasSession {
 
     /// Replaces group `id` with one layer showing the same; returns the layer's id.
     pub fn flatten_group(&self, id: u64) -> Option<u64> {
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
@@ -1068,6 +1073,7 @@ impl CanvasSession {
 
     /// Blends layer or group `id` into the layer below and removes it.
     pub fn merge_down(&self, id: u64) -> bool {
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
@@ -1195,7 +1201,7 @@ impl CanvasSession {
         if st.pending_name.as_deref() != Some(BLEND_MODE_STEP) {
             return false;
         }
-        st.settle();
+        st.settle_but_beside();
         self.shared.frame(&mut st);
         true
     }
@@ -1506,6 +1512,7 @@ impl CanvasSession {
     /// A copy of layer `id` above it, and made current: an undo step called `name`, `then` seeing
     /// to the document with the copy in it. None if there is no room.
     pub(crate) fn duplicated(&self, id: u64, name: &str, then: impl FnOnce(&mut Document, LayerId)) -> Option<u64> {
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
@@ -1524,18 +1531,10 @@ impl CanvasSession {
         }
         let (copy, pairs) = st.doc.duplicate(LayerId(id))?;
         then(&mut st.doc, copy);
+        st.copies_made(&pairs);
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.name_next_step(name);
             canvas.duplicate_layers(pairs, before);
-        } else {
-            // its canvas not made yet: each copy waits for it with its layer's pixels as opened
-            let copies: Vec<_> = pairs
-                .iter()
-                .filter_map(|(from, to)| {
-                    st.pending_pixels.iter().find(|(at, _)| at == from).map(|(_, p)| (*to, p.clone()))
-                })
-                .collect();
-            st.pending_pixels.extend(copies);
         }
         st.revision += 1;
         self.shared.frame(st);
@@ -1670,10 +1669,13 @@ impl CanvasSession {
         moved: Option<Option<LayerId>>,
         f: impl FnOnce(&mut Document) -> Option<T>,
     ) -> Option<T> {
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
-        st.settle();
+        // (the document alone changes: a layer still being laid beside goes on being laid. Laid at once
+        // here, another layer chosen right after a transform held the app for seconds)
+        st.settle_but_beside();
         let before = st.doc.clone();
         let out = f(&mut st.doc)?;
         note_change(name, moved, &before, &st.doc);
@@ -1707,11 +1709,12 @@ impl CanvasSession {
         dragged: Option<LayerId>,
         f: impl FnOnce(&mut Document) -> bool,
     ) -> bool {
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
         if st.pending_name.as_deref() != Some(name) && (st.pending_doc.is_some() || name == BLEND_MODE_STEP) {
-            st.settle();
+            st.settle_but_beside();
         }
         let before = st.doc.clone();
         if !f(&mut st.doc) {
@@ -1723,7 +1726,7 @@ impl CanvasSession {
             canvas.settings_dragged(dragged);
         }
         if done {
-            st.settle();
+            st.settle_but_beside();
             note_layers(name, st.doc.layers().len(), &st.doc);
         }
         st.revision += 1;
@@ -1766,6 +1769,25 @@ pub(crate) fn note_layers(name: &str, before: usize, after: &Document) {
     use crate::trail::{Act, Name, note_named};
     let current = after.layers().iter().position(|l| l.id == after.current()).map_or(-1, |i| i as i64);
     note_named(Act::Layers, Name::step(name), [before as i64, after.layers().len() as i64, current]);
+}
+
+impl crate::State {
+    /// Layers just copied in the document (`pairs`: each layer and its copy) copied in what is kept
+    /// of them beside it and the canvas: with the canvas not made yet, each copy waits for it with
+    /// its layer's pixels as opened; and the copy of a plugin's layer whose data couldn't be read
+    /// takes no strokes either, which would lay it again without what it shows.
+    fn copies_made(&mut self, pairs: &[(LayerId, LayerId)]) {
+        if self.canvas.is_none() {
+            let opened = |id: LayerId| self.pending_pixels.iter().find(|(at, _)| *at == id).map(|(_, p)| p.clone());
+            let copies: Vec<_> = pairs.iter().filter_map(|&(from, to)| Some((to, opened(from)?))).collect();
+            self.pending_pixels.extend(copies);
+        }
+        for &(from, to) in pairs {
+            if self.layer_data_unread.contains(&from) {
+                self.layer_data_unread.insert(to);
+            }
+        }
+    }
 }
 
 impl crate::State {
@@ -2253,7 +2275,14 @@ mod tests {
         // one step: undone, the group is back with both
         assert!(s.undo().is_some());
         assert_eq!(order(&s), [g, top, bottom]);
-        // the last layer itself still stays
+        // the last layer goes too while the group is there, an empty one in its place
+        assert!(s.delete_layer(top) && s.delete_layer(bottom));
+        let layers = s.layers();
+        let left = layers.iter().find(|l| l.kind == LayerType::Paint).unwrap();
+        assert!(layers.len() == 2 && left.parent == Some(g) && ![top, bottom].contains(&left.id), "{layers:?}");
+        assert!(s.undo().is_some());
+        assert_eq!(order(&s), [g, bottom]);
+        // an only layer of paint stays
         let s = CanvasSession::new(64, 64);
         let only = s.layers().first().map(|l| l.id).unwrap_or_default();
         assert!(!s.delete_layer(only));

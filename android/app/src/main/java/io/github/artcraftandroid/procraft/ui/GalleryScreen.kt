@@ -685,10 +685,14 @@ fun GalleryScreen(vm: CanvasViewModel) {
             val density = LocalDensity.current.density
             val from = share.from?.let { r -> androidx.compose.ui.geometry.Rect(r.left / density, r.top / density, r.right / density, r.bottom / density) }
             val place = formatsPlace(from, maxWidth, maxHeight, shareCentre)
+            // (the other package holds no model: greyed, as Share is with one open)
+            val off = remember(share) {
+                CanvasViewModel.PACKAGE_LABEL.takeIf { share.artworks.any { io.github.artcraftandroid.procraft.core.holdsModel(it.dir.path) } }
+            }
             MenuPresence(sharing != null, place.origin) { look ->
                 // (under Select's Share, down with the title row; beside a swiped artwork, where it is)
                 val down = if (from == null) headerDrop else 0.dp
-                ImageFormats(Modifier.offset(x = place.left, y = place.top + down).heightIn(max = formatsMost(maxHeight, place.top + down)).then(look), place.side, place.arrowAt) { format ->
+                ImageFormats(Modifier.offset(x = place.left, y = place.top + down).heightIn(max = formatsMost(maxHeight, place.top + down)).then(look), place.side, place.arrowAt, off) { format ->
                     sharing = null
                     swiped = null
                     val animated = CanvasViewModel.Animated.entries.firstOrNull { it.title == format }
@@ -732,14 +736,14 @@ fun GalleryScreen(vm: CanvasViewModel) {
         ) { CustomCanvasScreen(vm) { newCanvas = false } }
         // only a slow artwork (a big one) shows it is being opened; a quick one just zooms in
         var slowOpening by remember { mutableStateOf(false) }
-        LaunchedEffect(vm.opening) {
+        LaunchedEffect(vm.opening || vm.picturesComing > 0) {
             slowOpening = false
-            if (vm.opening) {
+            if (vm.opening || vm.picturesComing > 0) {
                 delay(SLOW_OPENING_MS)
                 slowOpening = true
             }
         }
-        if (vm.opening && slowOpening) {
+        if ((vm.opening || vm.picturesComing > 0) && slowOpening) {
             Box(Modifier.fillMaxSize().background(Color(0x66000000)), contentAlignment = Alignment.Center) {
                 Text(tr("Opening…"), color = Pc.Text, fontSize = 17.sp)
             }
@@ -1436,9 +1440,9 @@ private fun formatsPlace(from: androidx.compose.ui.geometry.Rect?, screenWidth: 
     }
 }
 
-/** Share's formats, the animated ones last: a tap on one shares in it. Held shorter than they are ([modifier]), they scroll. */
+/** Share's formats, the animated ones last: a tap on one shares in it, but on [off], greyed. Held shorter than they are ([modifier]), they scroll. */
 @Composable
-private fun ImageFormats(modifier: Modifier, side: ArrowSide, arrowAt: Dp, onPick: (String) -> Unit) {
+private fun ImageFormats(modifier: Modifier, side: ArrowSide, arrowAt: Dp, off: String?, onPick: (String) -> Unit) {
     Popover(FormatsWidth, arrowAt, modifier, fill = Pc.GalleryPopover, side = side) {
         Box(Modifier.height(FormatsTitleHeight).padding(start = 22.dp), contentAlignment = Alignment.CenterStart) {
             Text(tr("Image Format"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold)
@@ -1449,8 +1453,8 @@ private fun ImageFormats(modifier: Modifier, side: ArrowSide, arrowAt: Dp, onPic
         ) {
             for ((i, format) in CanvasViewModel.SHARE_FORMATS.withIndex()) {
                 if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
-                Box(Modifier.fillMaxWidth().height(FormatsRow).clickable { onPick(format) }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                    Text(format, color = Pc.PanelTitle, fontSize = 17.sp)
+                Box(Modifier.fillMaxWidth().height(FormatsRow).clickable(enabled = format != off) { onPick(format) }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
+                    Text(format, color = if (format == off) Pc.ActionsDisabled else Pc.PanelTitle, fontSize = 17.sp)
                 }
             }
         }
@@ -1741,7 +1745,7 @@ private const val PLAYED_MOST = 256e6
 /** The frames of the artwork in [dir] if it is animated, at no more than [side] pixels. Slow. */
 private fun readFrames(dir: String, side: Int): PlayedFrames? {
     if (!io.github.artcraftandroid.procraft.core.artworkPlays(dir)) return null
-    val s = runCatching { io.github.artcraftandroid.procraft.core.CanvasSession.open(dir) }.getOrNull() ?: return null
+    val s = runCatching { io.github.artcraftandroid.procraft.core.CanvasSession.openToRead(dir) }.getOrNull() ?: return null
     try {
         if (s.modelInfo() != null) return readTurntable(s, side)
         val settings = s.animationSettings()?.takeIf { !it.pages } ?: return null

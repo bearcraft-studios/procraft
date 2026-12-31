@@ -19,9 +19,11 @@
 //! save: it is still read, and goes with the first save.
 //!
 //! A step's document is written without what the artwork keeps in files of its own (a plugin's
-//! layer's data, paint kept off the canvas), so a step that would have to give those back is neither
-//! kept nor opened, nor any beyond it ([`whole_steps`]): undone as read, it left the layer without
-//! its items, and the next save wrote that.
+//! layer's data, paint kept off the canvas), so each step's file names what of those the step gives
+//! back (`gives.rs`), and holds what of a layer's data no step nearer has. A step written before
+//! that is opened only if it leaves nothing out ([`whole_steps`]): undone as read, it left the layer
+//! without its items, and the next save wrote that. An index whose steps name any of it is of
+//! [`VERSION`], which the versions before don't open: they would undo such steps without it.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -32,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use procraft_engine::canvas_history::{self as kept, Pixels, Rows, Small};
 use procraft_engine::document::{Document, LayerId};
+use procraft_engine::outside::Paint;
 use procraft_gpu::{
     Canvas, Gpu, GpuError, HistoryKept, HistoryNow, HistoryPiece, PendingPiece, PiecePixels, PieceReads, StepNow,
     fresh_history_key,
@@ -42,6 +45,9 @@ use serde::{Deserialize, Serialize};
 use crate::{MobileError, State};
 
 use super::{cut_short, file_error};
+
+mod gives;
+pub(crate) use gives::Waiting;
 
 /// The history's folder in the artwork's.
 pub(crate) const FOLDER: &str = "history";
@@ -61,8 +67,18 @@ const WORTH_LETTING_GO: u64 = 1 << 20;
 const RAW_HELD: usize = 64 << 20;
 /// How many times smaller than in memory a piece not packed yet is taken to be.
 const GUESSED_SMALLER: u64 = 8;
+/// The most a step's file holds of layers' data, and a file of a layer's data whole, bytes unpacked:
+/// what a few layers may hold.
+const HERE_MOST: usize = 4 * crate::plugin_layers::MOST_DATA;
+/// The most a file says of itself, bytes of JSON: a document and names, far below it.
+const SAYS_MOST: usize = 64 << 20;
+/// The most steps an index names: a canvas keeps far fewer.
+const STEPS_MOST: usize = 1024;
 
-const VERSION: u32 = 2;
+/// An index some of whose steps give back what their documents and pixels leave out.
+const VERSION: u32 = 3;
+/// One with no such step, as every version since 0.0.9 opens it.
+const PLAIN_VERSION: u32 = 2;
 const OLD_VERSION: u32 = 1;
 
 /// [`MOST`], or what a test has in its place.
@@ -81,8 +97,15 @@ struct Index {
     /// The document's layers with the hashes of their pixels as saved with it: a save interrupted
     /// while replacing layer files can leave a different picture beside the old artwork file.
     hashes: Vec<(LayerId, u64)>,
+    /// And the plugins' layers with the hashes of their data.
+    #[serde(default)]
+    data: Vec<(LayerId, u64)>,
     canvas: Side,
     crop: Option<CropSide>,
+    /// The files that hold what steps give back whole (paint kept off the canvas, the data of a
+    /// layer of the canvas across a crop), each by the hash of what it holds.
+    #[serde(default)]
+    held: Vec<(u64, String)>,
 }
 
 /// A canvas's part of the index. The last step of each stack is the next applied.
@@ -102,6 +125,18 @@ struct CropSide {
     document: Box<Document>,
     canvas: Side,
     redo_after: Option<u64>,
+    /// What the document is written without; none in an index written before that was named.
+    #[serde(default)]
+    gives: Option<CropLists>,
+}
+
+/// What the document of the canvas across a crop holds that it is written without, by the hashes
+/// of the files that hold it ([`Index::held`]): each plugin's layer's data (none: it has none), and
+/// the paint kept off the canvas.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct CropLists {
+    data: Vec<(LayerId, Option<u64>)>,
+    outside: Vec<(LayerId, u64)>,
 }
 
 impl Index {
@@ -110,6 +145,7 @@ impl Index {
         let sides = std::iter::once(&self.canvas).chain(self.crop.as_ref().map(|c| &c.canvas));
         sides
             .flat_map(|s| s.undo.iter().chain(&s.redo).chain(&s.selection).chain(s.layers.iter().map(|(_, name)| name)))
+            .chain(self.held.iter().map(|(_, name)| name))
     }
 }
 
@@ -119,6 +155,8 @@ const INDEX: u8 = b'i';
 const STEP: u8 = b's';
 const LAYER: u8 = b'l';
 const COVERAGE: u8 = b'c';
+const PAINT: u8 = b'o';
+const DATA: u8 = b'd';
 
 /// A file of the history: [`MAGIC`], its kind, what it says of itself (JSON, deflated, after its
 /// length packed and as it is), its `parts` one after another, and the CRC-32 of all that.
@@ -148,13 +186,46 @@ fn decode<T: DeserializeOwned>(kind: u8, bytes: &[u8]) -> Option<(T, &[u8])> {
     let (packed, rest) = rest.split_first_chunk::<4>()?;
     let (json, rest) = rest.split_first_chunk::<4>()?;
     let (packed, parts) = rest.split_at_checked(u32::from_le_bytes(*packed) as usize)?;
-    let json = miniz_oxide::inflate::decompress_to_vec_with_limit(packed, u32::from_le_bytes(*json) as usize).ok()?;
+    let json = Some(u32::from_le_bytes(*json) as usize).filter(|json| *json <= SAYS_MOST)?;
+    let json = miniz_oxide::inflate::decompress_to_vec_with_limit(packed, json).ok()?;
     Some((serde_json::from_slice(&json).ok()?, parts))
 }
 
-fn step_file(step: &kept::Step) -> Result<Vec<u8>, String> {
+/// What a step's file says of itself: the step as `kept::Step` is written, field for field (the
+/// files written before have just those), its pixels and mask as the lengths of the file's parts,
+/// and what the step gives back besides (none in a file written before steps named that), whose
+/// bytes are the file's last part.
+#[derive(Serialize, Deserialize)]
+struct StepSays {
+    made: u64,
+    name: Option<String>,
+    doc: Option<Box<Document>>,
+    pixels: Vec<kept::Region<usize>>,
+    selection: Option<kept::Selection<usize>>,
+    flip: Option<(Vec<LayerId>, bool)>,
+    stores: Vec<(LayerId, Option<kept::Store>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gives: Option<gives::Lists>,
+    /// How long the bytes those are built from are: the file's last part is them deflated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    here: Option<u64>,
+}
+
+/// `bytes` deflated, for a file's part that isn't pixels (a layer's data).
+fn deflated(bytes: &[u8]) -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec(bytes, 6)
+}
+
+/// What [`deflated`] made `packed` from, `length` bytes; none if it isn't that.
+fn inflated(packed: &[u8], length: u64) -> Option<Vec<u8>> {
+    let length = usize::try_from(length).ok().filter(|length| *length <= HERE_MOST)?;
+    let bytes = miniz_oxide::inflate::decompress_to_vec_with_limit(packed, length).ok()?;
+    (bytes.len() == length).then_some(bytes)
+}
+
+fn step_file(step: &kept::Step, gives: Option<&gives::Read>) -> Result<Vec<u8>, String> {
     let mut parts: Vec<&[u8]> = step.pixels.iter().map(|r| r.pixels.0.as_slice()).collect();
-    let says = kept::Step::<usize> {
+    let says = StepSays {
         made: step.made,
         name: step.name.clone(),
         doc: step.doc.clone(),
@@ -169,21 +240,27 @@ fn step_file(step: &kept::Step) -> Result<Vec<u8>, String> {
         }),
         flip: step.flip.clone(),
         stores: step.stores.clone(),
+        gives: gives.map(|g| g.lists.clone()),
+        here: gives.map(|g| g.here.len() as u64),
     };
     if let Some(kept::Selection::Mask(mask)) = &step.selection {
         parts.push(&mask.0);
     }
+    let here = gives.map(|g| deflated(&g.here));
+    if let Some(here) = &here {
+        parts.push(here);
+    }
     encode(STEP, &says, &parts)
 }
 
-fn step_of(bytes: &[u8]) -> Option<kept::Step> {
-    let (says, mut parts) = decode::<kept::Step<usize>>(STEP, bytes)?;
+fn step_of(bytes: &[u8]) -> Option<(kept::Step, Option<gives::Read>)> {
+    let (says, mut parts) = decode::<StepSays>(STEP, bytes)?;
     let mut part = |len: usize| {
         let (part, rest) = parts.split_at_checked(len)?;
         parts = rest;
         Some(Pixels(Arc::new(part.to_vec())))
     };
-    let kept::Step { made, name, doc, pixels, selection, flip, stores } = says;
+    let StepSays { made, name, doc, pixels, selection, flip, stores, gives, here } = says;
     let pixels = pixels
         .into_iter()
         .map(|r| Some(kept::Region { layer: r.layer, rect: r.rect, pixels: part(r.pixels)? }))
@@ -193,7 +270,11 @@ fn step_of(bytes: &[u8]) -> Option<kept::Step> {
         Some(kept::Selection::Clear) => Some(kept::Selection::Clear),
         None => None,
     };
-    Some(kept::Step { made, name, doc, pixels, selection, flip, stores })
+    let gives = match gives {
+        Some(lists) => Some(gives::Read { lists, here: inflated(parts, here?)? }),
+        None => None,
+    };
+    Some((kept::Step { made, name, doc, pixels, selection, flip, stores }, gives))
 }
 
 /// A file of packed pixels alone: a layer's, or a selection's coverage.
@@ -215,6 +296,16 @@ pub(crate) struct ProjectHistory {
     canvas: HistoryKept,
     crop: Option<CropHistory>,
     hashes: Vec<(LayerId, u64)>,
+    /// The plugins' layers' data it goes with, by its hashes.
+    data: Vec<(LayerId, u64)>,
+    /// As read, until [`ProjectHistory::keep_whole`]: what the steps' files name of what they give
+    /// back, by the steps' keys, and what its files hold by its hash.
+    read: HashMap<u64, gives::Read>,
+    held: HashMap<u64, Vec<u8>>,
+    /// Those of its canvas's steps that wait for their layers' data (see `gives.rs`).
+    waiting: Vec<Arc<Waiting>>,
+    /// The keys of its canvas's steps written before steps named what they give back.
+    unlisted: HashSet<u64>,
 }
 
 /// The canvas on the other side of a crop, as it was opened, until it is gone back to.
@@ -223,10 +314,13 @@ pub(crate) struct CropHistory {
     document: Box<Document>,
     canvas: HistoryKept,
     pub(crate) redo_after: Option<u64>,
+    /// What its document is written without, as the index named it (none: one written before).
+    gives: Option<CropLists>,
+    waiting: Vec<Arc<Waiting>>,
 }
 
 impl ProjectHistory {
-    pub(super) fn steps_made(&self) -> u64 {
+    pub(crate) fn steps_made(&self) -> u64 {
         self.canvas.steps_made
     }
 
@@ -235,23 +329,48 @@ impl ProjectHistory {
         documents_of(&self.canvas).chain(self.crop.iter().flat_map(CropHistory::documents))
     }
 
-    /// Only the steps that give back all they changed ([`whole_steps`]), `doc` being the artwork's
-    /// document as it opens: every version before this one kept the others too. The canvas across a
-    /// crop goes with a step on this side of it, and where its own document isn't whole.
+    /// Its steps given what their files leave out (see `gives.rs`), `doc` being the artwork's
+    /// document as it opens, with its plugins' layers' data and the paint kept off the canvas: only
+    /// those that hold up are kept, each stack from the nearest to now. A layer's data is not put
+    /// together here: that waits until undo reaches its step ([`State::ready_step`]). The canvas
+    /// across a crop goes with a step on this side of it, and where its own document can't be made
+    /// whole.
     pub(super) fn keep_whole(&mut self, doc: &Document) {
-        fn cut(kept: &mut HistoryKept, doc: &Document) -> Steps {
-            let all = Steps { undo: kept.undo.len(), redo: kept.redo.len() };
-            let whole = whole_of(&kept.now(doc), doc, kept.step_documents());
-            kept.keep_nearest(whole.undo, whole.redo);
-            Steps { undo: all.undo - kept.undo.len(), redo: all.redo - kept.redo.len() }
+        let (mut read, held) = (std::mem::take(&mut self.read), std::mem::take(&mut self.held));
+        let hash = |id: &LayerId| {
+            let plugin = doc.layer(*id)?.plugin.as_ref()?;
+            Some(super::pixels_hash(plugin.data.as_deref().map_or(&[][..], Vec::as_slice)))
+        };
+        if self.data.iter().any(|(id, saved)| hash(id).is_some_and(|now| now != *saved)) {
+            log::warn!("undo history does not match the saved layers' data");
+            self.canvas.keep_nearest(0, 0);
+            self.crop = None;
+            return;
         }
-        let gone = cut(&mut self.canvas, doc);
+        fn cut(
+            kept: &mut HistoryKept,
+            doc: &Document,
+            read: &mut HashMap<u64, gives::Read>,
+            held: &HashMap<u64, Vec<u8>>,
+        ) -> (Steps, gives::Resolved) {
+            let all = Steps { undo: kept.undo.len(), redo: kept.redo.len() };
+            let found = gives::resolve(kept, doc, read, &mut gives::Held::new(held, doc));
+            kept.keep_nearest(found.kept.undo, found.kept.redo);
+            (Steps { undo: all.undo - kept.undo.len(), redo: all.redo - kept.redo.len() }, found)
+        }
+        let (gone, found) = cut(&mut self.canvas, doc, &mut read, &held);
+        (self.waiting, self.unlisted) = (found.waiting, found.unlisted);
         let reached = |c: &CropHistory| if c.redo_after.is_none() { gone.undo == 0 } else { gone.redo == 0 };
-        let across = self.crop.as_ref().map(|c| reached(c) && kept_whole(&c.document));
+        let across = self.crop.as_mut().map(|c| reached(c) && c.whole_document(&held));
         if across == Some(false) {
             self.crop = None;
         }
-        let beyond = self.crop.as_mut().map(|c| cut(&mut c.canvas, &c.document)).unwrap_or_default();
+        let beyond = self.crop.as_mut().map(|c| {
+            let (gone, found) = cut(&mut c.canvas, &c.document, &mut read, &held);
+            c.waiting = found.waiting;
+            gone
+        });
+        let beyond = beyond.unwrap_or_default();
         if gone != Steps::default() || beyond != Steps::default() || across == Some(false) {
             log::info!(
                 "undo history: {} undo and {} redo steps not opened (they can't give back all they changed){}",
@@ -272,6 +391,32 @@ pub(crate) struct RestoredSteps {
 }
 
 impl CropHistory {
+    /// Its document given what the index leaves out of it, from what the history's files hold;
+    /// false where that isn't all there. One written before that was named is whole only if it
+    /// leaves nothing out ([`kept_whole`]).
+    fn whole_document(&mut self, held: &HashMap<u64, Vec<u8>>) -> bool {
+        let Some(lists) = &self.gives else { return kept_whole(&self.document) };
+        let mut held = gives::Held::new(held, &self.document);
+        let mut plugins = self.document.layers().iter().filter(|l| l.plugin.is_some());
+        if !plugins.all(|l| lists.data.iter().any(|(layer, _)| *layer == l.id)) {
+            return false;
+        }
+        let data = |(id, hash): &(LayerId, Option<u64>)| match hash {
+            Some(hash) => Some((*id, Some(held.data(*hash)?))),
+            None => Some((*id, None)),
+        };
+        let Some(data) = lists.data.iter().map(data).collect::<Option<Vec<_>>>() else { return false };
+        let paint = lists.outside.iter().map(|(id, hash)| Some((*id, held.paint(*hash)?)));
+        let Some(paint) = paint.collect::<Option<Vec<_>>>() else { return false };
+        for (id, data) in data {
+            self.document.set_plugin_data(id, data);
+        }
+        for (id, paint) in paint {
+            self.document.set_outside(id, Some(paint));
+        }
+        true
+    }
+
     /// Every document it keeps.
     pub(crate) fn documents(&self) -> impl Iterator<Item = &Document> {
         std::iter::once(&*self.document).chain(documents_of(&self.canvas))
@@ -297,6 +442,8 @@ pub(crate) struct HistoryFiles {
     pieces: HashMap<u64, OnDisk>,
     /// The selections' coverage (the canvas's, and that of the one across a crop), by their hashes.
     selections: HashMap<u64, OnDisk>,
+    /// What steps give back whole ([`Index::held`]), by its hashes.
+    held: HashMap<u64, OnDisk>,
     /// The files the version kept of the artwork names, once looked up.
     previous: Option<Vec<String>>,
     /// When a history last found the storage full.
@@ -327,40 +474,63 @@ impl HistoryFiles {
 /// The undo history saved in `dir` with the artwork file naming `save`, and the files it is in. None
 /// if its index is missing, damaged or of a later version, which leaves one line in the log: the
 /// artwork opens without it. A step whose file is missing or damaged goes, with those beyond it.
-pub(super) fn read(dir: &Path, save: &str) -> Option<(ProjectHistory, HistoryFiles)> {
+pub(crate) fn read(dir: &Path, save: &str) -> Option<(ProjectHistory, HistoryFiles)> {
     let at = dir.join(FOLDER);
     let index = fs::read(at.join(index_name(save)))
         .ok()
         .and_then(|bytes| decode::<Index>(INDEX, &bytes).map(|(index, _)| index))
-        .filter(|index| index.version == VERSION);
+        .filter(|index| index.version == VERSION || index.version == PLAIN_VERSION);
     let Some(index) = index else {
         log::warn!("opening without undo history: its index is missing or damaged");
         return None;
     };
+    // a save names each step's file once, and no more than a canvas keeps
+    let sides = || std::iter::once(&index.canvas).chain(index.crop.as_ref().map(|c| &c.canvas));
+    let steps = || sides().flat_map(|side| side.undo.iter().chain(&side.redo));
+    let mut once = HashSet::new();
+    if steps().count() > STEPS_MOST || !steps().all(|name| once.insert(name)) {
+        log::warn!("opening without undo history: its index names a step twice, or too many");
+        return None;
+    }
     // (their names are our own: none reaches out of the folder)
     let names: Vec<&String> = index.files().filter(|name| !name.contains(['/', '\\', ':'])).collect();
     let read = procraft_engine::par::side_by_side(&names, |name| fs::read(at.join(name.as_str())).ok());
     let files: HashMap<&String, Vec<u8>> =
         names.iter().zip(read).filter_map(|(name, bytes)| Some((*name, bytes??))).collect();
     let mut on_disk = HistoryFiles::default();
-    let (canvas, _) = side_of(&index.canvas, &files, &mut on_disk)?;
+    let mut lists = HashMap::new();
+    let (canvas, _) = side_of(&index.canvas, &files, &mut on_disk, &mut lists)?;
     let undo_whole = canvas.undo.len() == index.canvas.undo.len();
     let redo_whole = canvas.redo.len() == index.canvas.redo.len();
     // (the canvas across a crop comes after every step on this side of it, and is nothing without
     // its layers, which no other file has)
     let crop = index.crop.as_ref().filter(|c| if c.redo_after.is_none() { undo_whole } else { redo_whole });
     let crop = crop.and_then(|c| {
-        let (canvas, lost) = side_of(&c.canvas, &files, &mut on_disk)?;
+        let (canvas, lost) = side_of(&c.canvas, &files, &mut on_disk, &mut lists)?;
         let whole = !c.document.pixel_layer_ids().any(|id| lost.contains(&id));
-        whole.then(|| CropHistory { document: c.document.clone(), canvas, redo_after: c.redo_after })
+        let (document, redo_after, gives) = (c.document.clone(), c.redo_after, c.gives.clone());
+        whole.then(|| CropHistory { document, canvas, redo_after, gives, waiting: Vec::new() })
     });
+    // what steps give back whole, each file only if it holds what its hash says
+    let mut held = HashMap::new();
+    for (hash, name) in &index.held {
+        let Some(bytes) = files.get(name) else { continue };
+        let paint = || decode::<()>(PAINT, bytes).map(|(_, part)| part.to_vec());
+        let data = || decode::<u64>(DATA, bytes).and_then(|(length, part)| inflated(part, length));
+        if let Some(part) = paint().or_else(data).filter(|part| super::pixels_hash(part) == *hash) {
+            held.insert(*hash, part);
+            on_disk.held.insert(*hash, OnDisk { file: Some(name.clone()), bytes: bytes.len() as u64 });
+        }
+    }
     log::info!(
         "opened with {} undo and {} redo steps kept, {} KB",
         canvas.undo.len(),
         canvas.redo.len(),
         files.values().map(Vec::len).sum::<usize>() >> 10
     );
-    Some((ProjectHistory { canvas, crop, hashes: index.hashes.clone() }, on_disk))
+    let (hashes, data) = (index.hashes.clone(), index.data.clone());
+    let (waiting, unlisted) = (Vec::new(), HashSet::new());
+    Some((ProjectHistory { canvas, crop, hashes, data, read: lists, held, waiting, unlisted }, on_disk))
 }
 
 /// A canvas's part of an index read from its `files`, noted in `on_disk`, with the layers that
@@ -369,6 +539,7 @@ fn side_of(
     side: &Side,
     files: &HashMap<&String, Vec<u8>>,
     on_disk: &mut HistoryFiles,
+    lists: &mut HashMap<u64, gives::Read>,
 ) -> Option<(HistoryKept, Vec<LayerId>)> {
     let mut note = |name: &String, bytes: &[u8]| {
         let key = fresh_history_key();
@@ -379,8 +550,10 @@ fn side_of(
         let mut read: Vec<(u64, kept::Step)> = Vec::with_capacity(names.len());
         for name in names.iter().rev() {
             let Some(bytes) = files.get(name) else { break };
-            let Some(step) = step_of(bytes) else { break };
-            read.push((note(name, bytes), step));
+            let Some((step, gives)) = step_of(bytes) else { break };
+            let key = note(name, bytes);
+            lists.extend(gives.map(|gives| (key, gives)));
+            read.push((key, step));
         }
         if read.len() < names.len() {
             log::warn!("{} undo history steps couldn't be read", names.len() - read.len());
@@ -398,7 +571,13 @@ fn side_of(
         }
     }
     let selection = match &side.selection {
-        Some(name) => Some(files.get(name).and_then(|bytes| pixels_of(COVERAGE, bytes))?),
+        Some(name) => {
+            let read = files.get(name).and_then(|bytes| pixels_of(COVERAGE, bytes));
+            if read.is_none() {
+                log::warn!("opening without undo history: its selection's file is missing or damaged");
+            }
+            Some(read?)
+        }
         None => None,
     };
     let (steps_made, next_plane, stores) = (side.steps_made, side.next_plane, side.stores.clone());
@@ -459,9 +638,169 @@ pub(super) fn read_old(dir: &Path, save: &str) -> Option<ProjectHistory> {
     };
     let crop = old.crop.map(|c| {
         let OldCrop { document, canvas, redo_after } = c;
-        CropHistory { document, canvas: side(canvas), redo_after }
+        CropHistory { document, canvas: side(canvas), redo_after, gives: None, waiting: Vec::new() }
     });
-    Some(ProjectHistory { canvas: side(old.canvas), crop, hashes: old.layers })
+    Some(ProjectHistory {
+        canvas: side(old.canvas),
+        crop,
+        hashes: old.layers,
+        data: Vec::new(),
+        read: HashMap::new(),
+        held: HashMap::new(),
+        waiting: Vec::new(),
+        unlisted: HashSet::new(),
+    })
+}
+
+/// The undo history saved in `dir` with the artwork file naming `save` (`old`: as a version up to
+/// 0.0.9 saved it, see [`read_old`]), and the files it is in (none of an earlier version's, which
+/// the first save writes anew).
+fn read_either(dir: &Path, save: &str, old: bool) -> (Option<ProjectHistory>, Option<HistoryFiles>) {
+    if old {
+        return (read_old(dir, save), None);
+    }
+    read(dir, save).map_or((None, None), |(history, files)| (Some(history), Some(files)))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's hold on the next undo history read begun on this thread: it waits for a word on
+    /// this (5 s at most) before it reads.
+    pub(crate) static READ_HELD: std::cell::RefCell<Option<std::sync::mpsc::Receiver<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The undo history of an artwork being opened, read on a thread of its own: 15 MB of it took 150
+/// to 270 ms to read, which the artwork's opening (and so the making of its canvas, and the
+/// reading of the brushes) waited for before anything else (#564). Whatever wants it (its canvas
+/// made, a save before then, the session's count of edits) waits for it, never under a lock the
+/// reading takes: it takes none but its own. Only the steps that give back all they changed are in
+/// it, however late it comes ([`HistoryBegun`]).
+pub(crate) struct HistoryReading {
+    read: std::sync::Mutex<Option<HistoryRead>>,
+    done: std::sync::Condvar,
+}
+
+/// What [`HistoryReading`] read.
+struct HistoryRead {
+    /// The history (none if it can't be, as [`read`] says), until taken.
+    history: Option<Arc<ProjectHistory>>,
+    /// The steps it made.
+    steps: u64,
+    /// The files it is in, until taken.
+    files: Option<HistoryFiles>,
+}
+
+/// A [`HistoryReading`] begun, that nothing can wait for or have before it is told the artwork's
+/// document as it opens ([`HistoryBegun::whole_for`]): which steps give back all they changed is
+/// known only with that ([`ProjectHistory::keep_whole`]).
+pub(super) struct HistoryBegun {
+    reading: Arc<HistoryReading>,
+    /// Where the thread reading it waits for the document (dropped, it ends: nothing wants it).
+    document: std::sync::mpsc::Sender<Document>,
+    /// What to read, where no thread could be had for it.
+    unread: Option<(PathBuf, String, bool)>,
+}
+
+impl HistoryBegun {
+    /// The reading, of the steps that give back all they changed: `doc` is the artwork's document
+    /// as it opens, with its plugins' layers' data and the paint kept off the canvas.
+    pub(super) fn whole_for(self, doc: &Document) -> Arc<HistoryReading> {
+        match self.unread {
+            Some((dir, save, old)) => self.reading.put_whole(read_either(&dir, &save, old), doc),
+            // (its thread waits for this once it has read it, and ends only after)
+            None => {
+                let _ = self.document.send(doc.clone());
+            }
+        }
+        self.reading
+    }
+}
+
+impl HistoryReading {
+    /// Begins reading the undo history saved in `dir` with the artwork file naming `save` (`old`:
+    /// as a version up to 0.0.9 saved it).
+    pub(super) fn begin(dir: &Path, save: String, old: bool) -> HistoryBegun {
+        let reading = Arc::new(HistoryReading { read: std::sync::Mutex::new(None), done: std::sync::Condvar::new() });
+        let (document, opened) = std::sync::mpsc::channel::<Document>();
+        let (on, at, named) = (Arc::clone(&reading), dir.to_path_buf(), save.clone());
+        // (what a test has turned off is its thread's own)
+        #[cfg(test)]
+        let (off, held) = (tests_only::OFF.get(), READ_HELD.with(|h| h.borrow_mut().take()));
+        let spawned = std::thread::Builder::new().name("procraft-history-read".to_owned()).spawn(move || {
+            #[cfg(test)]
+            tests_only::OFF.set(off);
+            #[cfg(test)]
+            if let Some(held) = held {
+                let _ = held.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            // (a panic reading it is a history that can't be read: the artwork opens without it)
+            let read = std::panic::catch_unwind(|| read_either(&at, &named, old)).unwrap_or((None, None));
+            if let Ok(doc) = opened.recv() {
+                on.put_whole(read, &doc);
+            }
+        });
+        HistoryBegun { reading, document, unread: spawned.is_err().then(|| (dir.to_path_buf(), save, old)) }
+    }
+
+    /// What was read put here, only the steps of it that give back all they changed (`doc`: see
+    /// [`HistoryBegun::whole_for`]); none of them if that can't be told.
+    fn put_whole(&self, (history, files): (Option<ProjectHistory>, Option<HistoryFiles>), doc: &Document) {
+        let whole = std::panic::AssertUnwindSafe(|| {
+            history.map(|mut history| {
+                history.keep_whole(doc);
+                history
+            })
+        });
+        self.put((std::panic::catch_unwind(whole).unwrap_or(None), files));
+    }
+
+    fn put(&self, (history, files): (Option<ProjectHistory>, Option<HistoryFiles>)) {
+        let steps = history.as_ref().map_or(0, ProjectHistory::steps_made);
+        *self.lock() = Some(HistoryRead { history: history.map(Arc::new), steps, files });
+        self.done.notify_all();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<HistoryRead>> {
+        self.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits until it is read; then `f` of it.
+    fn when_read<T>(&self, f: impl FnOnce(&mut HistoryRead) -> T) -> T {
+        let mut read = self.lock();
+        loop {
+            if let Some(read) = read.as_mut() {
+                return f(read);
+            }
+            read = self.done.wait(read).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// The history, once read (none if it couldn't be, or was taken).
+    pub(crate) fn history(&self) -> Option<Arc<ProjectHistory>> {
+        self.when_read(|read| read.history.clone())
+    }
+
+    /// The history, once read, taken (none after).
+    pub(crate) fn take(&self) -> Option<Arc<ProjectHistory>> {
+        self.when_read(|read| read.history.take())
+    }
+
+    /// The steps the history made, once read (none: 0).
+    pub(crate) fn steps(&self) -> u64 {
+        self.when_read(|read| read.steps)
+    }
+
+    /// The files the history is in, once read, taken (none after, and none of an earlier version's).
+    pub(super) fn take_files(&self) -> Option<HistoryFiles> {
+        self.when_read(|read| read.files.take())
+    }
+
+    /// Whether it is read.
+    #[cfg(test)]
+    pub(crate) fn is_read(&self) -> bool {
+        self.lock().is_some()
+    }
 }
 
 /// The whole history as it is now, its pixels left out.
@@ -469,8 +808,34 @@ struct Now {
     size: (u32, u32),
     canvas: HistoryNow,
     crop: Option<CropNow>,
-    /// How many of the canvas's steps may be kept at the most ([`whole_steps`]).
+    /// How many of the canvas's steps may be kept at the most: those that give back all they
+    /// change ([`gives::of`]).
     whole: Steps,
+    /// What its steps give back that their documents and pixels are written without.
+    gives: gives::SideGives,
+    extra: Extra,
+    /// The paint off the canvas of that, named as the save writes ([`Now::name_paint`]).
+    named: Named,
+}
+
+/// What steps give back whole in files of the history's own, as pieces counted into what it may
+/// take, each with its bytes: of each step by its key, and of the document across a crop; `keys`
+/// tells them from the others.
+#[derive(Default)]
+struct Extra {
+    steps: HashMap<u64, Vec<(u64, u64)>>,
+    crop: Vec<(u64, u64)>,
+    keys: HashSet<u64>,
+}
+
+/// The paint kept off the canvas the steps give back, by its hashes: each step's by its key, the
+/// document's own, that of the document across a crop, and the paint itself.
+#[derive(Default)]
+struct Named {
+    steps: HashMap<u64, Vec<(LayerId, u64)>>,
+    top: Vec<(LayerId, u64)>,
+    crop_top: Vec<(LayerId, u64)>,
+    paint: HashMap<u64, Arc<Paint>>,
 }
 
 /// The canvas across a crop.
@@ -478,9 +843,10 @@ struct CropNow {
     document: Box<Document>,
     canvas: HistoryNow,
     redo_after: Option<u64>,
-    /// How many of its steps may be kept at the most; none where it can't be kept itself (its
-    /// document isn't whole as written: [`kept_whole`]).
+    /// How many of its steps may be kept at the most; none where it can't be kept itself (paint its
+    /// document keeps off the canvas can't be read).
     whole: Option<Steps>,
+    gives: gives::SideGives,
 }
 
 impl CropNow {
@@ -504,14 +870,21 @@ struct Steps {
 #[cfg(test)]
 const EVERY: Steps = Steps { undo: usize::MAX, redo: usize::MAX };
 
-/// Whether `doc` is all there as a step's file or the index keeps it: a plugin's layer's data and
-/// paint kept off the canvas are in files of the artwork's own, which hold what the artwork has now.
-fn kept_whole(doc: &Document) -> bool {
+/// Whether a test has what holds back the steps written before they named what they give back
+/// turned off.
+fn rule_off() -> bool {
     #[cfg(test)]
     if tests_only::is_off(tests_only::Off::OnlyWholeSteps) || tests_only::is_off(tests_only::Off::NothingHeld) {
         return true;
     }
-    !doc.layers().iter().any(|l| l.plugin.is_some() || l.outside.is_some())
+    false
+}
+
+/// Whether `doc` is all there as a step's file or the index kept it before they named what it is
+/// written without: a plugin's layer's data and paint kept off the canvas are in files of the
+/// artwork's own, which hold what the artwork has now.
+fn kept_whole(doc: &Document) -> bool {
+    rule_off() || !doc.layers().iter().any(|l| l.plugin.is_some() || l.outside.is_some())
 }
 
 /// How many of a stack's steps give back all they changed once they are read back from their files,
@@ -520,7 +893,9 @@ fn kept_whole(doc: &Document) -> bool {
 /// to. A step that puts a document back gives back all of it only if that is whole as written
 /// ([`kept_whole`]), and takes the paint the layers keep off the canvas now with it; one that
 /// changes a plugin's layer's pixels leaves the layer's items as they are, to be drawn again later.
-/// None beyond such a step is counted: it is undone only once those nearer are.
+/// None beyond such a step is counted: it is undone only once those nearer are. The rule for steps
+/// written before they named what they give back, as `gives::resolve` applies it to those read.
+#[cfg(test)]
 fn whole_steps<'a>(mut doc: &'a Document, steps: impl Iterator<Item = (Option<&'a Document>, &'a [LayerId])>) -> usize {
     #[cfg(test)]
     if tests_only::is_off(tests_only::Off::OnlyWholeSteps) || tests_only::is_off(tests_only::Off::NothingHeld) {
@@ -543,6 +918,7 @@ fn whole_steps<'a>(mut doc: &'a Document, steps: impl Iterator<Item = (Option<&'
 
 /// [`whole_steps`] of both stacks of `now`, a history of `doc`'s canvas whose steps put `documents`
 /// back (see `Canvas::step_documents`).
+#[cfg(test)]
 fn whole_of(now: &HistoryNow, doc: &Document, [undo, redo]: [Vec<Option<&Document>>; 2]) -> Steps {
     fn of<'a>(doc: &'a Document, stack: &'a [StepNow], documents: Vec<Option<&'a Document>>) -> usize {
         whole_steps(doc, documents.into_iter().rev().zip(stack.iter().rev().map(|s| s.changes.as_slice())))
@@ -564,14 +940,16 @@ fn nearest(stack: &[StepNow], kept: usize) -> impl DoubleEndedIterator<Item = &S
 
 /// Pieces counted into what the history may take, each once, its bytes as `size` has them from its
 /// key and what it is raw.
-struct Room<F> {
+struct Room<'a, F> {
     most: u64,
     taken: u64,
     counted: HashSet<u64>,
     size: F,
+    /// What steps take besides their own files and the layers they need, by their keys.
+    extra: &'a HashMap<u64, Vec<(u64, u64)>>,
 }
 
-impl<F: Fn(u64, u64) -> u64> Room<F> {
+impl<F: Fn(u64, u64) -> u64> Room<'_, F> {
     /// Whether all of `pieces` (each its key and what it is raw) fit: counted if so, none if not.
     fn takes(&mut self, pieces: impl Iterator<Item = (u64, u64)>) -> bool {
         let new: Vec<(u64, u64)> = pieces.filter(|(key, _)| !self.counted.contains(key)).collect();
@@ -585,7 +963,8 @@ impl<F: Fn(u64, u64) -> u64> Room<F> {
     }
 
     fn takes_step(&mut self, step: Option<&StepNow>, layer: u64) -> bool {
-        step.is_some_and(|s| self.takes(pieces_of(s, layer)))
+        let extra = self.extra;
+        step.is_some_and(|s| self.takes(pieces_of(s, layer).chain(extra.get(&s.key).into_iter().flatten().copied())))
     }
 
     /// How many of `now`'s steps fit, the nearest first in either direction, `whole` of them at the
@@ -609,6 +988,94 @@ fn pieces_of(step: &StepNow, layer: u64) -> impl Iterator<Item = (u64, u64)> + '
 }
 
 impl Now {
+    /// The history of a canvas `size`, with the one across a crop: `whole` and `gives` as
+    /// [`gives::of`] tells them of `canvas`.
+    fn new(size: (u32, u32), canvas: HistoryNow, crop: Option<CropNow>, whole: Steps, gives: gives::SideGives) -> Now {
+        let mut extra = Extra::default();
+        let mut seen: Vec<(*const Paint, u64)> = Vec::new();
+        let mut piece = |paint: &Arc<Paint>| {
+            let at = Arc::as_ptr(paint);
+            let known = seen.iter().find(|(known, _)| *known == at).map(|(_, key)| *key);
+            let key = known.unwrap_or_else(|| {
+                seen.push((at, fresh_history_key()));
+                seen.last().map_or(0, |(_, key)| *key)
+            });
+            (key, paint.bytes())
+        };
+        // (the artwork's own files hold what its document has)
+        let own: Vec<*const Paint> = gives.top.outside.iter().map(|(_, paint)| Arc::as_ptr(paint)).collect();
+        let none = Vec::new();
+        let sides = [Some((&gives, &own)), crop.as_ref().map(|c| (&c.gives, &none))];
+        for (side, own) in sides.into_iter().flatten() {
+            for (step, given) in &side.steps {
+                let theirs = given.outside.iter().filter(|(_, paint)| !own.contains(&Arc::as_ptr(paint)));
+                let pieces: Vec<(u64, u64)> = theirs.map(|(_, paint)| piece(paint)).collect();
+                if !pieces.is_empty() {
+                    extra.steps.insert(*step, pieces);
+                }
+            }
+        }
+        if let Some(crop) = &crop {
+            let data = crop.gives.top.data.iter().filter_map(|(_, data)| data.as_ref());
+            extra.crop = data.map(|data| (fresh_history_key(), data.bytes().len() as u64)).collect();
+            extra.crop.extend(crop.gives.top.outside.iter().map(|(_, paint)| piece(paint)));
+        }
+        extra.keys = extra.steps.values().flatten().chain(&extra.crop).map(|(key, _)| *key).collect();
+        Now { size, canvas, crop, whole, gives, extra, named: Named::default() }
+    }
+
+    /// Names by its hash the paint kept off the canvas the steps give back, read back from the GPU
+    /// by now or waited for: a step whose paint can't be read isn't kept, nor those beyond it, nor
+    /// the canvas across a crop whose document's can't be.
+    fn name_paint(&mut self) {
+        fn hashes(given: &gives::Gives, paint: &mut HashMap<u64, Arc<Paint>>) -> Option<Vec<(LayerId, u64)>> {
+            let mut out = Vec::new();
+            for (id, kept) in &given.outside {
+                match kept.hash(super::pixels_hash) {
+                    Ok(Some(hash)) => {
+                        paint.insert(hash, Arc::clone(kept));
+                        out.push((*id, hash));
+                    }
+                    Ok(None) => {}
+                    Err(_) => return None,
+                }
+            }
+            Some(out)
+        }
+        fn side(now: &HistoryNow, gives: &gives::SideGives, whole: &mut Steps, named: &mut Named) {
+            for (stack, whole) in [(&now.undo, &mut whole.undo), (&now.redo, &mut whole.redo)] {
+                for (n, step) in stack.iter().rev().enumerate().take(*whole) {
+                    let Some(given) = gives.steps.get(&step.key) else { continue };
+                    match hashes(given, &mut named.paint) {
+                        Some(of) if of.is_empty() => {}
+                        Some(of) => {
+                            named.steps.insert(step.key, of);
+                        }
+                        None => {
+                            *whole = n;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut named = Named::default();
+        side(&self.canvas, &self.gives, &mut self.whole, &mut named);
+        named.top = hashes(&self.gives.top, &mut HashMap::new()).unwrap_or_default();
+        if let Some(crop) = &mut self.crop {
+            match hashes(&crop.gives.top, &mut named.paint) {
+                Some(top) => {
+                    named.crop_top = top;
+                    if let Some(whole) = &mut crop.whole {
+                        side(&crop.canvas, &crop.gives, whole, &mut named);
+                    }
+                }
+                None => crop.whole = None,
+            }
+        }
+        self.named = named;
+    }
+
     fn is_empty(&self) -> bool {
         self.canvas.undo.is_empty() && self.canvas.redo.is_empty() && self.crop.is_none()
     }
@@ -616,7 +1083,8 @@ impl Now {
     /// The steps nearest to now that come to `most` bytes or less, whole, as [`Room`] counts them;
     /// the canvas across a crop only where every step on this side of it is kept.
     fn choose(&self, most: u64, size: impl Fn(u64, u64) -> u64) -> Chosen {
-        let mut room = Room { most, taken: 0, counted: HashSet::new(), size };
+        let size = |key: u64, raw: u64| if self.extra.keys.contains(&key) { raw } else { size(key, raw) };
+        let mut room = Room { most, taken: 0, counted: HashSet::new(), size, extra: &self.extra.steps };
         let canvas = room.steps(&self.canvas, layer_bytes(self.size), self.whole);
         let crop = self.crop.as_ref().filter(|c| match c.redo_after {
             None => canvas.undo == self.canvas.undo.len(),
@@ -624,7 +1092,8 @@ impl Now {
         });
         let crop = crop.and_then(|c| {
             let (layer, whole) = (layer_bytes(c.size()), c.whole?);
-            let layers = room.takes(c.canvas.layers.iter().map(|(_, key)| (*key, layer)));
+            let own = c.canvas.layers.iter().map(|(_, key)| (*key, layer));
+            let layers = room.takes(own.chain(self.extra.crop.iter().copied()));
             layers.then(|| room.steps(&c.canvas, layer, whole))
         });
         Chosen { canvas, crop }
@@ -706,6 +1175,7 @@ impl HistoryAhead {
         let here = |p: &OnDisk| p.file.as_ref().is_none_or(|name| there.contains_key(name));
         files.pieces.retain(|_, p| here(p));
         files.selections.retain(|_, p| here(p));
+        files.held.retain(|_, p| here(p));
         HistoryAhead { files, pieces: HashMap::new(), none }
     }
 
@@ -794,41 +1264,73 @@ impl State {
     /// The history as it is now; none of a model, nor while one thing isn't part of it yet.
     fn history_now(&mut self) -> Option<Now> {
         let size = (self.doc.width(), self.doc.height());
+        let by = |waiting: &[Arc<Waiting>]| -> gives::WaitingBy {
+            waiting.iter().map(|w| ((w.made, w.undo), Arc::clone(w))).collect()
+        };
+        let unchanged = gives::Changed::new();
         let across = |c: &CropHistory| {
             let canvas = c.canvas.now(&c.document);
-            let whole = kept_whole(&c.document).then(|| whole_of(&canvas, &c.document, c.canvas.step_documents()));
-            CropNow { document: c.document.clone(), canvas, redo_after: c.redo_after, whole }
+            let (documents, numbers) = (c.canvas.step_documents(), c.canvas.step_numbers());
+            let (gives, whole) = gives::of(&c.document, &canvas, documents, numbers, &unchanged, &by(&c.waiting));
+            CropNow { document: c.document.clone(), canvas, redo_after: c.redo_after, whole: Some(whole), gives }
         };
         if self.canvas.is_none() || self.gpu.is_none() {
+            self.opened_history_read();
             let none = HistoryKept::default();
             let opened = self.opened_history.as_deref();
             let kept = opened.map_or(&none, |h| &h.canvas);
             let canvas = kept.now(&self.doc);
-            let whole = whole_of(&canvas, &self.doc, kept.step_documents());
+            let waiting = by(opened.map_or(&[][..], |h| &h.waiting));
+            let (documents, numbers) = (kept.step_documents(), kept.step_numbers());
+            let (gives, whole) = gives::of(&self.doc, &canvas, documents, numbers, &unchanged, &waiting);
             let crop = opened.and_then(|h| h.crop.as_ref()).map(across);
-            return Some(Now { size, canvas, crop, whole });
+            return Some(Now::new(size, canvas, crop, whole, gives));
         }
         if self.scene.is_some() {
             return None;
         }
+        // the changes to plugins' layers' data a canvas's steps make
+        let layer_steps = &self.layer_steps;
+        let changed_on = |canvas: &Canvas| {
+            let mut changed = gives::Changed::new();
+            for (on, made, layer, [before, after], rough) in
+                layer_steps.iter().map(crate::plugin_layers::LayerStep::change)
+            {
+                if on == canvas.id() {
+                    let data = |pieces: Option<&crate::plugin_layers::Pieces>| pieces.cloned().map(gives::Data::cut);
+                    changed.entry(made).or_default().push((layer, [data(before), data(after)], rough));
+                }
+            }
+            changed
+        };
+        // and those of its steps read back that wait for theirs as their files have it
+        let steps_waiting = &self.steps_waiting;
+        let waiting_on = |canvas: &Canvas| -> gives::WaitingBy {
+            let on = steps_waiting.iter().filter(|(on, _)| *on == canvas.id());
+            on.map(|(_, w)| ((w.made, w.undo), Arc::clone(w))).collect()
+        };
         let canvas = self.canvas.as_deref_mut()?;
         let steps_made = canvas.steps_made();
         let now = canvas.history_now(&self.doc, false);
-        let whole = whole_of(&now, &self.doc, canvas.step_documents());
+        let (changed, waiting) = (changed_on(canvas), waiting_on(canvas));
+        let (gives, whole) =
+            gives::of(&self.doc, &now, canvas.step_documents(), canvas.step_numbers(), &changed, &waiting);
         let made = |canvas: &mut Canvas, doc: &Document, redo_after: Option<u64>| {
             let now = canvas.history_now(doc, true);
-            let whole = kept_whole(doc).then(|| whole_of(&now, doc, canvas.step_documents()));
-            CropNow { document: Box::new(doc.clone()), canvas: now, redo_after, whole }
+            let (changed, waiting) = (changed_on(canvas), waiting_on(canvas));
+            let (gives, whole) =
+                gives::of(doc, &now, canvas.step_documents(), canvas.step_numbers(), &changed, &waiting);
+            CropNow { document: Box::new(doc.clone()), canvas: now, redo_after, whole: Some(whole), gives }
         };
         let crop = if let Some((canvas, doc)) = &mut self.crop_undo {
             Some(made(canvas, doc, None))
         } else if let Some((canvas, doc, after)) = self.crop_redo.as_mut().filter(|(.., after)| steps_made == *after) {
             Some(made(canvas, doc, Some(*after)))
         } else {
-            let opened = self.opened_crop.as_ref();
+            let opened = self.opened_crop.as_deref();
             opened.filter(|c| c.redo_after.is_none_or(|after| steps_made == after)).map(across)
         };
-        Some(Now { size, canvas: now, crop, whole })
+        Some(Now::new(size, now, crop, whole, gives))
     }
 
     /// What has the pieces [`State::history_now`] tells of.
@@ -911,32 +1413,126 @@ impl State {
         Ok(Captured::Kept(Box::new(Capture { now, files, pieces, selections, hashes })))
     }
 
+    /// The undo history opened with the artwork waited for, if it is still being read, and kept
+    /// as one read with it is (the canvas not made yet, a save wants it).
+    fn opened_history_read(&mut self) {
+        if let Some(reading) = self.history_reading.take() {
+            self.opened_history = reading.take();
+        }
+    }
+
+    /// The undo history opened with the artwork, waited for while it is being read; none once it
+    /// is put on the canvas.
+    pub(crate) fn opened_history(&self) -> Option<Arc<ProjectHistory>> {
+        match &self.history_reading {
+            Some(reading) => reading.history(),
+            None => self.opened_history.clone(),
+        }
+    }
+
+    /// The steps [`State::opened_history`] made (waited for while it is being read).
+    pub(crate) fn opened_history_steps(&self) -> u64 {
+        match &self.history_reading {
+            Some(reading) => reading.steps(),
+            None => self.opened_history.as_deref().map_or(0, ProjectHistory::steps_made),
+        }
+    }
+
     pub(crate) fn restore_opened_history(&mut self, hashes: &HashMap<LayerId, u64>) -> bool {
-        let Some(history) = self.opened_history.take() else { return false };
+        let opened = match self.history_reading.take() {
+            Some(reading) => reading.take(),
+            None => self.opened_history.take(),
+        };
+        let Some(history) = opened else { return false };
         if history.hashes.iter().any(|(id, hash)| hashes.get(id) != Some(hash)) {
             log::warn!("undo history does not match the saved layers");
             return false;
         }
         let size = (self.doc.width(), self.doc.height());
         let (Some(canvas), Some(gpu)) = (self.canvas.as_deref_mut(), self.gpu.as_ref()) else { return false };
-        let ProjectHistory { canvas: mut history, crop, .. } = Arc::unwrap_or_clone(history);
+        // (the board's pictures it names: the board was told the artwork's as it opened, this not waited for)
+        let pictures: Vec<u64> = history.documents().flat_map(|d| d.board.iter().map(|p| p.file)).collect();
+        let ProjectHistory { canvas: mut history, crop, waiting, unlisted, .. } = Arc::unwrap_or_clone(history);
         let (undo, redo) = (history.undo.len(), history.redo.len());
         planes_from_stores(&mut history, &self.doc, &self.pending_stores, hashes, size);
         let crop = crop.filter(|c| match c.redo_after {
             None => history.undo.len() == undo,
             Some(_) => history.redo.len() == redo,
         });
-        let numbers = |steps: &[(u64, kept::Step)]| steps.iter().map(|(_, s)| s.made).collect();
-        let restored =
-            RestoredSteps { canvas: canvas.id(), undo: numbers(&history.undo), redo: numbers(&history.redo) };
+        // (those written before steps named what they give back: see [`State::keep_layer_data`])
+        let numbers = |steps: &[(u64, kept::Step)]| -> HashSet<u64> {
+            steps.iter().filter(|(key, _)| unlisted.contains(key)).map(|(_, s)| s.made).collect()
+        };
+        let id = canvas.id();
+        let restored = RestoredSteps { canvas: id, undo: numbers(&history.undo), redo: numbers(&history.redo) };
         if let Err(e) = canvas.restore_history(gpu, history) {
             log::warn!("opening undo history: {e}");
             return false;
         }
-        self.restored_steps = Some(Box::new(restored));
-        self.opened_crop = crop;
+        canvas.hold_steps(waiting.iter().map(|w| (w.made, w.undo)));
+        self.restored_steps = Some(Box::new(restored)).filter(|r| !r.undo.is_empty() || !r.redo.is_empty());
+        self.take_waiting_steps(id, waiting);
+        self.board.history_opened(pictures);
+        self.opened_crop = crop.map(Box::new);
         self.pending_stores.clear();
         self.sync_selection();
+        true
+    }
+
+    /// Undo (`undo`), or redo, is about to take the canvas's next step. One read back from the
+    /// artwork's history that waits for its layers' data is given it first: put together from what
+    /// the layers have now and what the step's file held, and checked against its hash. False where
+    /// that doesn't hold up: nothing is changed, the step is not to be taken, and it goes with
+    /// those beyond it (all there is to undo, or to redo, and the canvas across a crop that way),
+    /// which lean on it.
+    pub(crate) fn ready_step(&mut self, undo: bool) -> bool {
+        let id = self.canvas.as_deref().map(Canvas::id);
+        if !self.steps_waiting.iter().any(|(on, w)| Some(*on) == id && w.undo == undo) {
+            return true;
+        }
+        // (queued work becomes steps first, so the next step is the one taken)
+        self.flush();
+        let Some(canvas) = self.canvas.as_deref_mut() else { return true };
+        let (id, next) = (canvas.id(), if undo { canvas.undo_step() } else { canvas.redo_step() });
+        let waits = |(on, w): &(u64, Arc<Waiting>)| *on == id && w.undo == undo && Some(w.made) == next;
+        let Some(found) = self.steps_waiting.iter().position(waits) else { return true };
+        let (_, step) = self.steps_waiting.swap_remove(found);
+        let doc = &self.doc;
+        let there = |layer: LayerId| Some(doc.layer(layer)?.plugin.as_ref()?.data.clone());
+        // (a step that changes pixels changes the data of layers that are there)
+        let built = step.built(there).filter(|built| step.document || built.iter().all(|(l, _)| there(*l).is_some()));
+        let Some(built) = built else {
+            log::error!(
+                "undo history: step {} read back doesn't hold up against the layers' data: nothing is {}, and the \
+                 steps from it on are let go",
+                step.made,
+                if undo { "undone" } else { "redone" }
+            );
+            if undo {
+                canvas.forget_undo();
+                self.crop_undo = None;
+            } else {
+                canvas.forget_redo();
+                self.crop_redo = None;
+            }
+            if self.opened_crop.as_ref().is_some_and(|c| c.redo_after.is_none() == undo) {
+                self.opened_crop = None;
+            }
+            self.forget_layer_steps();
+            return false;
+        };
+        if step.document {
+            canvas.give_step(undo, &built);
+            return true;
+        }
+        canvas.give_step(undo, &[]);
+        for (layer, data) in built {
+            let now = self.doc.layer(layer).and_then(|l| l.plugin.as_ref()).and_then(|p| p.data.clone());
+            let (before, after) = if undo { (data, now) } else { (now, data) };
+            // (the side the canvas has now is told as the step is taken)
+            let rough = step.rough.contains(&layer);
+            self.note_kept_layer_step(id, step.made, layer, before, after, (undo && rough, !undo && rough));
+        }
         true
     }
 
@@ -995,7 +1591,8 @@ impl State {
         let mut doc = (*saved.document).clone().repaired();
         // (its plugins' layers come back without their data, which is why one with any is never
         // opened: [`ProjectHistory::keep_whole`]. Were one, the layers still there keep what they have)
-        for (id, kind, data) in self.layer_data_held(true) {
+        let held = if saved.gives.is_none() { self.layer_data_held(true) } else { Vec::new() };
+        for (id, kind, data) in held {
             let bare = |p: &procraft_engine::document::PluginLayer| p.kind == kind && p.data.is_none();
             if doc.layer(id).and_then(|l| l.plugin.as_ref()).is_some_and(bare) {
                 log::error!("layer {}'s plugin data kept across a crop read back without it", id.0);
@@ -1007,17 +1604,20 @@ impl State {
                 canvas.set_resident_budget(current.resident_budget());
             }
             canvas.restore_history(gpu, saved.canvas.clone())?;
+            canvas.hold_steps(saved.waiting.iter().map(|w| (w.made, w.undo)));
             canvas.fill_rest(gpu, &doc);
             Ok(Box::new(canvas))
         });
         match made {
             Ok(canvas) => {
+                let (id, waiting) = (canvas.id(), saved.waiting.clone());
                 if let Some(after) = saved.redo_after {
                     self.crop_redo = Some((canvas, doc, after));
                 } else {
                     self.crop_undo = Some((canvas, doc));
                 }
                 self.opened_crop = None;
+                self.take_waiting_steps(id, waiting);
                 true
             }
             Err(e) => {
@@ -1124,13 +1724,14 @@ impl Capture {
     /// Writes what is new of the history into `dir`, and an index of all of it for the save `save`;
     /// nothing is left of it there if it can't all be. No file a save before wrote is touched.
     pub(super) fn write(self, dir: &Path, save: &str, beside: &Beside<'_>) -> Result<Written, MobileError> {
-        let Capture { now, files, pieces, selections, .. } = self;
+        let Capture { mut now, files, pieces, selections, .. } = self;
         let at = dir.join(FOLDER);
         fs::create_dir_all(&at).map_err(|e| writing_failed(crate::storage::noted(e)))?;
         let mut pieces = pieces
             .into_iter()
             .map(|(key, started)| Ok((key, started.finish()?)))
             .collect::<Result<HashMap<u64, HistoryPiece>, MobileError>>()?;
+        now.name_paint();
         let made = made_files(&now, &mut pieces, beside)?;
         // which are kept, now that each one's size is known (those not packed are past what fits)
         let chosen = now.choose(most(), |key, _| match (made.get(&key), files.pieces.get(&key)) {
@@ -1196,6 +1797,61 @@ impl Written {
             coverage.insert(hash, there);
         }
         self.files.selections = coverage;
+        // what the steps kept give back whole that no file of the artwork's own holds, each once by
+        // its hash: paint kept off the canvas, and the data of the layers of the document across a crop
+        let named = &now.named;
+        let keys = |side: &HistoryNow, kept: Steps| -> Vec<u64> {
+            nearest(&side.undo, kept.undo).chain(nearest(&side.redo, kept.redo)).map(|s| s.key).collect()
+        };
+        let gives_any = |side: &gives::SideGives, keys: &[u64]| {
+            keys.iter().any(|key| side.steps.get(key).is_some_and(|given| !given.is_empty()))
+        };
+        let paint_of = |keys: &[u64]| -> Vec<u64> {
+            keys.iter().filter_map(|key| named.steps.get(key)).flatten().map(|(_, hash)| *hash).collect()
+        };
+        let own: HashSet<u64> = named.top.iter().map(|(_, hash)| *hash).collect();
+        let kept = keys(&now.canvas, chosen.canvas);
+        let mut carries = gives_any(&now.gives, &kept);
+        let mut wanted: Vec<(u64, Whole<'_>)> = Vec::new();
+        let paint = |hash: u64| Some((hash, Whole::Paint(named.paint.get(&hash)?)));
+        wanted.extend(paint_of(&kept).into_iter().filter(|hash| !own.contains(hash)).filter_map(paint));
+        let mut crop_gives = None;
+        if let (Some(crop), Some(kept)) = (&now.crop, chosen.crop)
+            && crop.gives.listed
+        {
+            let kept = keys(&crop.canvas, kept);
+            let mut lists = CropLists { data: Vec::new(), outside: named.crop_top.clone() };
+            for (id, data) in &crop.gives.top.data {
+                let data = data.as_ref().map(gives::Data::bytes);
+                lists.data.push((*id, data.as_ref().map(|data| super::pixels_hash(data))));
+                wanted.extend(data.map(|data| (super::pixels_hash(&data), Whole::Data(data))));
+            }
+            let theirs = lists.outside.iter().map(|(_, hash)| *hash).chain(paint_of(&kept));
+            wanted.extend(theirs.filter_map(paint));
+            carries |= !lists.data.is_empty() || !lists.outside.is_empty() || gives_any(&crop.gives, &kept);
+            crop_gives = Some(lists);
+        }
+        let mut held: HashMap<u64, OnDisk> = HashMap::new();
+        for (hash, what) in wanted {
+            if held.contains_key(&hash) {
+                continue;
+            }
+            let there = match self.files.held.get(&hash) {
+                Some(there) => there.clone(),
+                None => {
+                    let bytes = match what {
+                        Whole::Paint(paint) => encode(PAINT, &(), &[&paint.encode().map_err(writing_failed)?]),
+                        Whole::Data(data) => encode(DATA, &(data.len() as u64), &[&deflated(&data)]),
+                    };
+                    self.put(at, save, "kept", &bytes.map_err(writing_failed)?)?
+                }
+            };
+            held.insert(hash, there);
+        }
+        let mut held_names: Vec<(u64, String)> =
+            held.iter().filter_map(|(hash, there)| Some((*hash, there.file.clone()?))).collect();
+        held_names.sort_unstable();
+        self.files.held = held;
         let [selection, across] = names;
         let canvas = self.side(&now.canvas, chosen.canvas, selection)?;
         let crop = match (&now.crop, chosen.crop) {
@@ -1203,10 +1859,19 @@ impl Written {
                 document: crop.document.clone(),
                 canvas: self.side(&crop.canvas, kept, across)?,
                 redo_after: crop.redo_after,
+                gives: crop_gives,
             }),
             _ => None,
         };
-        let index = Index { version: VERSION, hashes: beside.hashes.clone(), canvas, crop };
+        // (the versions before open an index of theirs: only where no step kept needs what they
+        // don't read)
+        let version = if carries { VERSION } else { PLAIN_VERSION };
+        let plugins = beside.doc.layers().iter().filter_map(|l| Some((l.id, l.plugin.as_ref()?)));
+        let data = plugins
+            .filter(|_| now.gives.listed)
+            .map(|(id, plugin)| (id, super::pixels_hash(plugin.data.as_deref().map_or(&[][..], Vec::as_slice))));
+        let index =
+            Index { version, hashes: beside.hashes.clone(), data: data.collect(), canvas, crop, held: held_names };
         let bytes = encode(INDEX, &index, &[]).map_err(writing_failed)?;
         self.write(at.join(&self.index), &bytes)
     }
@@ -1244,9 +1909,12 @@ fn made_files(
 ) -> Result<HashMap<u64, (&'static str, Vec<u8>)>, MobileError> {
     let drawn = |doc: &Document, id: LayerId| doc.layer(id).is_some_and(|l| l.drawn_from_data());
     let mut made = Made::default();
-    made.side(&now.canvas, now.size, pieces, &|id| (beside.layer)(id), &|id| drawn(beside.doc, id))?;
+    let paint = &now.named.steps;
+    let told = Told { gives: &now.gives, paint };
+    made.side(&now.canvas, now.size, pieces, &|id| (beside.layer)(id), &|id| drawn(beside.doc, id), &told)?;
     if let Some(crop) = &now.crop {
-        made.side(&crop.canvas, crop.size(), pieces, &|_| None, &|id| drawn(&crop.document, id))?;
+        let told = Told { gives: &crop.gives, paint };
+        made.side(&crop.canvas, crop.size(), pieces, &|_| None, &|id| drawn(&crop.document, id), &told)?;
     }
     Ok(made.files)
 }
@@ -1259,6 +1927,20 @@ struct Made {
     bytes: u64,
     waiting: Vec<(u64, kept::Step<Sorted>)>,
     held: usize,
+    /// What the steps that wait give back, as their files name it.
+    lists: HashMap<u64, gives::Read>,
+}
+
+/// What a step gives back whole, to go in a file of the history's own.
+enum Whole<'a> {
+    Paint(&'a Arc<Paint>),
+    Data(Arc<Vec<u8>>),
+}
+
+/// What a canvas's steps give back, and the paint kept off the canvas of that by its hashes.
+struct Told<'a> {
+    gives: &'a gives::SideGives,
+    paint: &'a HashMap<u64, Vec<(LayerId, u64)>>,
 }
 
 /// A region's pixels on their way to the storage.
@@ -1305,7 +1987,8 @@ impl Made {
                 None => None,
             };
             let step = kept::Step { made, name, doc, pixels, selection, flip, stores };
-            self.add(key, "step", step_file(&step))?;
+            let gives = self.lists.remove(&key);
+            self.add(key, "step", step_file(&step, gives.as_ref()))?;
         }
         Ok(())
     }
@@ -1313,7 +1996,8 @@ impl Made {
     /// Packs what of `now`'s history is new (`pieces`), the nearest steps first, until it is past
     /// what is kept: each step's pixels against what their layer has as they are put back, followed
     /// back from what it has now (`layer`) as far as that is known; never for a layer `drawn` from
-    /// other data, which may be drawn again as the artwork opens.
+    /// other data, which may be drawn again as the artwork opens. And what each gives back besides
+    /// (`told`), a layer's data against what is in effect once the steps nearer are undone.
     fn side<'a>(
         &mut self,
         now: &HistoryNow,
@@ -1321,6 +2005,7 @@ impl Made {
         pieces: &mut HashMap<u64, HistoryPiece>,
         layer: &dyn Fn(LayerId) -> Option<Cow<'a, [u8]>>,
         drawn: &dyn Fn(LayerId) -> bool,
+        told: &Told<'_>,
     ) -> Result<(), MobileError> {
         let mut whole: HashMap<LayerId, Vec<u8>> = HashMap::new();
         let needed = now.undo.iter().chain(&now.redo).flat_map(|s| &s.needs);
@@ -1343,14 +2028,23 @@ impl Made {
         };
         for stack in [&now.undo, &now.redo] {
             let mut there = Followed { layers: HashMap::new(), start: Some(&now_there), stride: size.0 as usize * 4 };
+            let mut in_effect = gives::InEffect::at_top(told.gives);
             for (n, at) in stack.iter().enumerate().rev() {
+                let given = told.gives.steps.get(&at.key);
                 let Some(HistoryPiece::Step(step)) = pieces.remove(&at.key) else {
                     // (written before, or not read: what the layers have past it isn't known here)
                     there = Followed { layers: HashMap::new(), start: None, stride: there.stride };
+                    if let Some(given) = given {
+                        in_effect.pass(given, false);
+                    }
                     continue;
                 };
                 if self.bytes > most() {
                     break;
+                }
+                if let Some(mut read) = given.and_then(|given| in_effect.pass(given, told.gives.listed)) {
+                    read.lists.outside = told.paint.get(&at.key).cloned().unwrap_or_default();
+                    self.lists.insert(at.key, read);
                 }
                 // the layers the steps packed after this one change: followed on past this one
                 let further = stack.get(..n).unwrap_or_default().iter().rev();
@@ -1495,7 +2189,7 @@ fn named_by(at: &Path, save: &str) -> Vec<String> {
 /// What a save that is in place in `dir` did with the history.
 pub(super) enum Placed {
     /// Its artwork file names the one written with it.
-    Written(Written),
+    Written(Box<Written>),
     /// None: something was under way, and what there is stays for the next save.
     Busy,
     None,
@@ -1508,6 +2202,7 @@ pub(super) fn settle(dir: &Path, files: &mut HistoryFiles, placed: Placed) {
     let mut named: HashSet<String> = HashSet::new();
     match placed {
         Placed::Written(written) => {
+            let written = *written;
             named.insert(written.index);
             *files = HistoryFiles { previous: files.previous.take(), full: None, ..written.files };
         }
@@ -1515,6 +2210,7 @@ pub(super) fn settle(dir: &Path, files: &mut HistoryFiles, placed: Placed) {
         Placed::None => {
             files.pieces.clear();
             files.selections.clear();
+            files.held.clear();
         }
     }
     // the artwork's file names an index now, or no history
@@ -1524,7 +2220,8 @@ pub(super) fn settle(dir: &Path, files: &mut HistoryFiles, placed: Placed) {
         let _ = fs::remove_dir(&at);
         return;
     }
-    named.extend(files.pieces.values().chain(files.selections.values()).filter_map(|p| p.file.clone()));
+    let kept = files.pieces.values().chain(files.selections.values()).chain(files.held.values());
+    named.extend(kept.filter_map(|p| p.file.clone()));
     let size = |name: &String| there.get(name).copied().unwrap_or(0);
     let own: u64 = named.iter().map(size).sum();
     let previous = files.previous.get_or_insert_with(|| {
@@ -1570,16 +2267,24 @@ pub(crate) mod tests_only {
         OnlyNew,
         /// A step's pixels are kept only where they differ from what their layer has.
         OnlyWhatDiffers,
-        /// Only the steps that give back all they changed are kept, and opened.
+        /// A step's file names what the step gives back besides its document and pixels: off, a
+        /// save keeps only the steps that leave nothing out, as the version before this did.
+        StepLists,
+        /// That, and of the steps written so only those that leave nothing out are kept, and opened
+        /// (as every version before that one).
         OnlyWholeSteps,
         /// That, and a layer's plugin data held against a step read back without it.
         NothingHeld,
+        /// A step read back holds up as undo reaches it: off, none does.
+        BuiltHolds,
     }
 
     thread_local! {
         /// This thread's saves keep so much of a history at the most.
         pub(crate) static MOST_HERE: Cell<Option<u64>> = const { Cell::new(None) };
         pub(crate) static OFF: Cell<Option<Off>> = const { Cell::new(None) };
+        /// The bytes of layers' data this thread has put together from steps' files.
+        pub(crate) static BUILT: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(super) fn is_off(what: Off) -> bool {
@@ -1613,6 +2318,11 @@ mod tests {
         StepNow { key, raw, changes: vec![LayerId(1)], needs }
     }
 
+    /// A history with nothing in it.
+    fn none() -> Now {
+        Now::new((0, 0), history(Vec::new(), Vec::new(), &[]), None, Steps::default(), gives::SideGives::default())
+    }
+
     fn history(undo: Vec<StepNow>, redo: Vec<StepNow>, layers: &[(u64, u64)]) -> HistoryNow {
         let layers = layers.iter().map(|&(id, key)| (LayerId(id), key)).collect();
         HistoryNow { steps_made: 9, next_plane: 0, undo, redo, layers, stores: Vec::new() }
@@ -1625,7 +2335,13 @@ mod tests {
         let raw = |_: u64, raw: u64| raw;
         // a layer 10 x 10: 400 bytes
         let undo = vec![step(1, 100, &[]), step(2, 100, &[(7, 70)]), step(3, 100, &[]), step(4, 100, &[(7, 70)])];
-        let now = Now { size: (10, 10), canvas: history(undo, vec![step(5, 100, &[])], &[]), crop: None, whole: EVERY };
+        let now = Now {
+            size: (10, 10),
+            canvas: history(undo, vec![step(5, 100, &[])], &[]),
+            crop: None,
+            whole: EVERY,
+            ..none()
+        };
         let kept = |most| now.choose(most, raw).canvas;
         assert_eq!(kept(10_000), Steps { undo: 4, redo: 1 });
         // (the layer step 4 needs is counted once, for step 2 as well)
@@ -1639,7 +2355,8 @@ mod tests {
         assert_eq!(keys(now.choose(600, raw)), [4, 70, 5]);
         assert_eq!(keys(now.choose(10_000, raw)), [4, 70, 3, 2, 1, 5]);
         // no more than give back all they changed, whatever fits
-        let fewer = Now { size: now.size, canvas: now.canvas.clone(), crop: None, whole: Steps { undo: 2, redo: 0 } };
+        let fewer =
+            Now { size: now.size, canvas: now.canvas.clone(), crop: None, whole: Steps { undo: 2, redo: 0 }, ..none() };
         assert_eq!(fewer.choose(10_000, raw).canvas, Steps { undo: 2, redo: 0 });
         let kept: Vec<u64> = fewer.pieces(fewer.choose(10_000, raw)).into_iter().map(|(key, _)| key).collect();
         assert_eq!(kept, [4, 70, 3]);
@@ -1652,10 +2369,11 @@ mod tests {
             canvas: across.clone(),
             redo_after,
             whole: Some(EVERY),
+            gives: gives::SideGives::default(),
         };
         let undo = vec![step(1, 100, &[]), step(2, 100, &[])];
         let canvas = history(undo, vec![step(5, 100, &[])], &[]);
-        let mut now = Now { size: (10, 10), canvas, crop: Some(crop(None)), whole: EVERY };
+        let mut now = Now { size: (10, 10), canvas, crop: Some(crop(None)), whole: EVERY, ..none() };
         assert_eq!(now.choose(1200, raw).crop, Some(Steps { undo: 1, redo: 0 }));
         assert_eq!(now.choose(1199, raw).crop, Some(Steps::default()), "its layers, and no step of it");
         assert_eq!(now.choose(1099, raw).crop, None, "nothing without its layers");
@@ -1684,8 +2402,26 @@ mod tests {
             flip: None,
             stores: vec![(LayerId(1), Some(kept::Store { kind: 1, planes: vec![LayerId(5), LayerId(6)] }))],
         };
-        let file = step_file(&step).unwrap();
-        let back = step_of(&file).unwrap();
+        let file = step_file(&step, None).unwrap();
+        let (back, gives) = step_of(&file).unwrap();
+        assert!(gives.is_none());
+        // with what it gives back besides, which the versions before read past
+        let lists = gives::Lists {
+            data: vec![(LayerId(2), gives::DataKept::Built { hash: 7, from: vec![gives::Run::Here(3)] })],
+            outside: vec![(LayerId(1), 9)],
+            rough: vec![LayerId(2)],
+        };
+        let gives = gives::Read { lists, here: vec![1, 2, 3] };
+        let with = step_file(&step, Some(&gives)).unwrap();
+        let (back_with, read) = step_of(&with).unwrap();
+        assert!(read.as_ref() == Some(&gives) && back_with.made == 4);
+        // the bytes a layer's data is built from are kept deflated
+        let zeros = gives::Read { lists: gives::Lists::default(), here: vec![0; 100_000] };
+        let small = step_file(&step, Some(&zeros)).unwrap();
+        assert!(small.len() < file.len() + 2000, "{} B for 100 000 zeros", small.len());
+        assert!(step_of(&small).unwrap().1.unwrap() == zeros);
+        assert!(back_with.pixels[0].pixels.0 == pixels.0);
+        assert_eq!(decode::<kept::Step<usize>>(STEP, &with).unwrap().0.made, 4, "as the versions before read it");
         assert_eq!((back.made, back.name.as_deref(), back.doc.as_deref()), (4, Some("Stroke"), step.doc.as_deref()));
         assert_eq!(back.pixels[0].rect, [1, 2, 11, 7]);
         assert_eq!(back.pixels[0].pixels.0, pixels.0);
@@ -1702,5 +2438,127 @@ mod tests {
         assert!(pixels_of(LAYER, &file).is_none());
         assert!(pixels_of(COVERAGE, &pixels_file(LAYER, &pixels).unwrap()).is_none());
         assert!(step_of(&vec![0; file.len()]).is_none());
+    }
+
+    /// Bytes that look like nothing in particular, the same each time.
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut z = seed;
+        let next = |_| {
+            z = z.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (z >> 33) as u8
+        };
+        (0..len).map(next).collect()
+    }
+
+    /// A layer of a plugin's with 15 MB of data and a hundred steps to undo, each a stroke less of
+    /// it, as a save leaves them: opening puts none of the steps' data together and holds only
+    /// what their files hold (the version before put every step's together and held them all, here
+    /// 100 times about half the data, and cut each again with the session held), every step is
+    /// offered, and each is put together as undo reaches it from what the layer has then, checked:
+    /// against other data it doesn't hold up. Prints what opening takes, and what putting them all
+    /// together takes.
+    #[test]
+    fn a_large_layers_steps_open_without_their_data_put_together() {
+        let dir = std::env::temp_dir().join(format!("procraft-history-large-{}", std::process::id()));
+        let at = dir.join(FOLDER);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&at).unwrap();
+        let (steps, stroke) = (100usize, 100_000usize);
+        let top = noise(15 << 20, 5);
+        let hash = crate::project::pixels_hash;
+        let mut doc = Document::new(64, 64);
+        let id = doc.add_plugin_layer("x.vector".to_owned(), "Vector");
+        doc.set_plugin_data(id, Some(Arc::new(top.clone())));
+        // the nth step undone leaves the layer n strokes shorter
+        let length = |n: usize| top.len() - n * stroke;
+        let mut names = Vec::new();
+        for n in 1..=steps {
+            let step = kept::Step {
+                made: (steps - n + 1) as u64,
+                name: None,
+                doc: None,
+                pixels: vec![kept::Region { layer: id, rect: [0, 0, 1, 1], pixels: Pixels::bytes(&[0; 4]) }],
+                selection: None,
+                flip: None,
+                stores: Vec::new(),
+            };
+            let from = vec![gives::Run::Same(0, length(n) as u64)];
+            let data = vec![(id, gives::DataKept::Built { hash: hash(&top[..length(n)]), from })];
+            let gives = gives::Read { lists: gives::Lists { data, ..Default::default() }, here: Vec::new() };
+            let name = format!("s-{n}.step");
+            fs::write(at.join(&name), step_file(&step, Some(&gives)).unwrap()).unwrap();
+            names.push(name);
+        }
+        names.reverse();
+        let canvas = Side {
+            steps_made: steps as u64,
+            next_plane: 0,
+            undo: names,
+            redo: Vec::new(),
+            selection: None,
+            layers: Vec::new(),
+            stores: Vec::new(),
+        };
+        let data = vec![(id, hash(&top))];
+        let index = Index { version: VERSION, hashes: Vec::new(), data, canvas, crop: None, held: Vec::new() };
+        fs::write(at.join(index_name("s")), encode(INDEX, &index, &[]).unwrap()).unwrap();
+
+        tests_only::BUILT.set(0);
+        let began = Instant::now();
+        let (mut history, _) = read(&dir, "s").unwrap();
+        history.keep_whole(&doc);
+        let opened = began.elapsed();
+        assert_eq!(history.canvas.undo.len(), steps, "every step is opened");
+        assert_eq!(history.waiting.len(), steps, "each waits for its layer's data");
+        assert_eq!(tests_only::BUILT.get(), 0, "none of the steps' data is put together as the artwork opens");
+        let held: usize = history.waiting.iter().map(|w| w.bytes()).sum();
+        assert!(held <= 1 << 20, "the steps hold {held} B of the layer's data");
+        // as undo reaches each, the nearest first: from what the layer has then
+        let began = Instant::now();
+        let mut there = Arc::new(top.clone());
+        let mut all = 0;
+        for (n, step) in history.waiting.iter().enumerate() {
+            let built = step.built(|_| Some(Some(Arc::clone(&there)))).unwrap();
+            let data = built[0].1.clone().unwrap();
+            assert!(data[..] == top[..length(n + 1)], "step {n}");
+            all += data.len();
+            there = data;
+        }
+        let each = began.elapsed() / steps as u32;
+        eprintln!(
+            "large layer: {} MB of data, {steps} steps: opened in {opened:?}, 0 B of the steps' data put together, \
+             {held} B held; before, all put together and held at once: {} MB; a step put together as undo \
+             reaches it: {each:?}",
+            top.len() >> 20,
+            all >> 20
+        );
+        assert_eq!(tests_only::BUILT.get(), all as u64);
+        assert!(all > steps * top.len() / 2);
+        // against other data than it was written for, or none: it doesn't hold up
+        let other = Arc::new(noise(top.len(), 6));
+        assert!(history.waiting[0].built(|_| Some(Some(Arc::clone(&other)))).is_none());
+        assert!(history.waiting[0].built(|_| Some(None)).is_none());
+        assert!(history.waiting[0].built(|_| None).is_none());
+        // an index that names a step's file twice is no save's: the artwork opens without history
+        let twice = Side {
+            steps_made: 2,
+            next_plane: 0,
+            undo: vec!["s-1.step".to_owned(); 2],
+            redo: Vec::new(),
+            selection: None,
+            layers: Vec::new(),
+            stores: Vec::new(),
+        };
+        let index = Index {
+            version: VERSION,
+            hashes: Vec::new(),
+            data: Vec::new(),
+            canvas: twice,
+            crop: None,
+            held: Vec::new(),
+        };
+        fs::write(at.join(index_name("t")), encode(INDEX, &index, &[]).unwrap()).unwrap();
+        assert!(read(&dir, "t").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

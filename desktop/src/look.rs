@@ -185,10 +185,15 @@ pub mod pc {
         } else {
             (26.0, 14.0)
         };
-        let needs = |(tool, action): (f32, f32)| {
-            BAR_MARGIN * 2.0 + GALLERY_WIDTH + (BAR_BUTTON_WIDTH + action) * 4.0 + BAR_BUTTON_WIDTH * 5.0 + tool * 4.0
-        };
-        [measured, (8.0, 14.0)].into_iter().find(|&gaps| needs(gaps) <= width).unwrap_or((2.0, 4.0))
+        [measured, (8.0, 14.0)].into_iter().find(|&gaps| bar_needs(gaps) <= width).unwrap_or(TIGHTEST)
+    }
+
+    /// The gaps of the narrowest bar.
+    pub const TIGHTEST: (f32, f32) = (2.0, 4.0);
+
+    /// The width it takes for the bar's two ends not to meet, its buttons (`tool`, `action`) apart.
+    pub fn bar_needs((tool, action): (f32, f32)) -> f32 {
+        BAR_MARGIN * 2.0 + GALLERY_WIDTH + (BAR_BUTTON_WIDTH + action) * 4.0 + BAR_BUTTON_WIDTH * 5.0 + tool * 4.0
     }
 }
 
@@ -740,6 +745,19 @@ pub fn take_fitted() -> Vec<(String, bool)> {
 
 /// Text of one weight, `size` points, wrapped `width` wide, laid out to be drawn.
 pub fn wrapped(painter: &Painter, text: &str, size: f32, weight: Weight, colour: Color32, width: f32) -> TextLayout {
+    wrapped_rows(painter, text, size, weight, colour, width, usize::MAX)
+}
+
+/// [`wrapped`], in at most `rows` lines, what doesn't fit cut off with an ellipsis.
+pub fn wrapped_rows(
+    painter: &Painter,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    colour: Color32,
+    width: f32,
+    rows: usize,
+) -> TextLayout {
     let mut job = LayoutJob::default();
     let format = TextFormat {
         font_id: weight.font(size),
@@ -749,7 +767,65 @@ pub fn wrapped(painter: &Painter, text: &str, size: f32, weight: Weight, colour:
     };
     job.append(text, 0.0, format);
     job.wrap.max_width = width;
+    job.wrap.max_rows = rows;
     layout_job(painter, job)
+}
+
+/// Some of a text's words, in a style of their own.
+pub struct Span<'a> {
+    pub text: &'a str,
+    pub weight: Weight,
+    pub ink: Color32,
+    pub italic: bool,
+    pub underline: bool,
+    /// In a fixed-width face on this fill: code.
+    pub code: Option<Color32>,
+}
+
+impl<'a> Span<'a> {
+    pub fn new(text: &'a str, weight: Weight, ink: Color32) -> Span<'a> {
+        Span { text, weight, ink, italic: false, underline: false, code: None }
+    }
+}
+
+/// `spans` one after another, wrapped together `width` wide, their lines `line_height` apart.
+pub fn wrapped_spans(painter: &Painter, spans: &[Span], size: f32, line_height: f32, width: f32) -> TextLayout {
+    let mut job = LayoutJob::default();
+    for span in spans {
+        let format = TextFormat {
+            font_id: if span.code.is_some() { FontId::monospace(size * 0.92) } else { span.weight.font(size) },
+            color: span.ink,
+            background: span.code.unwrap_or(Color32::TRANSPARENT),
+            italics: span.italic,
+            underline: if span.underline { egui::Stroke::new(1.0, span.ink) } else { egui::Stroke::NONE },
+            extra_letter_spacing: if span.code.is_some() { 0.0 } else { TRACKING * size },
+            valign: egui::Align::Center,
+            ..Default::default()
+        };
+        job.append(span.text, 0.0, format);
+    }
+    job.wrap.max_width = width;
+    // laid out in the font's own line height, then set apart: a line under words, and code's fill,
+    // go by a line's height, and would be far below them
+    match layout_job(painter, job.clone()) {
+        TextLayout::Shaped { .. } => {
+            job.sections.iter_mut().for_each(|section| section.format.line_height = Some(line_height));
+            layout_job(painter, job)
+        }
+        TextLayout::Galley(galley) => {
+            let mut galley = (*galley).clone();
+            let scale = galley.pixels_per_point;
+            let mut bounds = Rect::NOTHING;
+            for (i, row) in galley.rows.iter_mut().enumerate() {
+                let y = i as f32 * line_height + (line_height - row.row.size.y) / 2.0;
+                row.pos.y = (y * scale).round() / scale;
+                bounds = bounds.union(row.row.visuals.mesh_bounds.translate(row.pos.to_vec2()));
+            }
+            galley.mesh_bounds = bounds;
+            galley.rect.max.y = galley.rows.len() as f32 * line_height;
+            TextLayout::Galley(Arc::new(galley))
+        }
+    }
 }
 
 /// Text wrapped `width` wide with its lines centred (about x = 0 where it is drawn) and
@@ -831,6 +907,22 @@ impl TextLayout {
             Self::Galley(galley) => galley.size(),
             Self::Shaped { size, .. } => *size,
         }
+    }
+
+    /// Which character is at `at` (from its corner), if one is; none for text drawn by the system's
+    /// shaping, which doesn't say.
+    pub fn char_at(&self, at: egui::Vec2) -> Option<usize> {
+        let Self::Galley(galley) = self else { return None };
+        let mut before = 0;
+        for row in &galley.rows {
+            let inside = at - row.pos.to_vec2();
+            if (0.0..row.row.size.y).contains(&inside.y) {
+                let over = |g: &egui::epaint::text::Glyph| (0.0..g.advance_width).contains(&(inside.x - g.pos.x));
+                return row.row.glyphs.iter().position(over).map(|i| before + i);
+            }
+            before += row.row.glyphs.len() + usize::from(row.ends_with_newline);
+        }
+        None
     }
 }
 
@@ -1103,6 +1195,12 @@ pub fn icon_ink(texture: egui::TextureId) -> Option<Rect> {
     ICON_INK.with(|icons| icons.borrow().get(&texture).copied())
 }
 
+/// Where `icon`'s ink is, in parts of its width and height.
+#[cfg(test)]
+pub fn ink_of(icon: &Icon) -> Rect {
+    picture_ink(&raster_icon(icon, 24 * 8))
+}
+
 /// Where a picture's ink is, in parts of its width and height.
 #[cfg(test)]
 fn picture_ink(image: &egui::ColorImage) -> Rect {
@@ -1261,11 +1359,64 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     curve(y1, y2, s)
 }
 
+/// What a press on something that can be held turned out to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Press {
+    Tap,
+    Hold,
+}
+
+/// How long a button is pressed to be held, seconds.
+const HOLD_S: f64 = 0.5;
+
+/// A press on `rect`: tapped as it is let go, or held as soon as it has been down long enough (let
+/// go then, it is no tap). `id` tells it from the others shown.
+pub(crate) fn tap_or_hold(ui: &egui::Ui, rect: egui::Rect, id: egui::Id) -> Option<Press> {
+    let response = ui.interact(rect, id, egui::Sense::click());
+    let since = id.with("pressed");
+    let now = ui.input(|i| i.time);
+    // when it went down, and whether the hold has been told
+    let (down, held) = ui.data(|d| d.get_temp::<(f64, bool)>(since)).unwrap_or((now, false));
+    if response.is_pointer_button_down_on() {
+        let holds = !held && now - down >= HOLD_S;
+        ui.data_mut(|d| d.insert_temp(since, (down, held || holds)));
+        if !held && !holds {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(HOLD_S - (now - down)));
+        }
+        return holds.then_some(Press::Hold);
+    }
+    ui.data_mut(|d| d.remove_temp::<(f64, bool)>(since));
+    (response.clicked() && !held).then_some(Press::Tap)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::{font_named, fonts_follow_language, linux_fonts, pc, recolour, spring};
+
+    /// Lines are as far apart as asked, each no taller than its font: the line under a link is near
+    /// its words, not down at the next line's.
+    #[test]
+    fn a_line_under_words_stays_near_them_however_far_apart_the_lines_are() {
+        painted(|painter| {
+            let span = super::Span {
+                underline: true,
+                ..super::Span::new("one two three four", super::Weight::Regular, egui::Color32::RED)
+            };
+            let laid = super::wrapped_spans(painter, &[span], 15.0, 40.0, 60.0);
+            let super::TextLayout::Galley(galley) = &laid else { panic!("plain words") };
+            assert!(galley.rows.len() > 1);
+            assert_eq!(laid.size().y, galley.rows.len() as f32 * 40.0);
+            for pair in galley.rows.windows(2) {
+                assert!((pair[1].pos.y - pair[0].pos.y - 40.0).abs() <= 1.0);
+            }
+            for row in &galley.rows {
+                let lowest = row.row.visuals.mesh.vertices.iter().map(|v| v.pos.y).fold(0.0, f32::max);
+                assert!(lowest < 24.0, "{lowest}");
+            }
+        });
+    }
 
     /// A language picked in Advanced settings installs the fonts again only where its characters
     /// want another system font first: to or from Chinese, Japanese or Korean.
@@ -1687,5 +1838,39 @@ mod tests {
         assert!((0..100).any(|i| spring(0.3, 0.75, 0.0, i as f32 / 100.0) > 1.0));
         // damped enough, it doesn't
         assert!((0..100).all(|i| spring(0.3, 1.2, 0.0, i as f32 / 100.0) <= 1.0));
+    }
+
+    /// A press let go early is a tap; one kept down is held once, told while it is down, and no tap
+    /// as it lifts; the next press starts over.
+    #[test]
+    fn a_press_is_a_tap_or_a_hold() {
+        use crate::look::{Press, tap_or_hold};
+        use egui::{Event, PointerButton, RawInput, Rect, pos2, vec2};
+        let ctx = egui::Context::default();
+        let button = Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 40.0));
+        let mut told = Vec::new();
+        for step in 0..160 {
+            let press = |pressed| Event::PointerButton {
+                pos: button.center(),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let events = match step {
+                1 => vec![Event::PointerMoved(button.center())],
+                10 | 40 | 120 => vec![press(true)],
+                20 | 90 | 130 => vec![press(false)],
+                _ => Vec::new(),
+            };
+            let time = Some(f64::from(step) / 60.0);
+            let raw = RawInput { screen_rect: Some(Rect::EVERYTHING), time, events, ..RawInput::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                if let Some(p) = tap_or_hold(ui, button, egui::Id::unique("button under test")) {
+                    told.push((step, p));
+                }
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(told, [(20, Press::Tap), (70, Press::Hold), (130, Press::Tap)]);
     }
 }

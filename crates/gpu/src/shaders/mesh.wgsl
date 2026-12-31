@@ -23,6 +23,10 @@ struct View {
     c2: vec4<f32>,
     // how many lights there are
     counts: vec4<f32>,
+    // the environment's axes from the camera's: three rows
+    turn0: vec4<f32>,
+    turn1: vec4<f32>,
+    turn2: vec4<f32>,
 }
 
 struct Part {
@@ -70,6 +74,9 @@ struct Out {
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) eye: vec3<f32>,
+    // the same place in the texture, never past the triangle's edge where a pixel's middle is
+    // (its samples being on it): what the textures are read at
+    @location(3) @interpolate(perspective, centroid) inside: vec2<f32>,
 }
 
 @vertex
@@ -80,7 +87,13 @@ fn vs_main(v: In) -> Out {
     // texture rows run down, files' v up
     o.uv = vec2<f32>(v.uv.x, 1.0 - v.uv.y);
     o.eye = (view.view * vec4<f32>(v.position, 1.0)).xyz;
+    o.inside = o.uv;
     return o;
+}
+
+// a direction in the camera's space as the environment's own
+fn turned(d: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(view.turn0.xyz, d), dot(view.turn1.xyz, d), dot(view.turn2.xyz, d));
 }
 
 fn irradiance(n: vec3<f32>) -> vec3<f32> {
@@ -154,14 +167,14 @@ fn fs_main(i: Out) -> @location(0) vec4<f32> {
     let dp2 = -dpdy(i.eye);
     let duv1 = dpdx(file_uv);
     let duv2 = -dpdy(file_uv);
-    let bump = textureSample(normal_map, albedo_smp, i.uv).rgb;
-    let occlusion = textureSample(occlusion_map, albedo_smp, i.uv).r;
-    let painted = textureSample(albedo, albedo_smp, i.uv);
+    let bump = textureSample(normal_map, albedo_smp, i.inside).rgb;
+    let occlusion = textureSample(occlusion_map, albedo_smp, i.inside).r;
+    let painted = textureSample(albedo, albedo_smp, i.inside);
     let color = painted.rgb + part.base.rgb * (1.0 - painted.a);
     let albedo_lin = pow(max(color, vec3<f32>(0.0)), vec3<f32>(2.2));
     // a painted channel's grey over the material's value, as far as it covers
-    let rm = textureSample(roughness_map, albedo_smp, i.uv);
-    let mm = textureSample(metallic_map, albedo_smp, i.uv);
+    let rm = textureSample(roughness_map, albedo_smp, i.inside);
+    let mm = textureSample(metallic_map, albedo_smp, i.inside);
     let grey = vec3<f32>(0.2126, 0.7152, 0.0722);
     let roughness = part.material.x * (1.0 - rm.a) + dot(rm.rgb, grey);
     let metallic = part.material.y * (1.0 - mm.a) + dot(mm.rgb, grey);
@@ -187,10 +200,10 @@ fn fs_main(i: Out) -> @location(0) vec4<f32> {
     }
     // the environment: diffuse light from its irradiance, reflections from the prefiltered cube
     let nv = clamp(dot(n, v), 1e-5, 1.0);
-    let reflected = radiance_in(textureSampleLevel(radiance, radiance_smp, reflect(-v, n), r * view.params.y));
+    let reflected = radiance_in(textureSampleLevel(radiance, radiance_smp, turned(reflect(-v, n)), r * view.params.y));
     let split = textureSample(brdf, brdf_smp, vec2<f32>(nv, r)).rg;
     let fr = f0 + (max(vec3<f32>(1.0 - r), f0) - f0) * pow(1.0 - nv, 5.0);
-    let ambient = (1.0 - fr) * (1.0 - metallic) * albedo_lin * irradiance(n) + reflected * (fr * split.x + split.y);
+    let ambient = (1.0 - fr) * (1.0 - metallic) * albedo_lin * irradiance(turned(n)) + reflected * (fr * split.x + split.y);
     // the environment's light kept out of creases
     let reach = select(1.0, occlusion, part.material.w > 0.5);
     return finish(lo + ambient * reach);
@@ -209,7 +222,7 @@ fn vs_backdrop(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 fn fs_backdrop(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(pos.x / view.params.z * 2.0 - 1.0, 1.0 - pos.y / view.params.w * 2.0);
     let ray = normalize(vec3<f32>(ndc.x / view.projection.x, ndc.y / view.projection.y, -1.0));
-    return finish(irradiance(ray));
+    return finish(irradiance(turned(ray)));
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {

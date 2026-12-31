@@ -445,11 +445,11 @@ fun FloatingColors(vm: CanvasViewModel, maxWidth: Dp, maxHeight: Dp) {
     // kept on the screen, and clear of the side bar as the panels are
     val (x, y) = floatingPlace(vm, at, FloatingWidth * k, height * k, maxWidth, maxHeight)
     // all of it drawn at the floating windows' size, placed in the window's pixels
-    PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING) {
+    PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING, drawn = true) {
     Popover(
         FloatingWidth,
         0.dp,
-        Modifier.offset { androidx.compose.ui.unit.IntOffset(x, y) }.height(height).pointerInput(Unit) {
+        Modifier.offset { androidx.compose.ui.unit.IntOffset(x, y) }.drawnAtHeldPart(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING).height(height).pointerInput(Unit) {
             // the canvas under it takes no touch (a move stays unconsumed: the grabber's drag gives up
             // on one consumed before it has gone far enough)
             awaitEachGesture { awaitFirstDown().consume() }
@@ -542,11 +542,11 @@ private fun FloatingPicker(vm: CanvasViewModel, c: ColorPick, m: ModelColor, max
     val k = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING)
     val ringed = vm.colourModel == ColourModel.HSB && Pc.picker?.huePoint?.invoke(c.hue) != null
     val (x, y) = floatingPlace(vm, at, FloatingWidth * k, height * k, maxWidth, maxHeight)
-    PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING) {
+    PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING, drawn = true) {
         Popover(
             FloatingWidth,
             0.dp,
-            Modifier.offset { androidx.compose.ui.unit.IntOffset(x, y) }.height(height).pointerInput(Unit) {
+            Modifier.offset { androidx.compose.ui.unit.IntOffset(x, y) }.drawnAtHeldPart(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING).height(height).pointerInput(Unit) {
                 awaitEachGesture { awaitFirstDown().consume() }
             },
             side = ArrowSide.NONE,
@@ -602,6 +602,7 @@ internal fun FloatingClose(modifier: Modifier, onClose: () -> Unit) {
 }
 
 /** Palettes floating: Compact or Cards, then each palette as a card of swatches six to a row, or as named tiles two to a row. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FloatingPalettes(vm: CanvasViewModel, c: ColorPick) {
     var renaming by remember { mutableStateOf<Int?>(null) }
@@ -624,6 +625,7 @@ private fun FloatingPalettes(vm: CanvasViewModel, c: ColorPick) {
         overscrollEffect = rememberScrollEdges(),
     ) {
         itemsIndexed(vm.palettes) { i, p ->
+            val held = remember { HeldSwatch() }
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(FloatingGroup)) {
                 PaletteHeader(p.name, i == vm.defaultPalette, floating = true, renaming == i, { renaming = i }, { vm.renamePalette(i, it); renaming = null }) { PaletteMenu(vm, i) }
                 if (vm.paletteCards) {
@@ -632,11 +634,14 @@ private fun FloatingPalettes(vm: CanvasViewModel, c: ColorPick) {
                 } else for (row in 0 until (p.colors.size + 5) / 6) {
                     Row {
                         for (col in 0 until 6) {
-                            val rgb = p.colors.getOrNull(row * 6 + col)
+                            val slot = row * 6 + col
+                            val rgb = p.colors.getOrNull(slot)
                             Box(
                                 Modifier.weight(1f).height(40.dp).background(if (rgb != null) rgbColor(rgb) else Pc.EmptySlot)
-                                    .then(if (rgb != null) Modifier.clickable { c.setRgb(rgb) } else Modifier),
-                            )
+                                    .then(if (rgb != null) Modifier.combinedClickable(onClick = { c.setRgb(rgb) }, onLongClick = { held.hold(slot) }) else Modifier),
+                            ) {
+                                SwatchMenu(held, slot, onSet = { vm.setSwatch(i, slot, c.rgb()) }, onClear = { vm.setSwatch(i, slot, null) })
+                            }
                         }
                     }
                 }
@@ -655,16 +660,31 @@ private val CompactHexField = Color(0xFF343434)
 /**
  * The compact colour picker other screens open (Custom Canvas's background): "Colors", a picker
  * per mode and the mode tabs as icons, 260 wide; no swatches, history or palette. Held shorter than
- * it is ([modifier]: a phone on its side), the picker scrolls between the title and the tabs.
+ * it is ([modifier]: a phone on its side), the picker scrolls between the title and the tabs. With the
+ * colour as it opened ([before]), that shows beside the colour now at the title's right, a tap going
+ * back to it.
  */
 @Composable
-fun CompactColors(vm: CanvasViewModel, c: ColorPick, arrowX: Dp, modifier: Modifier = Modifier, side: ArrowSide = ArrowSide.TOP) {
+fun CompactColors(vm: CanvasViewModel, c: ColorPick, arrowX: Dp, modifier: Modifier = Modifier, side: ArrowSide = ArrowSide.TOP, before: Int? = null) {
     var mode by remember { mutableStateOf(ColorMode.DISC) }
     Popover(CompactWidth, arrowX, modifier, fill = CompactFill, side = side) {
-        // a 16.5 cap, as measured over a gradient stop
-        Text(tr("Colors"), color = Pc.PanelTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 18.dp, top = 9.dp, bottom = 5.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            // a 16.5 cap, as measured over a gradient stop
+            Text(tr("Colors"), color = Pc.PanelTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 18.dp, top = 9.dp, bottom = 5.dp))
+            if (before != null) BeforeAndNow(before, c, Modifier.padding(start = 8.dp, top = 4.dp, end = 16.dp))
+        }
         Column(Modifier.weight(1f, fill = false).kineticVerticalScroll(rememberScrollState())) { CompactBody(vm, c, mode) }
         CompactTabs(mode) { mode = it }
+    }
+}
+
+/** The colour [before] (a tap goes back to it) beside [c] as it is now, as the panel's swatch shows them. */
+@Composable
+private fun BeforeAndNow(before: Int, c: ColorPick, modifier: Modifier) {
+    val shape = RoundedCornerShape(6.dp)
+    Row(modifier.size(43.dp, 25.dp).clip(shape).border(1.dp, Pc.SwatchEdge, shape)) {
+        Box(Modifier.weight(1f).fillMaxHeight().background(rgbColor(before)).clickable { c.setRgb(before) })
+        Box(Modifier.weight(1f).fillMaxHeight().background(rgbColor(c.rgb())))
     }
 }
 
@@ -1425,19 +1445,10 @@ private fun ColourModelButton(vm: CanvasViewModel) {
         MenuPresence(open, androidx.compose.ui.graphics.TransformOrigin(1f - ModelButtonSize.width / 2 / ModelMenuWidth, 0f)) { look ->
             val offset = with(LocalDensity.current) { IntOffset((ModelButtonSize.width - ModelMenuWidth).roundToPx(), (ModelButtonSize.height + 6.dp).roundToPx()) }
             PcPopup(textScale = MATCHED_POPUP_TEXT, offset = offset, properties = PopupProperties(focusable = true), onDismissRequest = { open = false }) {
-                Column(look.width(ModelMenuWidth).clip(RoundedCornerShape(18.dp)).background(Pc.MenuFill).padding(vertical = 9.dp)) {
-                    for (model in colourModels()) {
-                        Row(
-                            Modifier.fillMaxWidth().height(38.dp).clickable {
-                                vm.changeColourModel(model)
-                                open = false
-                            }.padding(start = 18.dp, end = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(colourModelLabel(model), color = Pc.MenuInk, fontSize = 16.sp, maxLines = 1, modifier = Modifier.weight(1f))
-                            if (model == vm.colourModel) Icon(PcIcons.Tick, contentDescription = null, tint = Pc.MenuInk, modifier = Modifier.size(18.dp))
-                        }
-                    }
+                val models = colourModels()
+                TickMenu(look.width(ModelMenuWidth), models.map { colourModelLabel(it) }, models.indexOf(vm.colourModel), corner = 18.dp, inset = 18.dp, words = 16.sp) {
+                    vm.changeColourModel(models[it])
+                    open = false
                 }
             }
         }
@@ -1453,19 +1464,9 @@ private fun HarmonyKindButton(vm: CanvasViewModel, start: Dp = 20.dp, top: Dp = 
         MenuPresence(open, androidx.compose.ui.graphics.TransformOrigin(1f, 0f)) { look ->
             // the menu opens to the left of the panel, its top level with the wheel
             PcPopup(textScale = MATCHED_POPUP_TEXT, offset = with(LocalDensity.current) { IntOffset(menuX.roundToPx(), 36.dp.roundToPx()) }, properties = PopupProperties(focusable = true), onDismissRequest = { open = false }) {
-                Column(look.width(195.dp).clip(RoundedCornerShape(24.dp)).background(Pc.MenuFill).padding(vertical = 9.dp)) {
-                    for (kind in HarmonyKind.entries) {
-                        Row(
-                            Modifier.fillMaxWidth().height(38.dp).clickable {
-                                vm.harmonyKind = kind
-                                open = false
-                            }.padding(start = 20.dp, end = 18.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(kind.label, color = Pc.MenuInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
-                            if (kind == vm.harmonyKind) Icon(PcIcons.Tick, contentDescription = null, tint = Pc.MenuInk, modifier = Modifier.size(18.dp))
-                        }
-                    }
+                TickMenu(look.width(TickMenuWidth), HarmonyKind.entries.map { it.label }, vm.harmonyKind.ordinal) {
+                    vm.harmonyKind = HarmonyKind.entries[it]
+                    open = false
                 }
             }
         }
@@ -1657,12 +1658,13 @@ private fun NewPaletteButton(vm: CanvasViewModel) {
 
 /**
  * A palette's swatches, ten by three, 36 dp each. Tap a colour to paint with it, tap an empty
- * slot to keep the current colour there, hold a colour to take it out. Where it doesn't scroll
- * ([droppable]), a colour dragged out onto the canvas fills there (SwatchDrop).
+ * slot to keep the current colour there, hold a colour for its menu ([SwatchMenu]). Where it
+ * doesn't scroll ([droppable]), a colour dragged out onto the canvas fills there (SwatchDrop).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SwatchGrid(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palette, modifier: Modifier, droppable: Boolean = true) {
+    val held = remember { HeldSwatch() }
     Column(modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))) {
         for (row in 0 until 3) {
             Row {
@@ -1670,14 +1672,16 @@ private fun SwatchGrid(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palette
                     val slot = row * 10 + col
                     val rgb = p.colors[slot]
                     val touch = if (rgb != null && droppable && c is BrushColor) {
-                        Modifier.dropSource(vm, swatch = { rgb }, onHold = { vm.setSwatch(index, slot, null) }) { c.setRgb(rgb) }
+                        Modifier.dropSource(vm, swatch = { rgb }, onHold = { held.hold(slot) }) { c.setRgb(rgb) }
                     } else {
                         Modifier.combinedClickable(
                             onClick = { if (rgb != null) c.setRgb(rgb) else vm.setSwatch(index, slot, c.rgb()) },
-                            onLongClick = { if (rgb != null) vm.setSwatch(index, slot, null) },
+                            onLongClick = { if (rgb != null) held.hold(slot) },
                         )
                     }
-                    Box(Modifier.weight(1f).height(36.dp).pressScale().background(if (rgb != null) rgbColor(rgb) else Pc.EmptySlot).then(touch))
+                    Box(Modifier.weight(1f).height(36.dp).pressScale().background(if (rgb != null) rgbColor(rgb) else Pc.EmptySlot).then(touch)) {
+                        SwatchMenu(held, slot, onSet = { vm.setSwatch(index, slot, c.rgb()) }, onClear = { vm.setSwatch(index, slot, null) })
+                    }
                 }
             }
         }
@@ -1686,12 +1690,13 @@ private fun SwatchGrid(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palette
 
 /**
  * A palette's colours as named tiles, [across] to a row (three docked, two floating), 120 square:
- * a tap takes the colour, a hold takes it out of the palette.
+ * a tap takes the colour, a hold opens its menu ([SwatchMenu]).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PaletteTiles(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palette, across: Int = 3, modifier: Modifier = Modifier) {
     val filled = p.colors.withIndex().mapNotNull { (slot, rgb) -> rgb?.let { slot to it } }
+    val held = remember { HeldSwatch() }
     Column(modifier) {
         for (row in filled.chunked(across)) {
             Row {
@@ -1700,7 +1705,7 @@ private fun PaletteTiles(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palet
                     Box(
                         Modifier.size(120.dp).pressScale().background(rgbColor(rgb)).combinedClickable(
                             onClick = { c.setRgb(rgb) },
-                            onLongClick = { vm.setSwatch(index, slot, null) },
+                            onLongClick = { held.hold(slot) },
                         ),
                         contentAlignment = Alignment.BottomStart,
                     ) {
@@ -1712,6 +1717,7 @@ private fun PaletteTiles(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palet
                             lineHeight = 17.sp,
                             modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
                         )
+                        SwatchMenu(held, slot, onSet = { vm.setSwatch(index, slot, c.rgb()) }, onClear = { vm.setSwatch(index, slot, null) })
                     }
                 }
             }

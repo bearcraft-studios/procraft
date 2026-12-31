@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.canvas.pictureTurn
+import io.github.artcraftandroid.procraft.canvas.upright
 import io.github.artcraftandroid.procraft.localized
 import io.github.artcraftandroid.procraft.message
 import io.github.artcraftandroid.procraft.tr
@@ -445,7 +447,7 @@ class PocketReference(private val scope: CoroutineScope, private val app: Applic
         scope.launch {
             val picture = withContext(Dispatchers.IO) {
                 runCatching {
-                    windowPicture { o -> app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) } }
+                    windowPicture { o -> app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) } }?.upright(pictureTurn { app.contentResolver.openInputStream(uri) })
                 }.getOrNull()
             }
             if (picture == null) {
@@ -549,7 +551,9 @@ private fun BoxWithConstraintsScope.ReferenceWindowOf(vm: PocketViewModel, w: Po
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         uri?.let { w.importPicture(it) { vm.say(tr("Import"), tr("This picture can't be opened")) } }
     }
-    fun importImage() = pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    fun importImage() {
+        runCatching { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+    }
     val shown = w.shown
     val width = shown.width.dp
     val tall = w.tall.dp

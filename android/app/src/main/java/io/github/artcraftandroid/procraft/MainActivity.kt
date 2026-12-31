@@ -89,12 +89,13 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val askedNow = InterfaceSwitch.askedNow(intent, savedInstanceState != null)
         // the phone interface chosen (Prefs' Pocket / Full): it shows instead, handed what this was
         // started with, before anything of the full interface's is made
         if (InterfaceSwitch.chosen(this) == io.github.artcraftandroid.procraft.core.InterfaceChoice.PHONE) {
             super.onCreate(savedInstanceState)
             handedOn = true
-            startActivity(InterfaceSwitch.intentFor(this, io.github.artcraftandroid.procraft.core.InterfaceChoice.PHONE, intent, null))
+            startActivity(InterfaceSwitch.intentFor(this, io.github.artcraftandroid.procraft.core.InterfaceChoice.PHONE, intent.takeIf { askedNow }, null))
             finish()
             return
         }
@@ -103,16 +104,7 @@ class MainActivity : ComponentActivity() {
         language.made()
         // the log's file first, so that what follows is in it
         AppLog.start(this)
-        // what Share and the exports left in the cache a day ago and more goes (#543)
-        val exports = java.io.File(cacheDir, "exports")
-        Thread({ io.github.artcraftandroid.procraft.canvas.pruneExports(exports, System.currentTimeMillis()) }, "exports prune").start()
-        // which graphics backend the app is trying, kept before the model (made at its first use
-        // below) makes the GPU device: a driver that crashes the app then sends the next start to
-        // the next backend (one that drew is trusted until the app or the system is updated); and
-        // how the last runs ended, so that a driver that crashed them while drawing sends this one
-        // to the other backend
-        io.github.artcraftandroid.procraft.core.setGpuRecordFolder(filesDir.path, installedBuild())
-        AppLog.toGpuStart(this)
+        AppStart.begin(this)
         // text's fonts given to the core, off the main thread
         io.github.artcraftandroid.procraft.canvas.TextRenderer.prepare(assets, java.io.File(filesDir, "fonts"))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.isNavigationBarContrastEnforced = false
@@ -144,9 +136,11 @@ class MainActivity : ComponentActivity() {
                 window.colorMode = if (wide) android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT else android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT
             }
         }
-        importOpened(intent)
-        // an artwork the phone interface had open as it switched here
-        if (savedInstanceState == null) openHandedOver(intent)
+        if (askedNow) {
+            importOpened(intent)
+            // an artwork the phone interface had open as it switched here
+            openHandedOver(intent)
+        }
     }
 
     /** Opens the artwork the phone interface switched here with, once. */
@@ -154,12 +148,6 @@ class MainActivity : ComponentActivity() {
         val dir = intent?.getStringExtra(InterfaceSwitch.OPEN_ARTWORK) ?: return
         intent.removeExtra(InterfaceSwitch.OPEN_ARTWORK)
         vm.openFolder(java.io.File(dir))
-    }
-
-    /** The app as installed and the system it runs on, as one text: it differs once either is updated. */
-    private fun installedBuild(): String {
-        val installed = runCatching { packageManager.getPackageInfo(packageName, 0).lastUpdateTime }.getOrDefault(0L)
-        return "$installed ${Build.FINGERPRINT}"
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -211,14 +199,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        MainThreadWatch.start()
+        AppStart.inFront(this)
         vm.readAppSettings()
         vm.resumeTracking()
         vm.appInFront(true)
         displays.registerDisplayListener(displayListener, null)
         showProjection()
-        // the device's states (thermal, battery saver, input devices, display, window, settings), told as they change
-        DeviceWatch.start(this)
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
@@ -228,10 +214,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // what waits to be told, with the run's worst moments so far
-        runCatching { io.github.artcraftandroid.procraft.core.logAppInBackground() }
-        MainThreadWatch.stop()
-        DeviceWatch.stop()
+        AppStart.outOfSight(this)
         vm.appInFront(false)
         vm.saveNow()
         displays.unregisterDisplayListener(displayListener)
@@ -248,28 +231,14 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // it goes in the log with what the app holds (not the interface merely hidden): a log shared after the
-        // system closed the app says why
-        if (level != android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) AppLog.memoryWarning(trimLevelSaid(level), availableMb())
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
-            vm.session?.trimMemory()
-            // the library's sample strokes too: the rows showing draw theirs again from the core's copy
-            vm.letGoOfPreviews()
-        }
+        // the library's sample strokes too: the rows showing draw theirs again from the core's copy
+        if (AppStart.trim(this, level, vm.session)) vm.letGoOfPreviews()
     }
 
-    /** The system all but out of memory (before Android 14 told as such): in the log, as a trim is. */
     @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
     override fun onLowMemory() {
         super.onLowMemory()
-        AppLog.memoryWarning("low memory", availableMb())
-    }
-
-    /** The memory the system says is available, MB. */
-    private fun availableMb(): Long {
-        val memory = android.app.ActivityManager.MemoryInfo()
-        getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
-        return memory.availMem shr 20
+        AppStart.lowMemory(this)
     }
 
     /** Project canvas: while it is on, the canvas shows on the first second display there is. */
@@ -363,6 +332,8 @@ class MainActivity : ComponentActivity() {
         // a pen's side button that comes as a key
         val penButton = event.device?.let { penKeyButton(keyCode, it.sources or event.source, it.keyboardType, it.name) }
         if (penButton != null && (event.repeatCount > 0 || vm.penKey(penButton))) return true
+        // Escape goes back in the plugin store's window, out of its search too
+        if (keyCode == android.view.KeyEvent.KEYCODE_ESCAPE && vm.pluginBrowse.windowOpen) return event.repeatCount > 0 || vm.pluginBrowse.back()
         // typing in a text field (a name, the text tool's words): what the field leaves (Ctrl+J,
         // Alt) is still typing, not the canvas's
         if (typing()) return super.onKeyDown(keyCode, event)

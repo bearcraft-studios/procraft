@@ -26,8 +26,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
@@ -173,18 +171,10 @@ private val ResultFill = Color(0x14FFFFFF)
  * The search field under the library's header: a magnifier, the text and, once typed, a clear
  * button. Putting the keyboard away leaves the field.
  */
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun LibrarySearch(query: String, onQuery: (String) -> Unit, onFocus: (Boolean) -> Unit) {
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
-    val keyboard = WindowInsets.isImeVisible
-    var hadKeyboard by remember { mutableStateOf(false) }
-    LaunchedEffect(keyboard) {
-        if (keyboard) hadKeyboard = true else if (hadKeyboard) {
-            hadKeyboard = false
-            focus.clearFocus()
-        }
-    }
+    LeaveWithKeyboard()
     Row(
         Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 10.dp).fillMaxWidth().height(40.dp)
             .clip(RoundedCornerShape(10.dp)).background(SearchFill),
@@ -306,7 +296,8 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     var adding by remember { mutableStateOf(false) }
     // the title's menu: the library renamed, or every library's card
     var titleMenu by remember { mutableStateOf(false) }
-    var setMenu by remember { mutableStateOf<Int?>(null) }
+    // a set's menu, by the set's number
+    var setMenu by remember { mutableStateOf<ULong?>(null) }
     var recentMenu by remember { mutableStateOf(false) }
     // the set menu's icon grid is open; where its Customize icon row and the set are on screen
     var iconPicker by remember { mutableStateOf(false) }
@@ -318,10 +309,10 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     var deleting by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     // a changed brush that came with the app, asked about before it is reset
     var resetting by remember { mutableStateOf<io.github.artcraftandroid.procraft.core.BrushInfo?>(null) }
-    // a brush held: its menu (by place, "set-index"); and one held nearly long enough, whose menu is
+    // a brush held: its menu (by the brush's number); and one held nearly long enough, whose menu is
     // composed ahead of its time, unseen until then
-    var brushMenu by remember { mutableStateOf<String?>(null) }
-    var brushMenuAhead by remember { mutableStateOf<String?>(null) }
+    var brushMenu by remember { mutableStateOf<ULong?>(null) }
+    var brushMenuAhead by remember { mutableStateOf<ULong?>(null) }
     // when the menu opening now was asked for (uptime ms: a brush's, the touch's time it took hold;
     // a set's, its tap), for it to open from then; and what the menus hang from (the brushes' rows,
     // the sets' and the Recent set's, while each is in its list)
@@ -343,6 +334,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
         onDispose {
             vm.pickedBrushes.clear()
             vm.renamingBrush = null
+            vm.brushQuestionOpen = false
         }
     }
     // a brush held and dragged: which, where the finger is and where on the brush it took hold
@@ -354,7 +346,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     var dragPointer by remember { mutableStateOf<androidx.compose.ui.input.pointer.PointerId?>(null) }
     var dragSize by remember { mutableStateOf(androidx.compose.ui.geometry.Size.Zero) }
     // or a set held and dragged (its place)
-    var draggedSet by remember { mutableStateOf<Int?>(null) }
+    var draggedSet by remember { mutableStateOf<ULong?>(null) }
     var dragAt by remember { mutableStateOf(Offset.Zero) }
     var grab by remember { mutableStateOf(Offset.Zero) }
     val setBounds = remember { mutableStateMapOf<Int, Rect>() }
@@ -363,7 +355,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     // where the shown set's brushes list is
     var brushListBounds by remember { mutableStateOf(Rect.Zero) }
     // the set the dragged brush or set is over, if any
-    val overSet = if (dragged == null && draggedSet == null) null else setBounds.entries.firstOrNull { it.value.contains(dragAt) }?.key?.takeIf { it != draggedSet }
+    val overSet = if (dragged == null && draggedSet == null) null else setBounds.entries.firstOrNull { it.value.contains(dragAt) }?.key?.takeIf { sets.getOrNull(it)?.id != draggedSet }
     // What the dragged brushes are over now: a set's row, or a brush of the set shown (which half),
     // or its list. Read afresh from the library and the rows as they are, never from values this
     // composition worked out: the lists' pointer handler below keeps the drop() of the composition
@@ -435,7 +427,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
 
     Popover(floating?.width ?: LibraryWidth, arrowX, modifier, side = if (floating != null) ArrowSide.NONE else ArrowSide.TOP) {
         floating?.let { FloatingTop(it) }
-        val renaming = vm.renamingLibrary == vm.libraryPlace
+        val renaming = vm.renamingLibrary == vm.libraryInUse
         Box {
             PanelHeader(
                 if (renaming) "" else vm.libraryName,
@@ -445,7 +437,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                 chevronOn = titleMenu,
                 onTitle = { titleMenu = !titleMenu },
                 menu = {
-                    if (renaming) InlineName(vm.libraryName, Pc.PanelTitle, 24.sp) { vm.renameLibrary(vm.libraryPlace, it) }
+                    if (renaming) InlineName(vm.libraryName, Pc.PanelTitle, 24.sp) { vm.renameLibrary(vm.libraryInUse, it) }
                     LibraryTitleMenu(vm, titleMenu) { titleMenu = false }
                 },
             ) {
@@ -638,15 +630,15 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                 if (selected) setScreenTop = it.positionOnScreen().y
                             }
                                 // held, it lifts and goes where it is dragged; faint where it was
-                                .alpha(if (draggedSet == i) 0.3f else 1f)
-                                .pointerInput(i) {
+                                .alpha(if (draggedSet == set.id) 0.3f else 1f)
+                                .pointerInput(i, set.id) {
                                     detectDragGesturesAfterLongPress(
                                         onDragStart = { at ->
                                             setMenu = null
                                             focus.clearFocus()
                                             grab = at
                                             dragAt = (setBounds[i]?.topLeft ?: Offset.Zero) + at
-                                            draggedSet = i
+                                            draggedSet = set.id
                                         },
                                         onDrag = { change, by ->
                                             change.consume()
@@ -661,7 +653,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                 .clickable {
                                     if (selected) {
                                         menuAsked[0] = android.os.SystemClock.uptimeMillis()
-                                        setMenu = i
+                                        setMenu = set.id
                                     } else {
                                         vm.showSet(i)
                                     }
@@ -674,8 +666,8 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                             // all the room beside the icon: a name sized to itself could come out a hair too
                             // narrow for its last letter, which wrapped (Arabic: discord)
                             val nameModifier = Modifier.weight(1f).padding(start = 1.dp, end = 8.dp)
-                            if (vm.renamingSet == i) {
-                                InlineName(set.name, ink, 14.sp, nameModifier) { vm.renameBrushSet(i, it) }
+                            if (vm.renamingSet == set.id) {
+                                InlineName(set.name, ink, 14.sp, nameModifier) { vm.renameBrushSet(set.id, it) }
                             } else {
                                 Text(
                                     set.name,
@@ -692,7 +684,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         val below = with(density) { MenuTop.roundToPx() }
                         // the icons to choose from, right of the menu over the library: under the Customize icon
                         // row, or over it when there is no room below; scrolled to the set's own icon
-                        MenuPresence(setMenu == i && iconPicker, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
+                        MenuPresence(setMenu == set.id && iconPicker, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
                             PcPopup(
                                 popupPositionProvider = remember(customizeRow, setScreenTop, density) {
                                     MenuPlace(below) { a, size ->
@@ -721,7 +713,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                         val chosen = k == set.icon.toInt()
                                         Box(
                                             Modifier.size(48.dp).clip(RoundedCornerShape(21.dp)).background(if (chosen) Pc.Accent else Color.Transparent).clickable {
-                                                vm.changeBrushSetIcon(i, k)
+                                                vm.changeBrushSetIcon(set.id, k)
                                                 iconPicker = false
                                                 setMenu = null
                                             },
@@ -795,7 +787,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         val key = "${b.set}-${b.index}"
                         // the brush in use alone (a set opened makes its last choice the brush)
                         val selected = vm.highlighted(b)
-                        val picked = key in vm.pickedBrushes
+                        val picked = b.id in vm.pickedBrushes
                         // previews go by place, and are dropped when the library changes
                         val preview = vm.previews[key]
                         LaunchedEffect(key, preview == null, vm.previewRound) { if (preview == null) vm.loadPreview(b) }
@@ -814,7 +806,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                 open = vm.swipedBrush == key,
                                 onOpen = { vm.swipedBrush = if (it) key else null },
                                 // held to its menu, the press is the hold's: a late move is the list's
-                                slides = brushRowSlides(brushMenu == key),
+                                slides = brushRowSlides(brushMenu == b.id),
                                 // the current brush counts as picked already
                                 onPick = if (recent || selected) null else ({ vm.togglePickedBrush(b) }),
                                 actions = if (recent) {
@@ -859,14 +851,14 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                                 val long = try {
                                                     awaitBrushHold(down, wait, MENU_AHEAD_MS) {
                                                         menuAsked[0] = menuAt - frameLag
-                                                        brushMenuAhead = key
+                                                        brushMenuAhead = brushNow.id
                                                     }
                                                 } finally {
-                                                    if (brushMenuAhead == key) brushMenuAhead = null
+                                                    if (brushMenuAhead == brushNow.id) brushMenuAhead = null
                                                 } ?: return@awaitEachGesture
                                                 vm.swipedBrush = null
                                                 focus.clearFocus()
-                                                brushMenu = key
+                                                brushMenu = brushNow.id
                                                 // the rest of the press is the hold's until it is decided: let go it is
                                                 // no tap (taken before the tap under it sees it); dragged, the lists' box
                                                 // follows it from there (this row may go, as another set opens); a
@@ -906,7 +898,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                         }
                                         .semantics {
                                             onLongClick {
-                                                brushMenu = key
+                                                brushMenu = brushNow.id
                                                 true
                                             }
                                         }
@@ -940,7 +932,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                             modifier = Modifier.fillMaxSize(),
                                         )
                                     }
-                                    if (vm.renamingBrush == key) {
+                                    if (vm.renamingBrush == b.id) {
                                         InlineName(b.name, if (selected || picked) Color.White else Pc.PanelTitle, 14.sp, Modifier.padding(start = 18.dp, top = 11.75.dp, end = 12.dp), FontWeight.SemiBold) {
                                             vm.renameBrush(b, it)
                                         }
@@ -989,7 +981,8 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                 }
             }
             // and the dragged set
-            draggedSet?.let { i ->
+            draggedSet?.let { id ->
+                val i = sets.indexOfFirst { it.id == id }
                 val set = sets.getOrNull(i) ?: return@let
                 val at = dragAt - grab - listBounds.topLeft
                 Row(
@@ -1027,13 +1020,13 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
         // held, a brush's menu under it, their left edges in line: in a set Rename, Duplicate, Share
         // and Delete; in the Recent set Find, Pin or Unpin, Share and Clear
         (brushMenu ?: brushMenuAhead)?.let { lastMenus[0] = it }
-        (lastMenus[0] as String?)?.let { key ->
-            androidx.compose.runtime.key(key) {
-                listed.firstOrNull { (b, _) -> "${b.set}-${b.index}" == key }?.let { (b, pinned) ->
+        (lastMenus[0] as ULong?)?.let { id ->
+            androidx.compose.runtime.key(id) {
+                listed.firstOrNull { (b, _) -> b.id == id }?.let { (b, pinned) ->
                     LibraryWindowMenu(
-                        brushMenu == key, brushAnchors[key], androidx.compose.ui.graphics.TransformOrigin(0f, 0f),
+                        brushMenu == id, brushAnchors["${b.set}-${b.index}"], androidx.compose.ui.graphics.TransformOrigin(0f, 0f),
                         MenuPlace(below) { a, _ -> IntOffset(a.left, a.bottom) },
-                        onDismiss = { brushMenu = null }, overPanel = true, askedAt = menuAsked[0], ahead = brushMenuAhead == key,
+                        onDismiss = { brushMenu = null }, overPanel = true, askedAt = menuAsked[0], ahead = brushMenuAhead == id,
                     ) {
                         fun pick(action: () -> Unit) {
                             brushMenu = null
@@ -1047,7 +1040,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                 MenuItem(PcIcons.SwipePin, tr("Pin"), iconSize = 26.dp) { pick { vm.pinRecentBrush(b, true) } }
                             }
                         } else {
-                            MenuItem(PcIcons.MenuRename, tr("Rename")) { pick { vm.renamingBrush = key } }
+                            MenuItem(PcIcons.MenuRename, tr("Rename")) { pick { vm.renamingBrush = id } }
                             MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) { pick { vm.duplicateBrush(b) } }
                         }
                         MenuDivider()
@@ -1064,21 +1057,21 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
         }
         // the chosen set tapped, its menu left of it, 6 clear of it, centred on it
         setMenu?.let { lastMenus[1] = it }
-        (lastMenus[1] as Int?)?.let { i ->
-            androidx.compose.runtime.key(i) {
-                sets.getOrNull(i)?.let { set ->
+        (lastMenus[1] as ULong?)?.let { id ->
+            androidx.compose.runtime.key(id) {
+                sets.withIndex().firstOrNull { it.value.id == id }?.let { (i, set) ->
                     LibraryWindowMenu(
-                        setMenu == i, setAnchors[i], androidx.compose.ui.graphics.TransformOrigin(1f, 0.5f),
+                        setMenu == id, setAnchors[i], androidx.compose.ui.graphics.TransformOrigin(1f, 0.5f),
                         MenuPlace(below) { a, size -> IntOffset(a.left - size.width - left, a.center.y - size.height / 2) },
                         onDismiss = { setMenu = null }, askedAt = menuAsked[0],
                     ) {
                         MenuItem(PcIcons.MenuRename, tr("Rename")) {
                             setMenu = null
-                            vm.renamingSet = i
+                            vm.renamingSet = id
                         }
                         MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) {
                             setMenu = null
-                            vm.duplicateBrushSet(i)
+                            vm.duplicateBrushSet(id)
                         }
                         Box(Modifier.onGloballyPositioned { c -> c.positionOnScreen().y.let { customizeRow = it to it + c.size.height } }) {
                             MenuItem(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, tr("Customize icon"), trailing = PcIcons.MenuChevron) {
@@ -1094,7 +1087,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         MenuDivider()
                         MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) {
                             setMenu = null
-                            deleting = tr("Delete this set and its brushes?") to { vm.deleteBrushSet(i) }
+                            deleting = tr("Delete this set and its brushes?") to { vm.deleteBrushSet(id) }
                         }
                     }
                 }
@@ -1115,8 +1108,17 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
         }
     }
 
-    // while the question is up, brushes read from a file wait to join the library
-    LaunchedEffect(deleting != null || resetting != null) { vm.brushQuestionOpen = deleting != null || resetting != null }
+    // a menu goes with its brush or set
+    LaunchedEffect(sets, vm.recentBrushes) {
+        if (sets.none { it.id == setMenu }) setMenu = null
+        if (sets.none { set -> set.brushes.any { it.id == brushMenu } }) brushMenu = null
+    }
+    // meanwhile brushes read from a file wait to join the library
+    val held = libraryHoldsPlace(
+        question = deleting != null || resetting != null, menu = brushMenu != null || setMenu != null,
+        renaming = vm.renamingBrush != null || vm.renamingSet != null, dragging = dragged != null || draggedSet != null,
+    )
+    LaunchedEffect(held) { vm.brushQuestionOpen = held }
     Alert(
         resetting,
         title = { tr("Reset brush?") },
@@ -1372,7 +1374,7 @@ private fun LibraryTitleMenu(vm: CanvasViewModel, open: Boolean, onDismiss: () -
     LibraryMenu(open, androidx.compose.ui.graphics.TransformOrigin(0f, 0f), MenuPlace { a, _ -> IntOffset(a.left, a.bottom) }, onDismiss = onDismiss, overPanel = true) {
         MenuItem(PcIcons.MenuRename, tr("Rename")) {
             onDismiss()
-            vm.renamingLibrary = vm.libraryPlace
+            vm.renamingLibrary = vm.libraryInUse
         }
         MenuItem(PcIcons.MenuShare, tr("Share")) {
             onDismiss()
@@ -1458,7 +1460,7 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
     val showing = vm.showingLibraries
     var titleMenu by remember { mutableStateOf(false) }
     var adding by remember { mutableStateOf(false) }
-    var cardMenu by remember { mutableStateOf<Int?>(null) }
+    var cardMenu by remember { mutableStateOf<ULong?>(null) }
     // what the cards' menus hang from, while each is in the grid; when the one opening was asked for
     // (uptime ms: its hold)
     val cardAnchors = remember { mutableStateMapOf<Int, MenuAnchor>() }
@@ -1471,7 +1473,7 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
     var cardZoom by remember { mutableFloatStateOf(1f) }
     Popover(floating?.width ?: LibraryWidth, arrowX, modifier, side = if (floating != null) ArrowSide.NONE else ArrowSide.TOP) {
         floating?.let { FloatingTop(it) }
-        val renaming = !showing && vm.renamingLibrary == vm.libraryPlace
+        val renaming = !showing && vm.renamingLibrary == vm.libraryInUse
         Box {
             PanelHeader(
                 when {
@@ -1485,7 +1487,7 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
                 chevronOn = titleMenu,
                 onTitle = { titleMenu = true },
                 menu = {
-                    if (renaming) InlineName(vm.libraryName, Pc.PanelTitle, 24.sp) { vm.renameLibrary(vm.libraryPlace, it) }
+                    if (renaming) InlineName(vm.libraryName, Pc.PanelTitle, 24.sp) { vm.renameLibrary(vm.libraryInUse, it) }
                     if (showing) {
                         LibraryMenu(titleMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f), MenuPlace { a, _ -> IntOffset(a.left, a.bottom) }, onDismiss = { titleMenu = false }, overPanel = true) {
                             MenuItem(PcIcons.MenuRestore, tr("Restore default library")) {
@@ -1538,7 +1540,7 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
                         val card = pinchedCard
                         pinchedCard = null
                         cardZoom = 1f
-                        if (zoom > PINCH_TO_LIBRARY && card != null) vm.openLibrary(card)
+                        if (zoom > PINCH_TO_LIBRARY && card != null) vm.brushLibraries.getOrNull(card)?.let { vm.openLibrary(it.id) }
                     }
                 },
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
@@ -1563,10 +1565,10 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
                         }.menuAnchor(anchor),
                     ) {
                         LibraryCard(
-                            vm, i, library, onOpen = { vm.openLibrary(i) },
+                            vm, i, library, onOpen = { vm.openLibrary(library.id) },
                             onMenu = {
                                 cardAsked[0] = android.os.SystemClock.uptimeMillis()
-                                cardMenu = i
+                                cardMenu = library.id
                             },
                         )
                     }
@@ -1587,29 +1589,29 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
         floating?.let { FloatingBottom(it) }
     }
     // held, a card's menu over it, drawn in the window over everything (see BrushLibrary's)
-    val lastCard = remember { arrayOfNulls<Int>(1) }
+    val lastCard = remember { arrayOfNulls<ULong>(1) }
     MenuLayerContent {
         cardMenu?.let { lastCard[0] = it }
-        lastCard[0]?.let { i ->
-            androidx.compose.runtime.key(i) {
+        lastCard[0]?.let { id ->
+            androidx.compose.runtime.key(id) {
                 LibraryWindowMenu(
-                    cardMenu == i, cardAnchors[i], androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f),
+                    cardMenu == id, cardAnchors[vm.brushLibraries.indexOfFirst { it.id == id }], androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f),
                     MenuPlace { a, size -> IntOffset(a.left + (a.width - size.width) / 2, a.top + a.height / 4) },
                     onDismiss = { cardMenu = null }, askedAt = cardAsked[0],
                 ) {
                     MenuItem(PcIcons.MenuRename, tr("Rename")) {
                         cardMenu = null
-                        vm.renamingLibrary = i
+                        vm.renamingLibrary = id
                     }
                     MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) {
                         cardMenu = null
-                        vm.duplicateLibrary(i)
+                        vm.duplicateLibrary(id)
                     }
                     if (vm.brushLibraries.size > 1) {
                         MenuDivider(11.dp)
                         MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) {
                             cardMenu = null
-                            vm.deletingLibrary = i
+                            vm.deletingLibrary = id
                         }
                     }
                 }
@@ -1641,8 +1643,8 @@ private fun LibraryCard(vm: CanvasViewModel, i: Int, library: io.github.artcraft
             .combinedClickable(onClick = onOpen, onLongClick = onMenu)
             .padding(10.dp),
     ) {
-        if (vm.renamingLibrary == i) {
-            InlineName(library.name, Pc.PanelTitle, 14.sp) { vm.renameLibrary(i, it) }
+        if (vm.renamingLibrary == library.id) {
+            InlineName(library.name, Pc.PanelTitle, 14.sp) { vm.renameLibrary(library.id, it) }
         } else {
             Text(library.name, color = Pc.PanelTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
@@ -1723,6 +1725,14 @@ private suspend fun AwaitPointerEventScope.awaitBrushHold(down: PointerInputChan
 }
 
 /**
+ * Whether the open library holds a brush or a set by its place: a [question] about one is up, its [menu] open, its name
+ * being typed ([renaming]) or it is dragged ([dragging]). Brushes read from a file, a set of their own at the top, moved
+ * every set one down under an open menu: its Delete then asked about, and took, the set above the one tapped.
+ */
+internal fun libraryHoldsPlace(question: Boolean, menu: Boolean, renaming: Boolean, dragging: Boolean): Boolean =
+    question || menu || renaming || dragging
+
+/**
  * What brushes dragged in the library are over at [at] (window pixels), for the core to say where
  * they land (`brushDropPlace`): a set's row of [sets] (by place); else, in the list [list] of the
  * shown set [shown] (none for the Recent set), which holds [count] brushes, the one of its [rows]
@@ -1744,10 +1754,9 @@ internal fun brushDropOver(at: Offset, sets: Map<Int, Rect>, shown: Int?, count:
  * in their order in its set ([brushes]), when it is one of them (the current brush, [selected],
  * counts as picked); else it alone.
  */
-internal fun draggedTogether(held: BrushInfo, picked: List<String>, selected: Boolean, brushes: List<BrushInfo>): List<BrushInfo> {
-    val key = "${held.set}-${held.index}"
-    if (picked.isEmpty() || (key !in picked && !selected)) return listOf(held)
-    val going = brushes.filter { b -> b.set == held.set && ("${b.set}-${b.index}" in picked || b.index == held.index) }
+internal fun draggedTogether(held: BrushInfo, picked: List<ULong>, selected: Boolean, brushes: List<BrushInfo>): List<BrushInfo> {
+    if (picked.isEmpty() || (held.id !in picked && !selected)) return listOf(held)
+    val going = brushes.filter { b -> b.set == held.set && (b.id in picked || b.id == held.id) }
     return going.ifEmpty { listOf(held) }
 }
 

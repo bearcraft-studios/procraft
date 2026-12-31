@@ -299,7 +299,7 @@ fun BoxWithConstraintsScope.GuideEditor(vm: PocketViewModel) {
             val safeTop = androidx.compose.foundation.layout.WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
             val tall = if (vm.guideKeypad) maxHeight - footButtons() - CardSize.Bottom - safeTop - GuideKeypadSize.CardTop else CardSize.GuideHeight
             val f = cardFrame(maxWidth, maxHeight - footButtons(), tall)
-            ToolCard(k, f, { vm.guideTall = it }, { CardHeader(tr("Drawing Guide"), k, f) { vm.closeGuideEditor(it) } }) {
+            ToolCard(k, f, { vm.guideTall = it }, { CardHeader(tr("Drawing Guide"), k, f) { vm.closeGuideEditor(it) } }, vm::editorLetGo) {
                 GuideKinds(vm, g, k, f)
                 GuideRows(vm, g, k, f)
             }
@@ -551,7 +551,7 @@ private fun BoxScope.GuideSlider(name: String, value: Float, text: String, k: Ca
 @Composable
 private fun BoxScope.GuideSwitch(name: String, on: Boolean, k: CardColors, onChange: (Boolean) -> Unit) {
     Text(name, Modifier.align(Alignment.CenterStart).padding(start = GuideSize.LabelX), color = k.ink, fontSize = 17.sp, maxLines = 1)
-    Box(Modifier.align(Alignment.CenterEnd).padding(end = GuideSize.SwitchEnd)) { PocketSwitch(on, onChange) }
+    Box(Modifier.align(Alignment.CenterEnd).padding(end = GuideSize.SwitchEnd)) { PocketSwitch(on, onChange = onChange) }
 }
 
 /** Symmetry's type, opening Type of Symmetry: its name over a grey capsule, a chevron under its end. */

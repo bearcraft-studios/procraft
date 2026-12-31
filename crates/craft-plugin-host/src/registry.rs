@@ -160,9 +160,9 @@ pub struct Entry {
     pub repo: String,
     /// Its folder in the list's repository, if it lives there (`folders` in the list).
     pub folder: Option<String>,
-    /// The picture its card shows, if any: where it is under GitHub's files
-    /// ([`pictures::address`]).
-    pub picture: Option<String>,
+    /// Its author's page on GitHub, if known: of whoever its repository is under, or for a plugin in
+    /// a folder the entry's `authorUrl`.
+    pub author_url: Option<String>,
     /// The apps it runs in, by id.
     pub apps: Vec<String>,
     /// The oldest version of each app it runs on, by app id; `*` for every app it names.
@@ -268,6 +268,15 @@ fn plain(v: Option<&Value>, most: usize) -> Option<String> {
     (!text.is_empty() && shows_plainly(text, most)).then(|| text.to_owned())
 }
 
+/// Whether `url` is a page on GitHub: https, there and nowhere else, its path plain.
+fn github_page(url: &str) -> bool {
+    url.len() <= 200
+        && url.strip_prefix(WEB).and_then(|rest| rest.strip_prefix('/')).is_some_and(|path| {
+            path.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        })
+}
+
 /// One entry of the list, or why not: of a plugin in a folder of the list's repository `list_repo`,
 /// if one is given, else in a repository of its own.
 fn entry(v: &Value, at: usize, list_repo: Option<&str>) -> Result<Entry, Why> {
@@ -320,10 +329,25 @@ fn entry(v: &Value, at: usize, list_repo: Option<&str>) -> Result<Entry, Why> {
         }
         Some(_) => return Err(Why::Tags),
     };
-    // a picture that may not show is passed over, and the card goes without
-    let picture = v.get("picture").and_then(Value::as_str).and_then(|p| pictures::address(&home, p));
     let Home { repo, folder } = home;
-    Ok(Entry { id: id.to_owned(), name, author, description, repo, folder, picture, apps, min_app_version, tags, at })
+    // (one that isn't a page on GitHub is passed over: the author's name is then only a name)
+    let author_url = match folder {
+        Some(_) => v.get("authorUrl").and_then(Value::as_str).filter(|url| github_page(url)).map(str::to_owned),
+        None => repo.split_once('/').map(|(owner, _)| format!("{WEB}/{owner}")),
+    };
+    Ok(Entry {
+        id: id.to_owned(),
+        name,
+        author,
+        description,
+        repo,
+        folder,
+        author_url,
+        apps,
+        min_app_version,
+        tags,
+        at,
+    })
 }
 
 /// `plugins.json` of the repository `list_repo` read: an object holding `plugins`, each in a
@@ -474,15 +498,21 @@ pub fn ago(then: u64, now: u64) -> Ago {
 
 /// `stats.json` read; what doesn't read is passed over (the whole file: no downloads known).
 pub fn read_stats(bytes: &[u8]) -> Stats {
+    checked_stats(bytes).unwrap_or_default()
+}
+
+/// [`read_stats`], saying when the file isn't one of downloads at all (cut short, or another page
+/// in its place): that is never kept.
+fn checked_stats(bytes: &[u8]) -> Result<Stats, Problem> {
     if bytes.len() > MOST_LIST {
-        return Stats::default();
+        return Err(Problem::TooBig);
     }
-    let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return Stats::default() };
+    let v: Value = serde_json::from_slice(bytes).map_err(|_| Problem::Unreadable)?;
+    let plugins = v.get("plugins").and_then(Value::as_object).ok_or(Problem::Unreadable)?;
     let mut stats = Stats {
         updated: v.get("updated").and_then(Value::as_str).filter(|t| is_time(t)).map(str::to_owned),
         ..Stats::default()
     };
-    let Some(plugins) = v.get("plugins").and_then(Value::as_object) else { return stats };
     for (id, counted) in plugins.iter().take(MOST_ENTRIES) {
         if !valid_id(id) {
             continue;
@@ -495,7 +525,7 @@ pub fn read_stats(bytes: &[u8]) -> Stats {
         let asset = counted_asset(counted);
         stats.plugins.insert(id.clone(), Counted { downloads, latest, updated, asset, notes });
     }
-    stats
+    Ok(stats)
 }
 
 // Browse
@@ -523,12 +553,39 @@ pub enum Sort {
     Name,
 }
 
-/// What Browse shows of the list: a search, the order, and whether only what is installed.
+/// Which plugins Browse shows, by whether they are installed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Show {
+    #[default]
+    All,
+    Installed,
+    NotInstalled,
+}
+
+/// What Browse shows of the list: a search, the order, and which by whether they are installed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Browse {
     pub query: String,
     pub sort: Sort,
+    /// As [`Show::Installed`], for an app with that switch alone.
     pub installed_only: bool,
+    pub show: Show,
+    /// The plugins (by id) `show` counts as installed: those that were when the person last came to
+    /// the list, so that none comes or goes under their finger; none: those installed now.
+    pub installed_then: Option<HashSet<String>>,
+}
+
+impl Browse {
+    /// Whether the plugin `id`, `installed` now or not, is among those it shows.
+    fn shows(&self, id: &str, installed: bool) -> bool {
+        let counted = self.installed_then.as_ref().map_or(installed, |then| then.contains(id));
+        let wanted = match self.show {
+            Show::All => true,
+            Show::Installed => counted,
+            Show::NotInstalled => !counted,
+        };
+        wanted && (installed || !self.installed_only)
+    }
 }
 
 /// A plugin as Browse shows it.
@@ -547,7 +604,7 @@ pub struct Listing {
 }
 
 /// What Browse lists: the entries that run in `app` and its version, not of an id of the app's own
-/// (unless they live in the app's list repository), found by `browse`'s search (and only those installed, if it says), in its order; each with its
+/// (unless they live in the app's list repository), found by `browse`'s search (and only those installed, or not, if it says), in its order; each with its
 /// downloads and when it was updated (`stats`), the newest version known (`latest`, by id: the
 /// releases read, over the downloads file's), and whether it is installed and a newer version is
 /// known.
@@ -571,7 +628,7 @@ pub fn listings(
             let newest = read.map(|(v, _)| v.clone()).or_else(|| counted.and_then(|c| c.latest.clone()));
             let updated = read.and_then(|(_, t)| t.clone()).or_else(|| counted.and_then(|c| c.updated.clone()));
             let here = installed.iter().find(|i| i.id == e.id).map(|i| i.version.clone());
-            if browse.installed_only && here.is_none() {
+            if !browse.shows(&e.id, here.is_some()) {
                 return None;
             }
             let update = matches!((&here, &newest), (Some(here), Some(newest)) if newer(newest, here));
@@ -1128,16 +1185,21 @@ impl Store {
     }
 
     /// The downloads file read again (asking with its `ETag`): a plugin in a folder has its newest
-    /// release in it. None if it hasn't changed, or couldn't be read.
+    /// release in it. None if it hasn't changed, or couldn't be read: one that doesn't read never
+    /// replaces the copy kept.
     pub fn stats_again(&self, now: u64, fetch: Fetch) -> Option<Stats> {
-        let kept = self.folder.join(STATS).is_file();
+        // a copy kept that doesn't read is asked for whole: its ETag would be answered 304 for good
+        let kept = read_capped(&self.folder.join(STATS), MOST_LIST).is_some_and(|b| checked_stats(&b).is_ok());
         let read = if kept { self.read_state().stats } else { Read::default() };
-        match self.read_again(&self.sources.stats, &read, fetch) {
-            Ok(Some((bytes, etag))) => {
+        let again = self
+            .read_again(&self.sources.stats, &read, fetch)
+            .and_then(|changed| changed.map(|(bytes, etag)| Ok((checked_stats(&bytes)?, bytes, etag))).transpose());
+        match again {
+            Ok(Some((stats, bytes, etag))) => {
                 if self.keep(&self.folder.join(STATS), &bytes) {
                     self.change_state(|s| s.stats = Read { at: now, etag });
                 }
-                Some(read_stats(&bytes))
+                Some(stats)
             }
             Ok(None) => {
                 self.change_state(|s| s.stats.at = now);

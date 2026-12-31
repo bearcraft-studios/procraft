@@ -44,10 +44,14 @@ mod gesture_controls;
 mod gpus;
 mod gradient_map;
 mod guide_editor;
+mod held_artwork;
 mod held_layers;
 mod icons;
 mod input;
+mod interface_glide;
 mod interface_pass;
+mod kept_files;
+mod last_save;
 mod layer_choice;
 mod layers;
 mod library;
@@ -93,6 +97,7 @@ mod trash;
 mod ui;
 mod video;
 mod web_view;
+mod window_fade;
 mod window_watch;
 mod zoom;
 
@@ -158,6 +163,22 @@ impl Importing {
         let paths = artworks.pop_front()?;
         let reading = std::thread::spawn(move || files::open_artwork_files(paths));
         Some(Importing { since: Instant::now(), stage: ImportStage::Reading(reading), folder, rest: artworks })
+    }
+
+    /// The files `paths`, picked together, brought in into `folder` after any already coming in: a
+    /// model takes the files picked with it; else each is an artwork of its own, the one before kept
+    /// (closed) as the next comes in.
+    fn add(importing: &mut Option<Importing>, paths: Vec<std::path::PathBuf>, folder: Option<String>) {
+        let artworks: std::collections::VecDeque<Vec<std::path::PathBuf>> =
+            if paths.iter().any(|p| files::is_model_file(p)) {
+                [paths].into()
+            } else {
+                paths.into_iter().map(|p| vec![p]).collect()
+            };
+        match importing {
+            Some(importing) => importing.rest.extend(artworks),
+            None => *importing = Importing::next(artworks, folder),
+        }
     }
 }
 
@@ -421,6 +442,7 @@ fn main() {
         screen: None,
         session: None,
         artwork: None,
+        held: held_artwork::Held::default(),
         gallery: gallery::Gallery::new(),
         ui: Interface::default(),
         input: input::Input::default(),
@@ -440,6 +462,8 @@ fn main() {
         closed: false,
         leave_question: questions::LeaveQuestion::default(),
         left_unsaved: None,
+        leave_after_insert: None,
+        dragging_out: None,
         close_asked: false,
         open_anyway: questions::OpenAnyway::default(),
     };
@@ -454,6 +478,8 @@ fn main() {
             if let Some(screen) = &app.screen {
                 screen.window.set_visible(false);
             }
+            // what was painted since the last autosave, or in a tool still open, kept
+            last_save::save(last_save::AFTER_PANIC);
             startup::stopped(procraft_gpu::panic_message(panic.as_ref()));
             // what the app held is let go by the system: a driver that panicked may not take it back
             std::process::exit(101);
@@ -475,6 +501,8 @@ struct App {
     /// moving, or a hold to be timed).
     last_frame: Instant,
     again: Option<Instant>,
+    /// An artwork dragged out of the window being written as a file, to go on being dragged as that.
+    dragging_out: Option<(String, std::thread::JoinHandle<Result<std::path::PathBuf, String>>)>,
     /// Input came that wants a frame sooner than the screen shows another after the last (see
     /// [`frame_gap`]): drawn once it does. And that gap, as the last frame found it.
     input_frame: bool,
@@ -502,6 +530,8 @@ struct App {
     /// The artwork open and its folder in the gallery; none while the gallery shows.
     session: Option<Arc<CanvasSession>>,
     artwork: Option<String>,
+    /// The artworks open here (or being read), held so that no other run of the app opens them.
+    held: held_artwork::Held,
     gallery: gallery::Gallery,
     ui: Interface,
     input: input::Input,
@@ -534,6 +564,8 @@ struct App {
     /// alone saves nothing); and to close the window (at the loop's next turn).
     leave_question: questions::LeaveQuestion,
     left_unsaved: Option<questions::Then>,
+    /// What the artwork is to be left for once the picture or video still being brought in is in.
+    leave_after_insert: Option<questions::Then>,
     close_asked: bool,
     /// Whether to open an artwork whose opening ended the app last time, asked over the gallery:
     /// its folder, and to share it as what (see [`App::read_artwork`]).
@@ -866,6 +898,13 @@ impl ApplicationHandler for App {
                 if self.input.on_event(&session, &event, response.consumed, over) {
                     redraw_paced(&screen.window, self.last_frame, self.gap, &mut self.input_frame);
                 }
+                // the brush sized, the mouse goes back where it shows (where the system lets it be
+                // moved; else it stays where it was let go)
+                if let Some((x, y)) = self.input.pointer_back.take()
+                    && screen.window.set_cursor_position(winit::dpi::PhysicalPosition::new(x, y)).is_ok()
+                {
+                    self.input.pointer_put((x, y));
+                }
             }
         }
     }
@@ -908,6 +947,12 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // the artwork open, for a last save should the app end; and the only ones held from another run
+        let open = self.session.as_ref().zip(self.artwork.as_deref());
+        last_save::follow(open.filter(|_| self.opening.is_none()));
+        let reading = self.reading_artwork.as_ref().map(|(_, dir, ..)| dir.as_str());
+        let held: Vec<&str> = self.artwork.as_deref().into_iter().chain(reading).collect();
+        self.held.keep_only(&held);
         // files opened from the Finder meanwhile come in as files dropped on the window do
         #[cfg(target_os = "macos")]
         {
@@ -952,6 +997,8 @@ impl ApplicationHandler for App {
                     "the interface's frames couldn't go up to the GPU {} times in a row",
                     interface_pass::MISSES_MOST
                 );
+                // (the device may be fine: the artwork is saved while it can be)
+                last_save::save(last_save::AFTER_PANIC);
                 self.gpu_lost(event_loop);
                 return;
             }
@@ -1026,6 +1073,7 @@ impl ApplicationHandler for App {
 impl App {
     /// Shows `session` in the window, in place of the artwork open.
     fn show(&mut self, session: Arc<CanvasSession>) {
+        self.leave_after_insert = None;
         let Some(screen) = self.screen.as_mut() else { return };
         let size = screen.window.inner_size();
         let scale = screen.window.scale_factor() as f32;
@@ -1043,7 +1091,7 @@ impl App {
         if let Some(last) = &self.session {
             files::keep_brushes(last);
         }
-        session.open_brushes(files::brushes_dir());
+        files::open_brushes(&session);
         self.ui.opened(&session, scale * screen.egui.egui_ctx().zoom_factor());
         session.show_in(size.width, size.height);
         self.input = input::Input::default();
@@ -1143,10 +1191,14 @@ impl App {
         // (a leave without saving chosen is done by now, or not at all)
         self.left_unsaved = None;
         self.artwork_read();
+        self.drag_written();
         self.photo_read();
         let Some(screen) = self.screen.as_mut() else { return };
         let Some(session) = self.session.clone() else {
             self.gallery_frame();
+            if self.dragging_out.is_some() {
+                self.again = Some(Instant::now() + Duration::from_millis(30));
+            }
             return;
         };
         self.input_frame = false;
@@ -1185,7 +1237,8 @@ impl App {
             && files::exporting_since().is_some_and(|since| since.elapsed() >= SLOW_OPENING);
         // a canvas opening while the pipelines are still being made waits for them: it says so
         let opening = opening_words(self.opening.is_some() && screen.canvases_waited().is_some());
-        screen.size_interface(self.ui.plugins(), Some(session.as_ref()));
+        let shown = self.ui.interface_size(screen.window_points(), Instant::now());
+        screen.size_interface(self.ui.plugins(), Some(session.as_ref()), shown);
         // the strokes heard while a plugin makes their sound
         self.stroke_sound.follow(Some(&session), self.ui.plugins().makes_stroke_sound());
         let raw = screen.take_input();
@@ -1244,6 +1297,12 @@ impl App {
         if let Some((then, leave)) = leave_answer {
             self.leave_answered(then, leave, &session);
         }
+        // left once what was still being brought in is in
+        if !self.ui.inserting()
+            && let Some(then) = self.leave_after_insert.take()
+        {
+            self.go_on_to(then, &session);
+        }
     }
 
     /// The system's pointer as the frame just drawn left it: the hovering brush cursor's picture,
@@ -1266,6 +1325,11 @@ impl App {
         }
         session.stop_autosave();
         self.left_unsaved = Some(then);
+        self.go_on_to(then, session);
+    }
+
+    /// Goes on to what the artwork open was to be left for.
+    fn go_on_to(&mut self, then: questions::Then, session: &Arc<CanvasSession>) {
         match then {
             questions::Then::Gallery => self.act(Action::Gallery, session),
             questions::Then::New => self.act(Action::New, session),
@@ -1315,7 +1379,7 @@ impl App {
             self.last_frame = Instant::now();
             self.gap = frame_gap(&screen.window);
         }
-        screen.size_interface(self.ui.plugins(), None);
+        screen.size_interface(self.ui.plugins(), None, None);
         self.stroke_sound.follow(None, false);
         let raw = screen.take_input();
         // what a plugin brought in from its folder, once it is in
@@ -1578,6 +1642,8 @@ impl App {
         files::keep_new_artwork(&session, &dir);
         // kept saved as it changes, as the tablet's
         Arc::clone(&session).start_autosave(dir.clone());
+        // (one just made is no other run's; one read is held already)
+        self.held.take(&dir, &held_artwork::locks());
         self.artwork = Some(dir);
         self.ui.path = None;
         self.ui.saved_edits = session.edits();
@@ -1658,19 +1724,7 @@ impl App {
         if !brushes.is_empty() {
             files::keep_pending_brushes(&brushes);
         }
-        // a model takes the files picked with it; else each is an artwork of its own, the one
-        // before kept (closed) as the next comes in
-        let artworks: std::collections::VecDeque<Vec<std::path::PathBuf>> =
-            if paths.iter().any(|p| files::is_model_file(p)) {
-                [paths].into()
-            } else {
-                paths.into_iter().map(|p| vec![p]).collect()
-            };
-        // after any already coming in
-        match &mut self.importing {
-            Some(importing) => importing.rest.extend(artworks),
-            None => self.importing = Importing::next(artworks, folder),
-        }
+        Importing::add(&mut self.importing, paths, folder);
     }
 
     /// Starts reading the artwork in gallery folder `dir` on a thread of its own, to open it (to
@@ -1693,6 +1747,14 @@ impl App {
     /// Starts reading the artwork in gallery folder `dir` as [`Self::read_artwork`] does, however
     /// its opening went last time.
     fn read_artwork_anyway(&mut self, dir: String, shared_as: Option<animated_export::Animated>) {
+        // open in another ProCraft: the two would save over each other
+        if !self.held.take(&dir, &held_artwork::locks()) {
+            files::tell(
+                tr("Can't open the artwork"),
+                tr("It is open in another ProCraft window. Close it there first."),
+            );
+            return;
+        }
         let folder = dir.clone();
         let reading = std::thread::spawn(move || CanvasSession::open(folder).map_err(|e| e.to_string()));
         self.reading_artwork = Some((Instant::now(), dir, shared_as, reading));
@@ -1769,7 +1831,8 @@ impl App {
                 };
                 if self.session.is_some() && !self.leave_artwork(Some(questions::Then::Import)) {
                     // asked whether to leave the artwork open unsaved: this one waits for the answer
-                    if self.leave_question.is_open() {
+                    // (or for what is still being brought into it)
+                    if self.leave_question.is_open() || self.leave_after_insert.is_some() {
                         let stage = ImportStage::Read(session, package);
                         self.importing = Some(Importing { since, stage, folder, rest });
                     }
@@ -1800,20 +1863,44 @@ impl App {
         self.importing = Importing::next(rest, folder);
     }
 
-    /// An artwork dragged out of the window: written as Drag and Drop export's file format says,
-    /// then dragged on as that file, for wherever it is let go (the system's drag carries it).
+    /// An artwork dragged out of the window: written as Drag and Drop export's file format says, on
+    /// a thread of its own (a big one takes seconds), then dragged on as that file ([`Self::drag_written`]).
     #[cfg(any(windows, target_os = "macos"))]
     fn drag_out(&mut self, artwork: &procraft_core::GalleryArtwork) {
-        let format = self.ui.drag_format();
+        if self.dragging_out.is_some() {
+            return;
+        }
+        let (format, artwork) = (self.ui.drag_format(), artwork.clone());
+        let dir = artwork.dir.clone();
+        self.dragging_out = Some((dir, std::thread::spawn(move || files::drag_file(&artwork, format))));
+        self.drag_written();
+    }
+
+    /// The artwork dragged out, once written: the system's drag carries its file, for wherever it is
+    /// let go. Let go of before that, it goes nowhere.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn drag_written(&mut self) {
+        let Some((dir, writing)) = self.dragging_out.take_if(|(_, w)| w.is_finished()) else {
+            if self.dragging_out.is_some() {
+                self.again = Some(Instant::now() + Duration::from_millis(30));
+            }
+            return;
+        };
+        let written = writing.join().unwrap_or_else(|_| Err(tr("Can't drag it out").to_owned()));
         let Some(screen) = self.screen.as_mut() else { return };
-        let path = match files::drag_file(artwork, format) {
+        let path = match written {
             Ok(path) => path,
             Err(e) => {
                 files::tell(tr("Can't drag it out"), &e);
                 return;
             }
         };
-        let image = drag::Image::Raw(files::drag_picture(&artwork.dir, 256).unwrap_or_default());
+        if !screen.egui.egui_ctx().input(|i| i.pointer.any_down()) {
+            log::info!("an artwork dragged out was let go of before its file was written");
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let image = drag::Image::Raw(files::drag_picture(&dir, 256).unwrap_or_default());
         let item = drag::DragItem::Files(vec![path]);
         if let Err(e) = drag::start_drag(&*screen.window, item, image, |_, _| {}, drag::Options::default()) {
             log::warn!("dragging an artwork out: {e}");
@@ -1832,6 +1919,9 @@ impl App {
 
     #[cfg(not(any(windows, target_os = "macos")))]
     fn drag_out(&mut self, _artwork: &procraft_core::GalleryArtwork) {}
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn drag_written(&mut self) {}
 
     /// The interface's frame couldn't go up to the GPU (short of memory): what is kept on it only to
     /// be quicker is let go of (the brush library's sample strokes, the canvas's spares and the
@@ -1916,13 +2006,16 @@ impl App {
     }
 
     /// The window goes from the screen while the artwork open is still being made (its canvas
-    /// waits for the canvases' pipelines: a minute or more on a slow GPU's shader compiler), as
-    /// keeping it waits for that: no window stands still meanwhile. True if it went.
+    /// waits for the canvases' pipelines: a minute or more on a slow GPU's shader compiler), or a
+    /// picture or video is still being brought into it, as keeping it waits for that: no window
+    /// stands still meanwhile. True if it went.
     fn hide_while_opening(&self) -> bool {
-        let waits = self.opening.as_ref().is_some_and(|(_, made)| !made.is_finished());
+        let inserting = self.session.is_some() && self.ui.inserting();
+        let waits = inserting || self.opening.as_ref().is_some_and(|(_, made)| !made.is_finished());
         if waits && let Some(screen) = &self.screen {
             log::info!(
-                "closing while a canvas is still being made: the window goes, the artwork is kept once it is made"
+                "closing while a canvas is still being made, or something brought in ({inserting}): the window goes, \
+                 the artwork is kept once that is done"
             );
             screen.window.set_visible(false);
         }
@@ -1936,6 +2029,21 @@ impl App {
     /// left while that is asked.
     fn leave_artwork(&mut self, then: Option<questions::Then>) -> bool {
         if self.leave_question.is_open() {
+            return false;
+        }
+        // a picture or video still being brought in (a video takes seconds and more) is the
+        // artwork's: left once it is in, the window going on meanwhile; one closing waits for it
+        // with its window gone (see `hide_while_opening`)
+        if let Some(then) = then.filter(|t| *t != questions::Then::Close)
+            && self.session.is_some()
+            && self.ui.inserting()
+        {
+            if self.leave_after_insert.replace(then) != Some(then) {
+                self.ui.tell_inserting();
+            }
+            if let Some(screen) = &self.screen {
+                screen.window.request_redraw();
+            }
             return false;
         }
         if let Some(session) = self.session.clone() {
@@ -2049,15 +2157,12 @@ impl App {
                 self.ui.started_new();
                 None
             }
-            // one picked, beside it: read on a thread of its own as the gallery's Import does (a
-            // big file takes seconds), this one open meanwhile and kept as that one opens
+            // those picked, beside it: each read on a thread of its own as the gallery's Import
+            // does (a big file takes seconds), this one open meanwhile and kept as the first opens
             Action::Open => {
                 if let Some(paths) = files::pick_artwork_files(&[]) {
                     let folder = self.artwork_folder();
-                    match &mut self.importing {
-                        Some(importing) => importing.rest.push_back(paths),
-                        None => self.importing = Importing::next([paths].into(), folder),
-                    }
+                    Importing::add(&mut self.importing, paths, folder);
                 }
                 None
             }
@@ -2123,6 +2228,32 @@ fn redraw_paced(window: &Window, last_frame: Instant, gap: Duration, later: &mut
 
 #[cfg(test)]
 mod tests {
+    /// Every file picked together comes in, one after another (Open read the first and left the rest out
+    /// with nothing said), after those already coming in; a model still takes the files picked with it.
+    #[test]
+    fn every_file_picked_together_comes_in() {
+        use super::{ImportStage, Importing};
+        let dir = std::env::temp_dir().join(format!("procraft-open-several-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = |name: &str| {
+            let path = dir.join(name);
+            image::RgbaImage::from_pixel(4, 2, image::Rgba([9, 8, 7, 255])).save(&path).unwrap();
+            path
+        };
+        let mut importing = None;
+        Importing::add(&mut importing, vec![picture("a.png"), picture("b.png"), picture("c.png")], None);
+        Importing::add(&mut importing, vec![dir.join("cat.obj"), dir.join("cat.mtl")], None);
+        let Importing { stage, rest, .. } = importing.unwrap();
+        let ImportStage::Reading(reading) = stage else { panic!("the first isn't read") };
+        let (first, _) = reading.join().unwrap().expect("the first picture opens");
+        assert_eq!((first.info().width, first.info().height), (4, 2));
+        let names = |paths: &Vec<std::path::PathBuf>| {
+            paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(rest.iter().map(names).collect::<Vec<_>>(), ["b.png", "c.png", "cat.obj cat.mtl"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The title marks an artwork with changes no save has yet, and is looked at again a second
     /// later until one has them; then not again. Looking at it again only sets the title if it
     /// changed, and asks for nothing to be drawn (no frame comes of it: on OpenGL a frame's swap

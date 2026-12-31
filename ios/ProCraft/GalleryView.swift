@@ -100,6 +100,15 @@ struct GalleryShare {
     let artworks: [GalleryArtwork]
     let from: CGRect?
     var group = GalleryModel.groupName
+    /// Whether one of them is a model's.
+    let ofModel: Bool
+
+    init(artworks: [GalleryArtwork], from: CGRect?, group: String = GalleryModel.groupName) {
+        self.artworks = artworks
+        self.from = from
+        self.group = group
+        ofModel = artworks.contains { holdsModel(dir: $0.dir) }
+    }
 }
 
 /// The gallery: its title and buttons, then the artworks kept on the iPad (the core's store, in the
@@ -109,6 +118,11 @@ struct GalleryShare {
 /// artworks and stacks; + makes a new canvas.
 struct GalleryView: View {
     let onOpen: (OpenArtwork) -> Void
+
+    /// An artwork is being read, or its brushes are, and shows in a moment.
+    private var loadingArtwork: Bool {
+        model.loadingArtwork || OpenCanvas.shared.opening
+    }
 
     @Environment(\.displayScale) private var displayScale
     @State private var model = GalleryModel.shared
@@ -726,7 +740,7 @@ struct GalleryView: View {
             }
             .overlay {
                 // only a slow artwork (a big one) says it is being opened; a quick one just opens
-                if model.loadingArtwork, slowOpening {
+                if loadingArtwork, slowOpening {
                     ZStack {
                         openingVeil
                         Text(verbatim: tr("Opening…"))
@@ -737,9 +751,9 @@ struct GalleryView: View {
                     .allowsHitTesting(false)
                 }
             }
-            .task(id: model.loadingArtwork) {
+            .task(id: loadingArtwork) {
                 slowOpening = false
-                guard model.loadingArtwork else { return }
+                guard loadingArtwork else { return }
                 try? await Task.sleep(for: slowOpeningAfter)
                 if !Task.isCancelled {
                     slowOpening = true

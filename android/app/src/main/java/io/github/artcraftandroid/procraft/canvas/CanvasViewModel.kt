@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -61,6 +62,7 @@ import io.github.artcraftandroid.procraft.core.GuideSettings
 import io.github.artcraftandroid.procraft.core.Interpolation
 import io.github.artcraftandroid.procraft.core.LayerInfo
 import io.github.artcraftandroid.procraft.core.TextAlignment
+import io.github.artcraftandroid.procraft.core.TextHandle
 import io.github.artcraftandroid.procraft.core.TextInfo
 import io.github.artcraftandroid.procraft.core.TextRunInfo
 import io.github.artcraftandroid.procraft.core.TextSide
@@ -84,6 +86,7 @@ import io.github.artcraftandroid.procraft.gallery.Palette
 import io.github.artcraftandroid.procraft.core.blendModes
 import io.github.artcraftandroid.procraft.core.brushBlendModes
 import io.github.artcraftandroid.procraft.core.grainBlendModes
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -159,6 +162,20 @@ internal fun previewsAfterDrop(order: List<String>, changes: List<Pair<String, S
 internal fun sliderPanelKeeps(at: androidx.compose.ui.geometry.Offset, bar: androidx.compose.ui.geometry.Rect, panel: androidx.compose.ui.geometry.Rect): Boolean =
     bar.contains(at) || panel.contains(at)
 
+/**
+ * What [read] reads of the brush library's files once every write of them asked for ([writes]) has ended. An artwork opened
+ * while the last one's brushes were still being kept (a big set just brought in takes seconds) read the library without
+ * them, and the next change to it there kept it so: the brushes brought in were gone.
+ */
+internal suspend fun <T> afterWrites(writes: Mutex, read: () -> T): T = writes.withLock { read() }
+
+/**
+ * [work] off the main thread, done to its end even if this scope is over, or ends before it starts: what is saved as the app
+ * closes. (A view model's scope is cancelled before its onCleared: a save launched there, or by onStop just before, was dropped.)
+ */
+internal fun CoroutineScope.launchToEnd(work: suspend () -> Unit): Job =
+    CoroutineScope(coroutineContext.minusKey(Job) + Dispatchers.IO).launch { work() }
+
 /** Whether [b] is the brush in use ([current]): the one the library shows highlighted, and opens in the studio when tapped. */
 internal fun isBrushInUse(b: BrushInfo, current: BrushInfo?): Boolean = current != null && current.set == b.set && current.index == b.index
 
@@ -168,7 +185,22 @@ enum class Panel { NONE, LAYERS, COLOR, BRUSHES, ACTIONS, ADJUSTMENTS }
  * The eyedropper while it is open: the window point (pixels), what is shown around it, the colour it would pick, and
  * how far above the point its loupe is centred (dp: none for a pen, so its middle is under the tip).
  */
-class PickState(val x: Float, val y: Float, val image: ImageBitmap?, val rgb: Int?, val fromReference: Boolean = false, val lift: Float = LOUPE_LIFT_DP)
+class PickState(val x: Float, val y: Float, val image: ImageBitmap?, val rgb: Int?, val fromReference: Boolean = false, val lift: Float = LOUPE_LIFT_DP, val fromLayer: Boolean = false, val switched: Int = 0) {
+    /**
+     * This with a read's answer, staying where it is: what is shown around the point read, the colour (none read, the last
+     * stays) and whether the current layer alone was read. [switched] counts another finger's switches of that since it opened (not what it opened with).
+     */
+    internal fun read(image: ImageBitmap?, rgb: Int?, fromLayer: Boolean) = PickState(
+        x, y, image ?: this.image, rgb ?: this.rgb, lift = lift, fromLayer = fromLayer,
+        switched = if (this.image != null && fromLayer != this.fromLayer) switched + 1 else switched,
+    )
+
+    /** This moved to window point ([x], [y]). */
+    internal fun at(x: Float, y: Float) = PickState(x, y, image, rgb, fromReference, lift, fromLayer, switched)
+
+    /** Whether the colour is named after [before] (Color Description Notifications): it changed, or what is read did. */
+    internal fun names(before: PickState) = rgb != null && (rgb != before.rgb || switched != before.switched)
+}
 
 /** How far above a finger the eyedropper's loupe is centred (dp), clear of it. */
 const val LOUPE_LIFT_DP = 40f
@@ -773,7 +805,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             pluginOffer = offer
         },
         installed = { pluginsChanged() },
-    )
+        keepOff = { key -> PluginValues.keepOffNow(PluginStore.prefs(app), key) },
+    ).also { it.start() }
 
     private val pluginReaches = HashMap<String, String?>()
 
@@ -784,16 +817,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
     var pluginList by mutableStateOf(plugins.plugins())
         private set
-
-    /** The core plugins removed (the app comes with them), for the Plugins page to restore. */
-    var removedCore by mutableStateOf(runCatching { plugins.removedCore() }.getOrDefault(emptyList()))
-        private set
-
-    /** Restores the core plugin [id] removed: back as the app comes with it, off. */
-    fun restoreCore(id: String) {
-        plugins.restoreCore(id)?.let { message = it }
-        pluginsChanged()
-    }
 
     /** Version 2 plugins' asks for files picked or saved (files.pick, files.save): the system's pickers (MainActivity sets their opener), one at a time, every ask answered once, off the main thread. */
     val pluginFiles = PluginFilePicks<android.net.Uri> { ask, uris -> viewModelScope.launch(Dispatchers.IO) { pluginFileHands.answer(ask, uris) } }
@@ -1340,10 +1363,30 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     if (io.github.artcraftandroid.procraft.core.pluginSliderWhole(c.control)) edit.putInt(c.control.key, c.control.value.roundToInt()) else edit.putFloat(c.control.key, c.control.value)
                 is io.github.artcraftandroid.procraft.core.PluginControl.File -> Unit
                 is io.github.artcraftandroid.procraft.core.PluginControl.Folder -> Unit
+                is io.github.artcraftandroid.procraft.core.PluginControl.Colour -> Unit
                 is io.github.artcraftandroid.procraft.core.PluginControl.Texture -> edit.putInt(c.control.key, c.control.value)
             }
         }
         edit.apply()
+        pluginsChanged()
+    }
+
+    /** A plugin's slider dragged to [value]: what it sets shows, and is kept once it is let go ([setPluginSlider]). */
+    fun showPluginSlider(slider: io.github.artcraftandroid.procraft.core.PluginSlider, value: Float) {
+        if (plugins.setSlider(slider.key, value) != null) pluginsChanged()
+    }
+
+    /** What the window has for the interface at 100 % (dp). */
+    var interfaceRoom = androidx.compose.ui.geometry.Size(0f, 0f)
+
+    /** A drag of [slider] if it sizes the interface or a part of it: what the size shown goes by, no plugin told, until it is let go ([setPluginSize]). */
+    fun sizeDrag(slider: io.github.artcraftandroid.procraft.core.PluginSlider): io.github.artcraftandroid.procraft.core.SizeDrag? =
+        plugins.sizeDrag(slider, interfaceRoom.width, interfaceRoom.height)
+
+    /** A slider that sizes the interface let go at [value], kept as it is, between two whole percents too. */
+    fun setPluginSize(slider: io.github.artcraftandroid.procraft.core.PluginSlider, value: Float) {
+        val landed = plugins.setSize(slider.key, value) ?: return
+        interfacePrefs.edit().putFloat(slider.key, landed).apply()
         pluginsChanged()
     }
 
@@ -1354,6 +1397,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (io.github.artcraftandroid.procraft.core.pluginSliderWhole(slider)) edit.putInt(slider.key, landed.roundToInt()) else edit.putFloat(slider.key, landed)
         edit.apply()
         pluginsChanged()
+    }
+
+    /** A plugin's colour [key] set on the wheel ([hue], [saturation] and [brightness], 0 to 1 each): the sliders it stands for kept as set on the card. */
+    fun setPluginColour(key: String, hue: Float, saturation: Float, brightness: Float) {
+        keepPluginControls(plugins.setColour(key, hue, saturation, brightness))
     }
 
     /** A sound picked at [uri] for a plugin's file control [key]: read in the background (any sound Android can play, a minute of it at most), then kept with the plugin; told if it can't be used. */
@@ -1434,7 +1482,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The list as it stands: a plugin may have stopped on a stroke since it was read. */
     fun readPlugins() {
         pluginList = plugins.plugins()
-        removedCore = runCatching { plugins.removedCore() }.getOrDefault(emptyList())
         penActionKeys = plugins.actionsIn(io.github.artcraftandroid.procraft.core.PluginPlace.PEN).map { it.key }.toSet()
         followPluginLooks()
         followLayout()
@@ -1444,7 +1491,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private fun pluginsChanged() {
         readPlugins()
         // the plugin store's cards and page say whether each is installed, and on
-        pluginBrowse.changed()
+        pluginBrowse.follow(pluginList, plugins.restricted())
         session?.let { s ->
             applyPlugins(s)
             // what they show changes with them: the layers' rows (a label a plugin gives), and the
@@ -1569,7 +1616,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The brush library as edited, in a file: brought-in brushes' images make it too big for preferences. */
     private val brushesDir = File(app.filesDir, "brushes")
     private val brushLibraryFile = File(brushesDir, "library.json")
-    /** Writes of the library, one at a time. */
+    /** Writes of the library, one at a time; an artwork opened reads it in its turn too ([afterWrites]). */
     private val brushLibraryWrites = Mutex()
     var transformKind by mutableStateOf(enumPref(TRANSFORM_KIND, TransformKind.FREEFORM))
         private set
@@ -1765,8 +1812,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var viewMatrix by mutableStateOf(listOf(1f, 0f, 0f, 1f, 0f, 0f))
         private set
 
-    private var pickJob: Job? = null
-    private var pendingPick: Pair<Float, Float>? = null
 
     // the palettes, kept by the shared core
     private val paletteStore = io.github.artcraftandroid.procraft.core.Palettes.open(File(app.filesDir, "palettes.json").path)
@@ -2487,7 +2532,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val now = withContext(Dispatchers.Default) {
                 kept.keys.associateWith { key ->
-                    pickedPlace(key)?.let { (set, index) -> runCatching { s.brushPreviewLook(set, index) }.getOrNull() }
+                    strokePlace(key)?.let { (set, index) -> runCatching { s.brushPreviewLook(set, index) }.getOrNull() }
                 }
             }
             if (session !== s) return@launch
@@ -2702,14 +2747,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val p3 = bounds.outColorSpace == android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.DISPLAY_P3)
         val sample = halvingsToFit(bounds.outWidth, bounds.outHeight, MAX_PICTURE)
-        if (sample == 1) return ClipboardPicture(bounds.outWidth, bounds.outHeight, p3)
+        val turn = pictureTurn { resolver.openInputStream(uri) }
+        if (sample == 1) return uprightSize(bounds.outWidth, bounds.outHeight, turn).let { (w, h) -> ClipboardPicture(w, h, p3) }
         // the decoder's own size for it, shrunk
         val sampled = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
             inSampleSize = sample
         }
         resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, sampled) }
-        ClipboardPicture(sampled.outWidth.coerceAtLeast(1), sampled.outHeight.coerceAtLeast(1), p3)
+        uprightSize(sampled.outWidth.coerceAtLeast(1), sampled.outHeight.coerceAtLeast(1), turn).let { (w, h) -> ClipboardPicture(w, h, p3) }
     }.getOrNull()
 
     /** The New canvas list's Clipboard row: a new artwork of the picture on the system's clipboard, as a picture file brought in makes one. */
@@ -2900,17 +2946,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** [entries] deleted, a stack with every artwork in it (Delete asks first). */
+    /** [entries] deleted, a stack with every artwork in it (Delete asks first); any that couldn't be stay, told of once. */
     fun deleteEntries(entries: List<io.github.artcraftandroid.procraft.gallery.GalleryEntry>) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                for (e in entries) {
-                    when (e) {
-                        is Artwork -> store.delete(e)
-                        is io.github.artcraftandroid.procraft.gallery.Stack -> store.deleteStack(e)
-                    }
-                }
-            }
+            withContext(Dispatchers.IO) { store.delete(entries) }?.let { message = it }
             refreshGallery()
         }
     }
@@ -2994,7 +3033,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             opening = false
-            start(s, store.newFolder(galleryDir), brushesLoaded = true)
+            start(s, store.newFolder(galleryDir))
             timeLapse?.settings = p.timeLapse
             startedNew()
         }
@@ -3048,7 +3087,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 message = tr("The plugin couldn't make this artwork.")
                 return@launch
             }
-            start(s, store.newFolder(galleryDir), brushesLoaded = true)
+            start(s, store.newFolder(galleryDir))
             startedNew()
         }
     }
@@ -3145,9 +3184,46 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (timeLapseDisabled) changeTimeLapseRecording(false)
     }
 
+    /** Pictures being read to be new artworks (the gallery says so once one takes long). */
+    var picturesComing by mutableIntStateOf(0)
+        private set
+
+    /**
+     * A new artwork [s] made of a file read meanwhile, opened; or, another artwork opened or opening
+     * by now, saved in the gallery beside it: put in its place, the canvas still showed the other,
+     * its strokes going there and everything else to the new one. Whether it was opened.
+     */
+    private suspend fun startRead(s: CanvasSession): Boolean {
+        val dir = store.newFolder(galleryDir)
+        if (!opening && session == null) {
+            start(s, dir)
+            startedNew()
+            return true
+        }
+        withContext(Dispatchers.IO) {
+            runCatching { s.save(dir.path) }.onFailure {
+                AppLog.e("ProCraft", "keeping an artwork read while another was open", it)
+                dir.deleteRecursively()
+            }.also { s.releaseCanvas() }
+        }.onFailure {
+            val reason = (it as? io.github.artcraftandroid.procraft.core.MobileException.File)?.reason ?: it.message.orEmpty()
+            message = io.github.artcraftandroid.procraft.core.saveFailureSaid(reason)
+        }
+        galleryVersion++
+        refreshGallery()
+        return false
+    }
+
     /** A new artwork from a photo or picture file, its size, the picture as its one layer. */
     fun newFromPicture(uri: android.net.Uri) {
-        viewModelScope.launch { pictureArtwork(uri) }
+        viewModelScope.launch {
+            picturesComing++
+            try {
+                pictureArtwork(uri)
+            } finally {
+                picturesComing--
+            }
+        }
     }
 
     /** [newFromPicture], the artwork called [title] (an imported file's name). */
@@ -3166,8 +3242,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 loadBrushes(it)
             }
         }
-        start(s, store.newFolder(galleryDir), brushesLoaded = true)
-        startedNew()
+        startRead(s)
     }
 
     /** The open artwork paints on a model: one finger turns it. */
@@ -3229,6 +3304,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             changeExposure(kept.exposure)
             changeEnvironmentShown(kept.shown)
             s?.setModelLights(kept.lights)
+            s?.putBackLightTurn()
         }
         s?.setLightingStudio(false)
         modelLights = s?.modelLights() ?: emptyList()
@@ -3558,7 +3634,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val artwork = (title ?: name.substringBeforeLast('.')).ifBlank { tr("Untitled Artwork") }
                 CanvasSession.openModel(file, name, files, artwork, 0u)
-                    .also(::loadModelTextures).also(::loadBrushes)
+                    .also(::loadModelTextures).also { loadBrushes(it) }
             }.onFailure {
                 AppLog.e("ProCraft", "opening a model", it)
                 why = (it as? io.github.artcraftandroid.procraft.core.MobileException.File)?.reason?.substringAfter(": ", "")
@@ -3568,8 +3644,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             message = why?.takeIf { it.isNotEmpty() }?.let { tr("This model can't be opened: {0}.", it) } ?: tr("This model can't be opened.")
             return
         }
-        start(s, store.newFolder(galleryDir), brushesLoaded = true)
-        startedNew()
+        startRead(s)
     }
 
     /**
@@ -3678,7 +3753,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             following.cancel()
             val made = withContext(Dispatchers.IO) { importMade.toList().filter { it.isDirectory } }
             if (importCancelled) {
-                withContext(Dispatchers.IO) { made.forEach { it.deleteRecursively() } }
+                withContext(Dispatchers.IO) { made.forEach { store.discard(it) } }
                 refreshGallery()
                 return null
             }
@@ -3717,15 +3792,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             // saved stays, and they come in only if it is left without saving
             if (session != null) return@launch closeArtwork { importFiles(uris) }
             if (models.isEmpty()) {
-                for (uri in uris) {
-                    if (session != null) return@launch closeArtwork { importFiles(uris.drop(uris.indexOf(uri))) }
+                for ((i, uri) in uris.withIndex()) {
+                    if (session != null) return@launch closeArtwork { importFiles(uris.drop(i)) }
                     importWithCard(uri, open = uris.size == 1)
                 }
                 return@launch
             }
             val picked = (uris.indices - models.toSet()).mapNotNull { i -> names[i]?.let { uris[i] to it } }
-            for (i in models) {
-                if (session != null) return@launch closeArtwork { importFiles(uris) }
+            for ((k, i) in models.withIndex()) {
+                if (session != null) return@launch closeArtwork { importFiles(modelsLeft(uris, models, k)) }
                 newFromModel(uris[i], names[i] ?: continue, picked)
             }
         }
@@ -3779,7 +3854,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             // a model's artwork, whole
             val ok = withContext(Dispatchers.IO) {
                 val dir = importFolder()
-                io.github.artcraftandroid.procraft.core.unpackModelArtwork(zipFile.path, dir.path).also { if (!it) dir.deleteRecursively() }
+                io.github.artcraftandroid.procraft.core.unpackModelArtwork(zipFile.path, dir.path).also { if (!it) store.discard(dir) }
             }
             if (!ok) logRefused(from, uri, zipFile, name, listOf("a model's artwork"), "the model's artwork couldn't be unpacked")
             if (ok) refreshGallery() else message = tr("This file can't be opened.")
@@ -3812,7 +3887,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 val dir = importFolder()
                 val read = runCatching { zipFile.inputStream().use { io.github.artcraftandroid.procraft.gallery.ArtworkFile.read(it, dir) } }
                 failure = read.exceptionOrNull()
-                (read.getOrNull() == true || importPackage(zipFile, dir)).also { if (!it) dir.deleteRecursively() }
+                (read.getOrNull() == true || importPackage(zipFile, dir)).also { if (!it) store.discard(dir) }
             }
             if (!ok) logRefused(from, uri, zipFile, name, listOf("artworks of ours", "layered packages"), if (noRoom(fullBefore, failure)) "no room to keep it" else "neither read it${failure?.let { " ($it)" } ?: ""}")
             if (ok) refreshGallery() else message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else tr("This file can't be opened.")
@@ -3834,7 +3909,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val outcome = withContext(Dispatchers.IO) {
             val pages = File(app.cacheDir, "pdf-${System.nanoTime()}").apply { mkdirs() }
             val dir = importFolder()
-            try {
+            anyFailure({ e ->
+                AppLog.e("ProCraft", "importing a PDF", e)
+                failure = e
+                io.github.artcraftandroid.procraft.core.PagesOutcome.Unreadable
+            }) {
                 app.contentResolver.openFileDescriptor(uri, "r")?.use { fd ->
                     android.graphics.pdf.PdfRenderer(fd).use { pdf ->
                         if (pdf.pageCount == 0) return@use io.github.artcraftandroid.procraft.core.PagesOutcome.Unreadable
@@ -3867,13 +3946,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     }
                 } ?: io.github.artcraftandroid.procraft.core.PagesOutcome.Unreadable
-            } catch (e: Exception) {
-                AppLog.e("ProCraft", "importing a PDF", e)
-                failure = e
-                io.github.artcraftandroid.procraft.core.PagesOutcome.Unreadable
-            } finally {
+            }.also {
                 pages.deleteRecursively()
-            }.also { if (it != io.github.artcraftandroid.procraft.core.PagesOutcome.Imported) dir.deleteRecursively() }
+                if (it != io.github.artcraftandroid.procraft.core.PagesOutcome.Imported) store.discard(dir)
+            }
         }
         when (outcome) {
             io.github.artcraftandroid.procraft.core.PagesOutcome.Imported -> refreshGallery()
@@ -3901,7 +3977,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 io.github.artcraftandroid.procraft.core.PsdOutcome.Unreadable
             } finally {
                 temp.delete()
-            }.also { if (it != io.github.artcraftandroid.procraft.core.PsdOutcome.Imported) dir.deleteRecursively() }
+            }.also { if (it != io.github.artcraftandroid.procraft.core.PsdOutcome.Imported) store.discard(dir) }
         }
         when (outcome) {
             io.github.artcraftandroid.procraft.core.PsdOutcome.Imported -> refreshGallery()
@@ -4130,18 +4206,24 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
             val s = withContext(Dispatchers.IO) {
                 runCatching {
-                    CanvasSession.open(a.dir.path).also {
+                    CanvasSession.open(a.dir.path).let {
+                        // its canvas made from here on a thread of its own, its layers read while the
+                        // brushes are and the canvas's screen comes up (a plugin's own artwork goes to
+                        // its plugin first, which may change it)
+                        if (it.pluginKind() == null) it.beginCanvas()
                         loadBrushes(it)
                         // a plugin's own artwork goes to its plugin (on); else it shows what it last drew
                         if (it.pluginKind() != null) it.openPluginArtwork(plugins)
+                        // its time-lapse's frames counted here too, not on the app's thread (thousands of files)
+                        it to TimeLapse(a.dir)
                     }
                 }
             }
             opening = false
-            s.onSuccess {
-                val m = it.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
-                galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(it, m), opening = true, turns = a.turns) }
-                start(it, a.dir, brushesLoaded = true)
+            s.onSuccess { (opened, lapse) ->
+                val m = opened.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
+                galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(opened, m), opening = true, turns = a.turns) }
+                start(opened, a.dir, lapse)
                 then?.invoke()
             }.onFailure { message = tr("This artwork can't be opened.") }
         }
@@ -4287,7 +4369,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     if (exportCancelled) return@runCatching emptyList<File>()
                     exportStage = "page ${i + 1} of ${list.size}"
                     val added = runCatching {
-                        CanvasSession.open(a.dir.path).use { s ->
+                        CanvasSession.openToRead(a.dir.path).use { s ->
                             s.resetExportProgress()
                             openedToExport(s)
                             try {
@@ -4340,12 +4422,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun deleteArtwork(a: Artwork) {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { store.delete(a) }
-            refreshGallery()
-        }
-    }
+    fun deleteArtwork(a: Artwork) = deleteEntries(listOf(a))
 
     fun duplicateArtwork(a: Artwork) {
         viewModelScope.launch {
@@ -4355,12 +4432,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Stack [s] deleted, with every artwork in it. */
-    fun deleteStack(s: io.github.artcraftandroid.procraft.gallery.Stack) {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { store.deleteStack(s) }
-            refreshGallery()
-        }
-    }
+    fun deleteStack(s: io.github.artcraftandroid.procraft.gallery.Stack) = deleteEntries(listOf(s))
 
     /** A copy of stack [s] right after it, each of its artworks copied. */
     fun duplicateStack(s: io.github.artcraftandroid.procraft.gallery.Stack) {
@@ -4435,6 +4507,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         closeSelecting()
         endAdjustment(true)
         val s = session ?: return
+        endEditors()
         noteTime()
         keepChoices(s)
         val dir = artworkDir ?: return leave(s, null, saved = false, then)
@@ -4442,6 +4515,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         closingSaves.incrementAndGet()
         viewModelScope.launch {
             val outcome = try {
+                // the last letters typed are drawn into their layer first
+                textJob?.join()
                 withContext(Dispatchers.IO) { s.saveToLeave(dir.path) }
             } finally {
                 closingSaves.decrementAndGet()
@@ -4466,6 +4541,20 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    /**
+     * What is open over the whole canvas ends with the artwork it is about (a file opened from another app leaves the
+     * artwork whatever is open): the brush studio, the guide editor and the text being typed kept, a crop let go. Left as
+     * they were they stood over the next artwork, where the studio's Cancel deleted that one's brush in use.
+     */
+    private fun endEditors() {
+        if (studioOpen) studioClosed(true)
+        endCrop(false)
+        if (guideEditing) closeGuideEditor(true)
+        // (the core ends the text itself as it saves)
+        textInfo = null
+        textStyleOpen = false
     }
 
     /** Stays on the artwork that couldn't be saved (the default). */
@@ -4628,7 +4717,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * pointer went down elsewhere (holding the modify button), which the view holding the canvas
      * never passes on.
      */
-    var canvasJoined: ((android.view.MotionEvent) -> Unit)? = null
+    var canvasJoined: ((android.view.MotionEvent, Boolean) -> Unit)? = null
 
     /**
      * The canvas view's own hover handling, for a pen's hover (the window's) kept away from the interface while a
@@ -4649,6 +4738,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** A pen's side button came as a key (see [penKeyButton]): true if a canvas took it. */
     fun penKey(second: Boolean, action: PenKeyAction = PenKeyAction.PRESSED): Boolean {
         if (screen != Screen.CANVAS || session == null) return false
+        // (the store's window is over the canvas: nothing is done to it meanwhile)
+        if (pluginBrowse.windowOpen) return true
         val heard = penKeyHeard ?: return false
         heard(second, action)
         return true
@@ -4844,7 +4935,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val dir = artworkDir ?: return
         noteTime()
         keepChoices(s)
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launchToEnd {
             told(runCatching { s.save(dir.path) }.map { true })
             // its new picture on the home screen's widget
             io.github.artcraftandroid.procraft.gallery.RecentArtworkWidget.refresh(getApplication<Application>())
@@ -4854,9 +4945,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Gives [s] the app's brushes as they were kept: the library (else the edits earlier versions
      * kept), brushes shipped since joining it once, and the brushes in use. Reading the library
-     * takes half a second, so callers off the main thread do this before [start].
+     * takes half a second, so callers do this off the main thread, before [start].
      */
-    private fun loadBrushes(s: CanvasSession) {
+    private suspend fun loadBrushes(s: CanvasSession): Unit = afterWrites(brushLibraryWrites) {
         // earlier versions kept the library, what had shipped and the brushes in use in preferences:
         // moved into the brushes' folder once
         if (!brushLibraryFile.exists()) {
@@ -4877,7 +4968,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (!s.openBrushes(brushesDir.path)) brushPrefs.getString(BRUSH_CHANGES, null)?.let { s.applyBrushChanges(it) }
     }
 
-    private fun start(s: CanvasSession, dir: File, brushesLoaded: Boolean = false) {
+    /** [lapse]: the artwork's time-lapse, if it was opened off the app's thread (else opened here). */
+    private fun start(s: CanvasSession, dir: File, lapse: TimeLapse? = null) {
         // Gradient Map maps by the library
         s.useGradients(gradientLibrary)
         // the canvas's colours are P3 or sRGB numbers: the colour panel and swatches follow
@@ -4893,11 +4985,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         readPlugins()
         s.setInputSettings(inputStabilization, inputMotionFiltering, inputMotionExpression, inputPressureSmoothing, inputTipAttached, inputCurve.flatMap { listOf(it.x, it.y) })
         applyAppSettings(s)
-        timeLapse = TimeLapse(dir).also {
+        timeLapse = (lapse ?: TimeLapse(dir)).also {
             timeLapseRecording = it.recording
             timeLapseRecorded = it.count > 0
         }
-        if (!brushesLoaded) loadBrushes(s)
         s.useColourHistory(colourHistory)
         session = s
         reopenedSeen = s.reopenedAfterLoss()
@@ -4950,10 +5041,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         applyColor()
         readSliders()
         refresh()
-        brushSets = s.brushLibrary()
+        // the library in use is among the libraries as read: walked once, not again on its own
         readLibraries()
+        brushSets = brushLibraries.firstOrNull { it.current }?.sets ?: s.brushLibrary()
         currentBrush = s.currentBrush()
         screen = Screen.CANVAS
+        // brushes or palettes of theirs that couldn't be read, the app's own in their place
+        listOfNotNull(s.takeBrushesUnread(), paletteStore.takeUnread()).takeIf { it.isNotEmpty() }?.let { message = it.joinToString("\n\n") }
         // with the canvas shown (before, the sound had no canvas to follow and stayed off until
         // the plugins next changed)
         followStrokeSound()
@@ -4968,6 +5062,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         failureWatch.poke()
         // a canvas the device's graphics can't draw says so (one opened from its cell, by the zoom)
         if (galleryZoom == null) viewModelScope.launch { awaitCanvasDrawn() }
+        // its canvas is made after this, on threads of its own, with the undo history it was saved
+        // with: Undo and Redo show what there is to step once it is there
+        viewModelScope.launch {
+            val made = { runCatching { s.canvasMade() }.getOrDefault(false) }
+            if (awaitMade(CANVAS_POLL_MS, CANVAS_DRAWN_LIMIT_MS, { session === s }, made)) refreshFlags()
+        }
     }
 
     fun select(tool: ToolKind) {
@@ -5260,7 +5360,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Sets button [i] of the ring to give brush [b] to the current tool. */
     fun setQuickSlotBrush(i: Int, b: BrushInfo) {
         val s = session ?: return
-        val key = s.quickBrushKey(b.set, b.index)
+        val key = s.quickBrushKeyById(b.id)
         if (key == 0uL) return
         setQuickSlot(i, QuickAction.BRUSHES, key)
         // the library keeps the brush's key, following it about
@@ -5381,7 +5481,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * key for one of its own moves does.
      */
     internal fun keyShortcut(press: KeyPress, repeat: Boolean = false): Boolean {
-        if (screen != Screen.CANVAS || session == null) return false
+        if (screen != Screen.CANVAS || session == null || pluginBrowse.windowOpen) return false
         val (name, command, shift, alt) = press
         if (pluginPanel?.keyPress == true) {
             if (repeat) return false
@@ -5479,7 +5579,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Alt on a hardware keyboard went down or up: held it is □ held; it taps nothing, being in the system's own shortcuts. */
     fun modifyKey(down: Boolean): Boolean {
-        if (screen != Screen.CANVAS || session == null) return false
+        if (screen != Screen.CANVAS || session == null || down && pluginBrowse.windowOpen) return false
         if (down) modifyPressed() else modifyReleased(true)
         return true
     }
@@ -5737,7 +5837,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val video = { uri: android.net.Uri -> types[uri]?.startsWith("video/") == true }
         val (inserted, others) = uris.partition { types[it]?.startsWith("image/") == true || video(it) }
         others.forEach(::importBrushes)
-        if (inserted.isEmpty()) return
+        // (a picture isn't put on the artwork under Crop and Resize or the guide editor)
+        if (inserted.isEmpty() || guideEditing || cropRect != null) return
         if (transforming) endTransform(true)
         closePanels()
         viewModelScope.launch {
@@ -5761,6 +5862,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (type == "image/gif" || withContext(Dispatchers.IO) { fileName(uri) }?.endsWith(".gif", ignoreCase = true) == true) {
             val bytes = withContext(Dispatchers.IO) { runCatching { resolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull() }
             val done = bytes?.let { withContext(Dispatchers.Default) { runCatching { s.insertGifFrames(it, private) }.getOrNull() } }
+            if (session !== s) return false
             if (done != null) {
                 if (done.added == 0u) {
                     message = if (done.full) noRoom() else tr("This picture can't be opened.")
@@ -5773,6 +5875,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         val image = withContext(Dispatchers.IO) { decodePicture(uri, io.github.artcraftandroid.procraft.ui.CanvasSpace.p3) }
+        // the artwork left while the picture was read: it isn't put on the one open now, nor that one transformed
+        if (session !== s) return false
         if (image == null) {
             message = tr("This picture can't be opened.")
             return false
@@ -5845,16 +5949,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 retriever.setDataSource(getApplication<Application>(), uri)
                 val ms = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                 val count = (ms * fps / 1000L).toInt().coerceIn(1, MAX_VIDEO_FRAMES)
-                for (i in 0 until count) {
+                full = takeFrames(count, { session === s }, { AppLog.w("ProCraft", "no memory for a video's frame", it) }) { i ->
                     val us = i * 1_000_000L / fps
-                    val frame = retriever.getFrameAtTime(us, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: continue
-                    val image = frameImage(frame)
-                    frame.recycle()
-                    if (s.insertFrame(image, private) == null) {
-                        full = true
-                        break
+                    retriever.getFrameAtTime(us, android.media.MediaMetadataRetriever.OPTION_CLOSEST)?.let { frame ->
+                        val image = frameImage(frame)
+                        frame.recycle()
+                        (s.insertFrame(image, private) != null).also { if (it) added++ }
                     }
-                    added++
                 }
             } catch (e: Exception) {
                 AppLog.e("ProCraft", "a video's frames", e)
@@ -5862,6 +5963,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 retriever.release()
             }
         }
+        // the artwork left meanwhile: nothing of this is another one's
+        if (session !== s) return false
         if (added == 0) {
             message = if (full) noRoom() else tr("This video can't be opened.")
             return false
@@ -5894,7 +5997,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }.getOrDefault(false)
 
     /**
-     * A picture's straight RGBA pixels, at most [MAX_PICTURE] pixels on a side, its colours turned
+     * A picture's straight RGBA pixels, upright, at most [MAX_PICTURE] pixels on a side, its colours turned
      * into Display P3 ([p3]) or sRGB.
      */
     private fun decodePicture(uri: android.net.Uri, p3: Boolean): io.github.artcraftandroid.procraft.core.ThumbnailImage? = runCatching {
@@ -5909,9 +6012,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             inPreferredColorSpace = android.graphics.ColorSpace.get(if (p3) android.graphics.ColorSpace.Named.DISPLAY_P3 else android.graphics.ColorSpace.Named.SRGB)
         }
         val bitmap = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
-        val buffer = ByteBuffer.allocate(bitmap.width * bitmap.height * 4)
-        bitmap.copyPixelsToBuffer(buffer)
-        io.github.artcraftandroid.procraft.core.ThumbnailImage(bitmap.width.toUInt(), bitmap.height.toUInt(), buffer.array())
+        uprightPixels(bitmap, pictureTurn { resolver.openInputStream(uri) })
     }.getOrNull()
 
     // QuickShape
@@ -5993,7 +6094,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val brush = currentBrush ?: return
         if (target == tool || !switchModes(ModeButton.ToolHeld)) return
         select(target)
-        if (s.selectBrush(brush.set, brush.index)) {
+        if (s.selectBrushById(brush.id)) {
             currentBrush = s.currentBrush()
             readSliders()
             brushSets = s.brushLibrary()
@@ -6018,7 +6119,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
         // the set's last chosen brush becomes the current one, as choosing it again would: the
         // brush it shows highlighted is the one that paints
-        session?.brushSetChoice(index.toUInt())?.let { chooseBrush(it) }
+        brushSets.getOrNull(index)?.let { session?.brushSetChoiceById(it.id) }?.let { chooseBrush(it) }
     }
 
     // ---- time-lapse ----
@@ -6611,7 +6712,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     runCatching {
                         val resolver = getApplication<Application>().contentResolver
                         // no bigger than the core keeps it
-                        windowPicture { o -> resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) } }
+                        windowPicture { o -> resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) } }?.upright(pictureTurn { resolver.openInputStream(uri) })
                     }.getOrNull()
                 }
                 if (image == null) {
@@ -6810,6 +6911,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // as much of the picture as the loupe's window shows, around the point
         val n = (PICK_WINDOW_DP * density * per).roundToInt().coerceIn(1, minOf(bitmap.width, bitmap.height))
         val around = Bitmap.createBitmap(bitmap, (x - n / 2).coerceIn(0, bitmap.width - n), (y - n / 2).coerceIn(0, bitmap.height - n), n, n)
+        pickReads.giveWay()
         picking = PickState(at.x, at.y, around.asImageBitmap(), rgb, fromReference = true, lift = loupeLift(pen))
     }
 
@@ -7024,7 +7126,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun tapText(at: Offset, taps: Int) {
         val p = windowToCanvas(at) ?: return
-        val chosen = session?.textTap(p.x, p.y, taps.coerceAtLeast(1).toUInt()) ?: return
+        chooseText(session?.textTap(p.x, p.y, taps.coerceAtLeast(1).toUInt()) ?: return)
+    }
+
+    /** The letters the core has [chosen] (first and last), the field's too. */
+    private fun chooseText(chosen: List<UInt>) {
         val text = textField.text
         val (start, end) = chosen.map { textIndexToUtf16(text, it).toInt() }.takeIf { it.size == 2 } ?: return
         changeTextField(TextFieldValue(text, TextRange(start, end)))
@@ -7089,6 +7195,25 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val (dx, dy) = (b.x - a.x) to (b.y - a.y)
         val (tx, ty) = if (kotlin.math.abs(det) > 1e-12f) ((m[3] * dx - m[2] * dy) / det) to ((m[0] * dy - m[1] * dx) / det) else dx to dy
         changeText { it.copy(x = it.x + tx, y = it.y + ty) }
+    }
+
+    /**
+     * The handle of the letters chosen (or the caret) a finger at window point [p] takes, within
+     * [reach] pixels of it, unless a side's dot within [sideReach] is nearer.
+     */
+    fun textHandleAt(p: Offset, reach: Float, sideReach: Float): TextHandle? = session?.textHandleAt(p.x, p.y, reach, sideReach, 0f)
+
+    /** A drag of [handle] begins at window point [from]. */
+    fun beginTextHandle(handle: TextHandle, from: Offset): Boolean = session?.textHandleBegin(handle, from.x, from.y) == true
+
+    /** The handle being dragged follows the drag to window point [to]: the letters chosen change. */
+    fun dragTextHandle(to: Offset) {
+        chooseText(session?.textHandleDrag(to.x, to.y) ?: return)
+    }
+
+    /** The text being edited brought up over [bottom] (window pixels), where the keyboard or the sheet covers it; [top] is the bar's foot. */
+    fun keepTextInSight(top: Float, bottom: Float) {
+        if (session?.textKeepInSight(top, bottom) == true) refreshView()
     }
 
     /** The side of the text box whose dot is within [reach] pixels of window point [p], if any. */
@@ -7217,8 +7342,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     // editing the library
 
-    /** The set whose name is being edited in place. */
-    var renamingSet by mutableStateOf<Int?>(null)
+    /**
+     * The set whose name is being edited in place, by its number: what is asked of a brush, a set or a library is asked by
+     * its number, which stays its own while the app runs (the core answers for one that is gone), never by its place.
+     */
+    var renamingSet by mutableStateOf<ULong?>(null)
 
     private val canvasTurns by lazy { CanvasTurns(viewModelScope) }
 
@@ -7232,8 +7360,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         canvasTurns.take(s::canvasFreeSoon, s::awaitCanvas) { if (session === s) act() }
     }
 
-    /** The studio is open on a brush just made: cancelling throws it away. */
-    private var studioNew = false
+    /** The brush just made that the studio is open on (its number), if it is on one: cancelling throws it away. */
+    private var studioNew: ULong? = null
 
     /**
      * After a change to the library: read it again, keep it, and draw previews again (they go by place); or, with the
@@ -7248,10 +7376,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 previews[was]?.let { Triple(now, it, shadedNames[was] == true) to previewLooks[was] }
             }
         }
-        // picks go by place, which may hold another brush now, and so do sample strokes being drawn
+        // (sample strokes being drawn go by place, which may hold another brush now)
         pickedBrushes.clear()
         previewRound++
         brushSets = s.brushLibrary()
+        // a brush or set gone meanwhile takes the name being typed for it with it
+        renamingSet = renamingSet?.takeIf { id -> brushSets.any { it.id == id } }
+        renamingBrush = renamingBrush?.takeIf { id -> brushSets.any { set -> set.brushes.any { it.id == id } } }
         readLibraries()
         currentBrush = s.currentBrush()
         if (shownSet != RECENT_SET) shownSet = shownSet.coerceIn(0, (brushSets.size - 1).coerceAtLeast(0))
@@ -7263,12 +7394,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun duplicateBrush(b: BrushInfo) = whenCanvasFree {
-        session?.duplicateBrush(b.set, b.index) ?: return@whenCanvasFree
-        libraryChanged()
+        if (session?.duplicateBrushById(b.id) == true) libraryChanged()
     }
 
     fun deleteBrush(b: BrushInfo) = whenCanvasFree {
-        if (session?.deleteBrush(b.set, b.index) == true) libraryChanged()
+        if (session?.deleteBrushById(b.id) == true) libraryChanged()
     }
 
     /** The places in set [set] of the brushes that came with the app and are changed: their library rows offer Reset. */
@@ -7276,36 +7406,36 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** A changed brush that came with the app back to how it came (its name kept); a tool using it paints so. */
     fun resetBrush(b: BrushInfo) = whenCanvasFree {
-        if (session?.resetBrush(b.set, b.index) != true) return@whenCanvasFree
+        if (session?.resetBrushById(b.id) != true) return@whenCanvasFree
         libraryChanged()
         readSliders()
     }
 
-    /** The brush whose name is being edited in place, from its menu (its place, "set-index"). */
-    var renamingBrush by mutableStateOf<String?>(null)
+    /** The brush whose name is being edited in place, from its menu (its number). */
+    var renamingBrush by mutableStateOf<ULong?>(null)
 
     fun renameBrush(b: BrushInfo, name: String) {
         renamingBrush = null
-        whenCanvasFree { if (session?.renameBrush(b.set, b.index, name) == true) libraryChanged() }
+        whenCanvasFree { if (session?.renameBrushById(b.id, name) == true) libraryChanged() }
     }
 
-    /** The brushes of the shown set picked by a swipe right, by place ("set-index"). */
-    val pickedBrushes = androidx.compose.runtime.mutableStateListOf<String>()
+    /** The brushes of the shown set picked by a swipe right, by number. */
+    val pickedBrushes = androidx.compose.runtime.mutableStateListOf<ULong>()
 
     fun togglePickedBrush(b: BrushInfo) {
-        val key = "${b.set}-${b.index}"
-        if (!pickedBrushes.remove(key)) pickedBrushes.add(key)
+        if (!pickedBrushes.remove(b.id)) pickedBrushes.add(b.id)
     }
 
     /** One brush is picked, in the current brush's set (which counts as picked): two, so Combine shows. */
     val canCombinePicked: Boolean
         get() {
             val c = currentBrush ?: return false
-            val (set, _) = pickedBrushes.singleOrNull()?.let(::pickedPlace) ?: return false
-            return set == c.set
+            val picked = pickedBrushes.singleOrNull() ?: return false
+            return brushSets.getOrNull(c.set.toInt())?.brushes.orEmpty().any { it.id == picked }
         }
 
-    private fun pickedPlace(key: String): Pair<UInt, UInt>? {
+    /** The place (set, index) a sample stroke is held by, from its key ("set-index"). */
+    private fun strokePlace(key: String): Pair<UInt, UInt>? {
         val (set, index) = key.split('-').map { it.toUIntOrNull() ?: return null }
         return set to index
     }
@@ -7314,13 +7444,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun combinePicked() = whenCanvasFree {
         val s = session ?: return@whenCanvasFree
         val c = currentBrush ?: return@whenCanvasFree
-        val (_, index) = pickedBrushes.singleOrNull()?.let(::pickedPlace) ?: return@whenCanvasFree
-        s.combineRefusal(c.set, c.index, index)?.let {
+        val picked = pickedBrushes.singleOrNull() ?: return@whenCanvasFree
+        s.combineRefusalById(c.id, picked)?.let {
             showNotice(it)
             return@whenCanvasFree
         }
         pickedBrushes.clear()
-        if (s.combineBrushes(c.set, c.index, index)) {
+        if (s.combineBrushesById(c.id, picked)) {
             currentBrush = s.currentBrush()
             libraryChanged()
         }
@@ -7328,10 +7458,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deletePickedBrushes() = whenCanvasFree {
         val s = session ?: return@whenCanvasFree
-        // from the last up, so the places of the rest hold
-        val places = pickedBrushes.mapNotNull(::pickedPlace).sortedByDescending { it.second }
+        val picked = pickedBrushes.toList()
         pickedBrushes.clear()
-        if (places.count { (set, index) -> s.deleteBrush(set, index) } > 0) libraryChanged()
+        if (picked.count { s.deleteBrushById(it) } > 0) libraryChanged()
     }
 
     /**
@@ -7340,23 +7469,32 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * another set they are copied there, those dragged staying where they were (the core's
      * `brushDropPlace` says where).
      */
-    fun dropBrushesOver(brushes: List<BrushInfo>, over: io.github.artcraftandroid.procraft.core.BrushDropOver) = whenCanvasFree {
-        val s = session ?: return@whenCanvasFree
-        val first = brushes.firstOrNull() ?: return@whenCanvasFree
-        val indices = brushes.filter { it.set == first.set }.map { it.index }
-        // the sample strokes held go with their brushes, none drawn again (the rows would show blank meanwhile)
-        val kept = previews.keys.mapNotNull(::pickedPlace).map { (set, index) -> io.github.artcraftandroid.procraft.core.BrushPlace(set, index) }
-        libraryChanged(s.dropBrushesOverKeeping(first.set, indices, over, kept) ?: return@whenCanvasFree)
+    fun dropBrushesOver(brushes: List<BrushInfo>, over: io.github.artcraftandroid.procraft.core.BrushDropOver) {
+        // (the set let go over, as the library shows it now: the canvas may be some time)
+        val onto = when (over) {
+            is io.github.artcraftandroid.procraft.core.BrushDropOver.OnSet -> over.set
+            is io.github.artcraftandroid.procraft.core.BrushDropOver.OnBrush -> over.set
+            is io.github.artcraftandroid.procraft.core.BrushDropOver.InList -> over.set
+        }
+        val set = brushSets.getOrNull(onto.toInt())?.id ?: return
+        whenCanvasFree {
+            val s = session ?: return@whenCanvasFree
+            // the sample strokes held go with their brushes, none drawn again (the rows would show blank meanwhile)
+            val kept = previews.keys.mapNotNull(::strokePlace).map { (set, index) -> io.github.artcraftandroid.procraft.core.BrushPlace(set, index) }
+            libraryChanged(s.dropBrushesById(brushes.map { it.id }, over, set, kept) ?: return@whenCanvasFree)
+        }
     }
 
     /** A new brush at the top of the shown set, opened in the studio. */
-    fun newBrush() = whenCanvasFree {
-        val s = session ?: return@whenCanvasFree
+    fun newBrush() {
         if (shownSet == RECENT_SET) shownSet = currentBrush?.set?.toInt() ?: 0
-        s.newBrush(shownSet.toUInt()) ?: return@whenCanvasFree
-        libraryChanged()
-        studioNew = true
-        openStudio()
+        val set = brushSets.getOrNull(shownSet)?.id ?: return
+        whenCanvasFree {
+            val made = session?.newBrushById(set) ?: return@whenCanvasFree
+            libraryChanged()
+            studioNew = made
+            openStudio()
+        }
     }
 
     /** Every brush library, the one in use among them: for the libraries' cards and the title. */
@@ -7366,15 +7504,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The library popover shows every library's card rather than the one in use. */
     var showingLibraries by mutableStateOf(false)
 
-    /** The library whose name is being edited (its place), if one is. */
-    var renamingLibrary by mutableStateOf<Int?>(null)
+    /** The library whose name is being edited (its number), if one is. */
+    var renamingLibrary by mutableStateOf<ULong?>(null)
 
-    /** The library to delete (its place), once that is confirmed. */
-    var deletingLibrary by mutableStateOf<Int?>(null)
+    /** The library to delete (its number), once that is confirmed. */
+    var deletingLibrary by mutableStateOf<ULong?>(null)
 
-    /** The library in use's name, and its place. */
+    /** The library in use's name, and its number. */
     val libraryName: String get() = brushLibraries.firstOrNull { it.current }?.name ?: tr("Brush library")
-    val libraryPlace: Int get() = brushLibraries.indexOfFirst { it.current }.coerceAtLeast(0)
+    val libraryInUse: ULong get() = brushLibraries.firstOrNull { it.current }?.id ?: 0uL
 
     private fun readLibraries() {
         brushLibraries = session?.brushLibraries().orEmpty()
@@ -7421,26 +7559,29 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Brings library [i] into use and shows it. */
-    fun openLibrary(i: Int) {
+    /** Brings library [id] into use and shows it. */
+    fun openLibrary(id: ULong) {
         showingLibraries = false
-        if (brushLibraries.getOrNull(i)?.current == true) return
-        libraryWork(true, tr("This library can't be opened.")) { it.openBrushLibrary(i.toUInt()) }
+        if (libraryInUse == id) return
+        libraryWork(true, tr("This library can't be opened.")) { it.openBrushLibraryById(id) }
     }
 
-    fun renameLibrary(i: Int, name: String) {
+    fun renameLibrary(id: ULong, name: String) {
         renamingLibrary = null
-        if (name.isBlank() || brushLibraries.getOrNull(i)?.name == name.trim()) return
-        libraryWork(false, tr("The library couldn't be renamed.")) { it.renameBrushLibrary(i.toUInt(), name) }
+        if (name.isBlank() || brushLibraries.firstOrNull { it.id == id }?.name == name.trim()) return
+        libraryWork(false, tr("The library couldn't be renamed.")) { it.renameBrushLibraryById(id, name) }
     }
 
     fun newLibrary() = libraryWork(false, tr("A new library couldn't be made.")) { it.newBrushLibrary() != null }
 
-    fun duplicateLibrary(i: Int) = libraryWork(false, tr("The library couldn't be copied.")) { it.duplicateBrushLibrary(i.toUInt()) != null }
+    fun duplicateLibrary(id: ULong) = libraryWork(false, tr("The library couldn't be copied.")) { it.duplicateBrushLibraryById(id) != null }
 
-    fun deleteLibrary(i: Int) {
+    fun deleteLibrary(id: ULong) {
         deletingLibrary = null
-        libraryWork(brushLibraries.getOrNull(i)?.current == true, tr("The library couldn't be deleted.")) { it.deleteBrushLibrary(i.toUInt()) }
+        libraryWork(libraryInUse == id, tr("The library couldn't be deleted.")) { s ->
+            // asked twice while the first waited for the brushes being kept: gone, as asked
+            s.brushLibraries().none { it.id == id } || s.deleteBrushLibraryById(id)
+        }
     }
 
     /** The library as it ships, back beside the others. */
@@ -7451,29 +7592,29 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return@whenCanvasFree
         shownSet = s.newBrushSet().toInt()
         libraryChanged()
-        renamingSet = shownSet
+        renamingSet = brushSets.getOrNull(shownSet)?.id
     }
 
-    fun renameBrushSet(i: Int, name: String) {
+    fun renameBrushSet(id: ULong, name: String) {
         renamingSet = null
-        whenCanvasFree { if (session?.renameBrushSet(i.toUInt(), name) == true) libraryChanged() }
+        whenCanvasFree { if (session?.renameBrushSetById(id, name) == true) libraryChanged() }
     }
 
-    fun changeBrushSetIcon(i: Int, icon: Int) = whenCanvasFree {
-        if (session?.setBrushSetIcon(i.toUInt(), icon.toUInt()) == true) libraryChanged()
+    fun changeBrushSetIcon(id: ULong, icon: Int) = whenCanvasFree {
+        if (session?.setBrushSetIconById(id, icon.toUInt()) == true) libraryChanged()
     }
 
     /**
-     * Moves set [from] to place [to] (a set held and dragged onto another); the shown set stays
+     * Moves set [id] to place [to] (a set held and dragged onto another); the shown set stays
      * shown, and what is held by place goes with its set.
      */
-    fun moveBrushSet(from: Int, to: Int) = whenCanvasFree {
-        if (from == to || session?.moveBrushSet(from.toUInt(), to.toUInt()) != true) return@whenCanvasFree
+    fun moveBrushSet(id: ULong, to: Int) = whenCanvasFree {
+        val from = brushSets.indexOfFirst { it.id == id }
+        if (from < 0 || from == to || session?.moveBrushSetById(id, to.toUInt()) != true) return@whenCanvasFree
         // past the end is the last place, as the core takes it
         val at = to.coerceAtMost(brushSets.lastIndex)
         val moved = { set: Int -> placeAfterSetMove(set, from, at) }
         if (shownSet != RECENT_SET) shownSet = moved(shownSet)
-        lastBrush = lastBrush?.let { (set, index) -> moved(set.toInt()).toUInt() to index }
         swipedBrush = null
         // no brush changed: their sample strokes go with their sets, not drawn again
         val place = { key: String -> key.substringBefore('-').toIntOrNull()?.let { "${moved(it)}-${key.substringAfter('-')}" } ?: key }
@@ -7484,14 +7625,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         shadedNames.putAll(shaded)
     }
 
-    fun duplicateBrushSet(i: Int) = whenCanvasFree {
-        shownSet = session?.duplicateBrushSet(i.toUInt())?.toInt() ?: return@whenCanvasFree
+    fun duplicateBrushSet(id: ULong) = whenCanvasFree {
+        shownSet = session?.duplicateBrushSetById(id)?.toInt() ?: return@whenCanvasFree
         libraryChanged()
     }
 
-    fun deleteBrushSet(i: Int) = whenCanvasFree {
-        if (session?.deleteBrushSet(i.toUInt()) != true) return@whenCanvasFree
-        if (shownSet >= i) shownSet = (shownSet - 1).coerceAtLeast(0)
+    fun deleteBrushSet(id: ULong) = whenCanvasFree {
+        val at = brushSets.indexOfFirst { it.id == id }
+        if (session?.deleteBrushSetById(id) != true) return@whenCanvasFree
+        if (shownSet >= at) shownSet = (shownSet - 1).coerceAtLeast(0)
         libraryChanged()
     }
 
@@ -7502,20 +7644,21 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     suspend fun brushFileToShare(b: BrushInfo?): File? {
         val s = session ?: return null
-        val name = b?.name ?: brushSets.getOrNull(shownSet)?.name ?: return null
+        val shown = brushSets.getOrNull(shownSet)
+        val name = b?.name ?: shown?.name ?: return null
         val file = File(exportFolder(), brushFileName(name, single = b != null))
         if (b != null) {
             val written = withContext(Dispatchers.IO) {
-                runCatching { s.writeBrushFile(b.set, b.index, file.path) }.onFailure { AppLog.e(TAG, "sharing a brush", it) }.isSuccess
+                runCatching { s.writeBrushFileById(b.id, file.path) }.onFailure { AppLog.e(TAG, "sharing a brush", it) }.isSuccess
             }
             if (!written) showNotice(tr("This brush couldn't be shared."), warning = true)
             return file.takeIf { written }
         }
-        val set = shownSet.toUInt()
+        val set = shown?.id ?: return null
         val writing = io.github.artcraftandroid.procraft.core.BrushFileWriting()
         return withCard(tr("This brush set couldn't be shared."), writing::progress, writing::cancel, what = tr("brush set"), discard = { it.delete() }) {
             withContext(Dispatchers.IO) {
-                runCatching { s.writeBrushSetFile(set, file.path, writing) }
+                runCatching { s.writeBrushSetFileById(set, file.path, writing) }
                     .onFailure { if (!exportCancelled) AppLog.e(TAG, "sharing a brush set", it) }
                     .getOrNull()?.let { file }
             }
@@ -7785,7 +7928,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Brushes read from files, waiting to join the library. */
     private val brushesRead = mutableListOf<io.github.artcraftandroid.procraft.core.BrushesRead>()
 
-    /** The library's Delete question is up (it holds a brush or set by its place). */
+    /** The library holds a brush or set by its place: its Delete question, a menu, a name being typed, a drag. */
     var brushQuestionOpen = false
         set(open) {
             field = open
@@ -7794,8 +7937,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Brushes read meanwhile join the library (a set of their own at the top, or a brush at the
-     * top of a set), that set shown; not while the studio or the Delete question holds a brush
-     * by its place, which they would move: then once that ends.
+     * top of a set), that set shown; not while the studio or the open library ([brushQuestionOpen])
+     * holds a brush or set by its place, which they would move: then once that ends.
      */
     fun addBrushesRead() {
         val s = session ?: return
@@ -7804,10 +7947,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         for (read in brushesRead.toList()) {
             // a library of its own is brought into use off the main thread (its files written)
             if (read.isLibrary()) {
-                libraryWork(true, tr("This library couldn't be added.")) { it.addBrushesRead(read, 0u) != null }
+                libraryWork(true, tr("This library couldn't be added.")) { it.addBrushesRead(read, 0uL) != null }
                 continue
             }
-            s.addBrushesRead(read, shownSet.toUInt())?.let { shownSet = it.toInt() }
+            // (the set shown as the core has it now, one read before this having come in above it)
+            s.addBrushesRead(read, s.brushLibrary().getOrNull(shownSet)?.id ?: 0uL)?.let { shownSet = it.toInt() }
         }
         brushesRead.clear()
         libraryChanged()
@@ -7875,8 +8019,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun chooseBrush(b: BrushInfo) = whenCanvasFree {
         val s = session ?: return@whenCanvasFree
         val before = currentBrush
-        if (s.selectBrush(b.set, b.index)) {
-            if (before != null && (before.set != b.set || before.index != b.index)) lastBrush = before.set to before.index
+        if (s.selectBrushById(b.id)) {
+            if (before != null && before.id != b.id) lastBrush = before.id
             currentBrush = s.currentBrush()
             readSliders()
             keepChoices(s)
@@ -7891,7 +8035,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Pins a brush of the Recent set there, or unpins it. */
     fun pinRecentBrush(b: BrushInfo, pinned: Boolean) = whenCanvasFree {
         val s = session ?: return@whenCanvasFree
-        if (!s.pinRecentBrush(b.set, b.index, pinned)) return@whenCanvasFree
+        if (!s.pinRecentBrushById(b.id, pinned)) return@whenCanvasFree
         recentBrushes = s.recentBrushes()
         keepChoices(s)
     }
@@ -7899,7 +8043,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Takes a brush out of the Recent set. */
     fun clearRecentBrush(b: BrushInfo) = whenCanvasFree {
         val s = session ?: return@whenCanvasFree
-        if (!s.clearRecentBrush(b.set, b.index)) return@whenCanvasFree
+        if (!s.clearRecentBrushById(b.id)) return@whenCanvasFree
         recentBrushes = s.recentBrushes()
         keepChoices(s)
     }
@@ -7919,16 +8063,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         foundBrush = "${b.set}-${b.index}"
     }
 
-    /** The brush chosen before the current one (set, place in it), for Previous brush. */
-    private var lastBrush: Pair<UInt, UInt>? = null
+    /** The brush chosen before the current one (its number), for Previous brush. */
+    private var lastBrush: ULong? = null
 
     /** Back to the brush chosen before this one (and Previous brush again comes back here). */
     fun previousBrush() = whenCanvasFree {
         val s = session ?: return@whenCanvasFree
-        val (set, index) = lastBrush ?: return@whenCanvasFree
+        val last = lastBrush ?: return@whenCanvasFree
         val now = currentBrush
-        if (s.selectBrush(set, index)) {
-            lastBrush = now?.let { it.set to it.index }
+        if (s.selectBrushById(last)) {
+            lastBrush = now?.id
             currentBrush = s.currentBrush()
             readSliders()
             keepChoices(s)
@@ -7937,12 +8081,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Keeps the tools' brushes, the sets' choices and each brush's sliders for the next session. */
     private fun keepChoices(s: CanvasSession) {
-        viewModelScope.launch(Dispatchers.IO) {
-            // (begun, it ends even if the canvas goes meanwhile)
-            val kept = withContext(NonCancellable) {
-                brushLibraryWrites.withLock { runCatching { s.keepBrushChoices(brushesDir.path) }.getOrDefault(false) }
-            }
-            libraryKept(kept)
+        viewModelScope.launchToEnd {
+            libraryKept(brushLibraryWrites.withLock { runCatching { s.keepBrushChoices(brushesDir.path) }.getOrDefault(false) })
         }
     }
 
@@ -8208,6 +8348,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 var sample = 1
                 while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 2048) sample *= 2
                 resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample }) }
+                    ?.upright(pictureTurn { resolver.openInputStream(uri) })
             }.getOrNull()
         }
         if (bitmap == null) {
@@ -8347,7 +8488,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return@whenCanvasFree
         val brush = currentBrush ?: return@whenCanvasFree
         studioClosed(keep = true)
-        if (s.uncombineBrush(brush.set, brush.index)) libraryChanged()
+        if (s.uncombineBrushById(brush.id)) libraryChanged()
     }
 
     /** Closes the studio: [keep] keeps the edits, otherwise the brush goes back to how it opened. */
@@ -8356,8 +8497,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private fun studioClosed(keep: Boolean) {
         session?.studioEnd(keep)
         // a new brush cancelled is thrown away
-        if (!keep && studioNew) currentBrush?.let { session?.deleteBrush(it.set, it.index) }
-        studioNew = false
+        if (!keep) studioNew?.let { session?.deleteBrushById(it) }
+        studioNew = null
         studioOpen = false
         padShown = false
         padMenuOpen = false
@@ -8489,14 +8630,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun keepBrushLibrary(s: CanvasSession) {
         if (libraryKeepWaiting.getAndSet(s) === s) return
-        viewModelScope.launch(Dispatchers.IO) {
-            // begun, it ends even if the canvas goes meanwhile (the app closed with it open): a
-            // write waiting its turn isn't dropped, and brushes just brought in are kept
-            val kept = withContext(NonCancellable) {
-                brushLibraryWrites.withLock {
-                    libraryKeepWaiting.compareAndSet(s, null)
-                    runCatching { s.keepBrushes(brushesDir.path) }.getOrDefault(false)
-                }
+        viewModelScope.launchToEnd {
+            // it ends even if the canvas goes meanwhile (the app closed with it open): a write waiting
+            // its turn isn't dropped, and brushes just brought in are kept
+            val kept = brushLibraryWrites.withLock {
+                libraryKeepWaiting.compareAndSet(s, null)
+                runCatching { s.keepBrushes(brushesDir.path) }.getOrDefault(false)
             }
             libraryKept(kept)
         }
@@ -8574,61 +8713,58 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         setColor(if (hsv[1] > 0f) hsv[0] / 360f else hue, hsv[1], hsv[2])
     }
 
-    /**
-     * Moves the eyedropper to window point ([x], [y]) and reads what is shown there. The reading
-     * happens off the main thread; points that arrive meanwhile replace each other.
-     */
-    fun pickAt(x: Float, y: Float, side: Int) {
-        pendingPick = x to y
-        // its loupe on a pen's tip, or clear above a finger, as the touches say it was opened
-        if (picking == null) picking = PickState(x, y, null, null, lift = session?.pickLoupeLift() ?: LOUPE_LIFT_DP)
-        if (pickJob?.isActive == true) return
-        pickJob = viewModelScope.launch {
-            while (true) {
-                val (px, py) = pendingPick ?: break
-                pendingPick = null
-                val s = session ?: break
-                val seen = withContext(Dispatchers.Default) {
-                    // a fault in the core reading it (a model's picture, say) picks nothing, and goes in the log
-                    val read = try {
-                        s.pick(px, py, side.toUInt())
-                    } catch (fault: io.github.artcraftandroid.procraft.core.InternalException) {
-                        AppLog.e("pick", "reading the colour under the eyedropper failed in the core", fault)
-                        null
-                    }
-                    read?.takeIf { it.pixels.size >= it.side.toInt() * it.side.toInt() * 4 }?.let { p ->
-                        val n = p.side.toInt()
-                        val bytes = p.pixels
-                        val argb = IntArray(n * n) { i ->
-                            (0xFF shl 24) or ((bytes[i * 4].toInt() and 0xFF) shl 16) or ((bytes[i * 4 + 1].toInt() and 0xFF) shl 8) or (bytes[i * 4 + 2].toInt() and 0xFF)
-                        }
-                        Bitmap.createBitmap(argb, n, n, Bitmap.Config.ARGB_8888).asImageBitmap() to p.rgb?.toInt()
-                    }
-                }
-                val now = picking ?: break
-                picking = PickState(px, py, seen?.first ?: now.image, seen?.second ?: now.rgb, lift = now.lift)
+    /** The eyedropper's reads: what is shown around a point, its colour and whether that is the current layer's alone. */
+    private val pickReads = PickReads<PickState, Triple<ImageBitmap, Int?, Boolean>>(
+        viewModelScope,
+        read = { x, y -> withContext(Dispatchers.Default) { readPick(x, y) } },
+        landed = { now, (image, rgb, fromLayer) ->
+            now.read(image, rgb, fromLayer).also { read ->
+                if (colorNames && read.names(now)) read.rgb?.let { named -> nameColorSoon { named } }
             }
-        }
+        },
+        show = { picking = it },
+    )
+    private var pickSide = 1
+
+    /** Moves the eyedropper to window point ([x], [y]), shown there at once, and reads what is shown there off the main thread. */
+    fun pickAt(x: Float, y: Float, side: Int) {
+        pickSide = side
+        // its loupe on a pen's tip, or clear above a finger, as the touches say it was opened
+        pickReads.move(x, y) { it?.at(x, y) ?: PickState(x, y, null, null, lift = session?.pickLoupeLift() ?: LOUPE_LIFT_DP) }
     }
 
-    /** The eyedropper lets go: its colour becomes the current one. */
+    private fun readPick(x: Float, y: Float): Triple<ImageBitmap, Int?, Boolean>? {
+        val s = session ?: return null
+        // a fault in the core reading it (a model's picture, say) picks nothing, and goes in the log
+        val p = try {
+            s.pick(x, y, pickSide.toUInt())
+        } catch (fault: io.github.artcraftandroid.procraft.core.InternalException) {
+            AppLog.e("pick", "reading the colour under the eyedropper failed in the core", fault)
+            null
+        }
+        val n = p?.side?.toInt() ?: return null
+        val bytes = p.pixels
+        if (bytes.size < n * n * 4) return null
+        val argb = IntArray(n * n) { i ->
+            (0xFF shl 24) or ((bytes[i * 4].toInt() and 0xFF) shl 16) or ((bytes[i * 4 + 1].toInt() and 0xFF) shl 8) or (bytes[i * 4 + 2].toInt() and 0xFF)
+        }
+        return Triple(Bitmap.createBitmap(argb, n, n, Bitmap.Config.ARGB_8888).asImageBitmap(), p.rgb?.toInt(), p.fromLayer)
+    }
+
+    /** The eyedropper lets go: its colour becomes the current one (a quick tap's once it has been read). */
     fun finishPick() {
         pickNext = false
-        // a quick tap ends before the colour under it has been read: it is taken once it has
-        val job = pickJob
-        if (job?.isActive == true) {
-            viewModelScope.launch {
-                job.join()
-                endPick()
+        if (!pickReads.letGo(::takePick)) {
+            // the Reference window's, read as it moved
+            picking?.takeIf { it.fromReference }?.let {
+                takePick(it)
+                picking = null
             }
-        } else {
-            endPick()
         }
     }
 
-    private fun endPick() {
-        pendingPick = null
-        picking?.rgb?.let {
+    private fun takePick(pick: PickState) {
+        pick.rgb?.let {
             val before = colorRgb()
             setRgb(it)
             // the colour it replaced is the one the colour button's hold goes back to
@@ -8641,11 +8777,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 select(next)
             }
         }
-        picking = null
     }
 
     fun cancelPick() {
-        pendingPick = null
+        pickReads.cancel()
         picking = null
     }
 
@@ -9222,13 +9357,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * Names the colour in a message as it changes (Color Description Notifications): at once, or,
      * while it keeps changing, the latest colour at most every [COLOR_NAME_GAP_MS].
      */
-    private fun nameColorSoon() {
+    private fun nameColorSoon(rgb: () -> Int = ::colorRgb) {
         naming?.cancel()
         val wait = (namedAt + COLOR_NAME_GAP_MS - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L)
         naming = viewModelScope.launch {
             kotlinx.coroutines.delay(wait)
             namedAt = android.os.SystemClock.uptimeMillis()
-            message = io.github.artcraftandroid.procraft.ui.colourName(colorRgb())
+            message = io.github.artcraftandroid.procraft.ui.colourName(rgb())
         }
     }
 
@@ -9315,6 +9450,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun closePanels() {
         panel = Panel.NONE
+        // the store's window came from the Actions panel, and goes with it
+        pluginBrowse.closeWindow()
         swipedBrush = null
     }
 
@@ -9333,6 +9470,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // a dropped colour's fill still being made is undone once it is (the main thread not held)
         if (drops.pending > 0) return drops.afterFills { undo() }
         feedback()
+        if (guideEditing || cropRect != null) return stepEditor(undo = true)
         // a finished text's step goes back to editing that text first, as a step of its own
         if (textInfo == null && !transforming) session?.textUndoLayer()?.let { if (resumeText(it)) return }
         // editing text, a change to its box's width goes back a step at a time, still editing
@@ -9367,6 +9505,24 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // the thumbnails of the layers it put back (only those) read again
         if (layersShown) refreshThumbnails()
         refreshModelThumbnails()
+    }
+
+    /**
+     * Undo ([undo]) or redo in the guide editor or Crop and Resize: the core steps the editor's own
+     * changes, the artwork under it staying as it is.
+     */
+    private fun stepEditor(undo: Boolean) {
+        val s = session ?: return
+        val name = if (undo) s.undo() else s.redo()
+        if (name != null) s.stepNotice(undo, name)?.let { showNotice(it) }
+        guideNodeMenu = null
+        refreshView()
+        refreshFlags()
+    }
+
+    /** A slider of the guide editor or of Crop and Resize let go: what it changed is one undo step there. */
+    fun editorLetGo() {
+        session?.editorLetGo()
     }
 
     /** After an undo or redo: the adjustment open as the core has it (Liquify may open or close). */
@@ -9433,6 +9589,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun redo() {
         if (drops.pending > 0) return drops.afterFills { redo() }
         feedback()
+        if (guideEditing || cropRect != null) return stepEditor(undo = false)
         if (transforming) return
         if (textInfo != null && stepTextBox(undo = false)) return
         // text being edited is kept first
@@ -10123,6 +10280,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
         dropBandTimer?.cancel()
         dropSwatch = swatch
+        // dragged out with □ held, filling goes on once it is dropped
+        dropContinues = session?.colourDragContinues() == true
         dropDot = at to (swatch ?: colorRgb())
         dropBand = DropBand.DRAGGING
         drops.start()
@@ -10216,8 +10375,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The band says the colour was dropped, and offers to go on filling, for a moment. */
+    /** □ was held as the colour was dragged out: Continue filling goes on once it has filled. */
+    private var dropContinues = false
+
+    /**
+     * The band says the colour was dropped, and offers to go on filling, for a moment; or filling
+     * goes on ([dropContinues]).
+     */
     private fun droppedBand() {
+        if (dropContinues) return continueFilling()
         dropBand = DropBand.DROPPED
         dropBandTimer?.cancel()
         dropBandTimer = viewModelScope.launch {
@@ -10433,8 +10599,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         selectionChanged()
     }
 
+    /** The selection copied to a layer of its own; a freehand path still open is closed first. */
     fun copySelectionToLayer() {
         val s = session ?: return
+        closeFreehand()
         s.copySelectionToLayer() ?: return
         s.selectNone()
         selectionChanged()
@@ -10456,7 +10624,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         pourThread.execute { s.selectFeatherLetGo() }
     }
 
+    /** Opens [p], or closes it if it is open; a freehand path still open is closed first, so what the popover does has it. */
     fun openSelectionPopup(p: SelectionPopup) {
+        closeFreehand()
         selectionPopup = if (selectionPopup == p) SelectionPopup.NONE else p
         if (selectionPopup == SelectionPopup.FEATHER) featherAmount = 0f
         session?.let { savedSelections = it.savedSelectionCount().toInt() }
@@ -10510,6 +10680,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         closeFreehand()
         session?.selectNone()
         selectionChanged()
+    }
+
+    /** Clear held: nothing is selected any more, and the tool closes. */
+    fun clearSelectionAndLeave() {
+        clearSelection()
+        closeSelecting()
     }
 
     private fun selectionChanged() {
@@ -10638,6 +10814,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     private inline fun <reified E : Enum<E>> enumPref(key: String, default: E): E =
         transformPrefs.getString(key, null)?.let { name -> enumValues<E>().firstOrNull { it.name == name } } ?: default
+
+    /** Reset held: what is transformed goes back as it was, and the transform ends. */
+    fun resetTransformAndLeave() {
+        transformAction(TransformAction.RESET)
+        switchModes(ModeButton.Transform)
+    }
 
     fun transformAction(action: TransformAction) {
         transformPopup = TransformPopup.NONE
@@ -10957,6 +11139,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private fun currentFrameLayer(): LayerInfo? = currentFrame?.let { animationFrames.getOrNull(it) }?.let { id -> layers.firstOrNull { it.id == id } }
 
     /** The frame copied; on a held place it splits there, the copy taking over. */
+    /** Add Frame held: a copy of the current frame after it. */
+    fun duplicateCurrentFrame() {
+        stopPlaying()
+        duplicateFrame()
+    }
+
     fun duplicateFrame() {
         frameOptionsOpen = false
         val held = heldPlace
@@ -11472,6 +11660,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         watchFill(s)
         refreshReference()
         recordFrame()
+        // a transform ended by something else done to the artwork, which kept it: its box and bar go
+        if (transforming && !s.transformOpen()) return endTransform(commit = true)
+        // and so text being edited
+        if (textInfo != null && s.editingText() == null) endText(keep = true)
         // undo and redo keep a snapped shape as drawn first
         if (quickShape != null && s.quickshapeInfo() == null) {
             quickShape = null

@@ -58,6 +58,9 @@ class Once<T : Any> {
 object PluginValues {
     fun keepOn(prefs: SharedPreferences, onKey: String, on: Boolean) = prefs.edit().putBoolean(onKey, on).apply()
 
+    /** A plugin turned off as broken, kept as off on the disk before this returns (not for the main thread); false if it couldn't be. */
+    fun keepOffNow(prefs: SharedPreferences, onKey: String): Boolean = prefs.edit().putBoolean(onKey, false).commit()
+
     fun keepSwitch(prefs: SharedPreferences, key: String, on: Boolean) = prefs.edit().putBoolean(key, on).apply()
 
     /** A texture control's value as it landed. */
@@ -80,7 +83,7 @@ object PluginValues {
                 is io.github.artcraftandroid.procraft.core.PluginControl.Slider ->
                     if (io.github.artcraftandroid.procraft.core.pluginSliderWhole(c.control)) edit.putInt(c.control.key, kotlin.math.round(c.control.value).toInt()) else edit.putFloat(c.control.key, c.control.value)
                 is io.github.artcraftandroid.procraft.core.PluginControl.Texture -> edit.putInt(c.control.key, c.control.value)
-                is io.github.artcraftandroid.procraft.core.PluginControl.File, is io.github.artcraftandroid.procraft.core.PluginControl.Folder -> Unit
+                is io.github.artcraftandroid.procraft.core.PluginControl.File, is io.github.artcraftandroid.procraft.core.PluginControl.Folder, is io.github.artcraftandroid.procraft.core.PluginControl.Colour -> Unit
             }
         }
         edit.apply()
@@ -107,7 +110,7 @@ private val PART_WORDS = mapOf(
     "key_shortcut" to message("keyboard shortcuts"), "interface_scale" to message("interface size"), "interface_part_scale" to message("part sizes"),
     "keep_clear" to message("room for the status bar"), "slider_look" to message("slider look"), "picker" to message("the Classic picker"),
     "colour_triangle" to message("the colour triangle"), "colour_panel" to message("colour panel steps"),
-    "floating_picker_only" to message("the floating colour window"), "randomise_brush" to message("Randomise"), "stroke_sound" to message("brush sounds"),
+    "floating_picker_only" to message("the floating colour window"), "randomise_brush" to message("Randomize"), "stroke_sound" to message("brush sounds"),
     "inbetween" to message("In-between frames"), "brush_preview_colour" to message("brush preview colours"), "layer_label" to message("layer labels"),
     "reference_windows" to message("several Reference windows"), "hide_notices" to message("hiding notices"), "hide_undo_notice" to message("hiding undo notices"),
     "pen" to message("pen buttons"), "adjustments" to message("the Adjustments menu"), "layer" to message("layer options"), "layers" to message("Layers panel rows"),

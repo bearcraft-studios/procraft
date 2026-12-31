@@ -1050,7 +1050,7 @@ impl Layers {
         let Some(path) = crate::files::dialog().set_title(tr("Replace Material Map Content")).pick_file() else {
             return;
         };
-        let Ok(picture) = image::open(&path) else {
+        let Ok(picture) = procraft_core::open_upright(&path) else {
             self.notice = Some((tr("This picture can't be opened.").to_owned(), true, NoticeKind::Problem));
             return;
         };
@@ -1194,6 +1194,8 @@ impl Layers {
         if l.kind != LayerType::Mask {
             buttons.push((message!("Duplicate"), SWIPE_FILL, SWIPE_INK));
         }
+        // (text, or a filter, goes though it is alone: there's no paint to clear)
+        let alone = alone && !l.text && l.filter.is_none();
         buttons.push((if alone { message!("Clear") } else { message!("Delete") }, SWIPE_DELETE, 0xFFFFFFFF));
         let mut right = row.right();
         for (label, fill, ink) in buttons.into_iter().rev() {
@@ -1419,6 +1421,10 @@ impl Layers {
 
     /// The panel closed: no rows to drop on.
     pub fn closed(&mut self, session: &CanvasSession) {
+        // a name still being typed is the layer's: its field goes before it can say it let go
+        if let Some((id, name, true)) = self.renaming.take() {
+            session.rename_layer(id, name);
+        }
         if let Some(blend) = self.blend.as_mut().filter(|b| b.moving()) {
             blend.motion = BlendMotion::Resting;
             session.finish_layer_blend();

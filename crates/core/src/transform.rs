@@ -384,29 +384,56 @@ impl State {
             && let Some(t) = self.transform.take()
         {
             let moved = corners_affine(t.source(), t.content()).filter(|_| commit);
+            // with frames drawn, the layer keeps the turned picture as the step, and its items are
+            // laid again beside the canvas (see `laid_beside.rs`)
+            let beside = moved.is_some() && (t.warp().is_some() || t.placed() != t.source()) && self.lays_beside();
+            let steps = self.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+            let name = match self.transform_mode {
+                procraft_engine::transform::TransformMode::Uniform => "uniform transform",
+                procraft_engine::transform::TransformMode::Distort if moved.is_some_and(|m| !kept_flat(&t, m)) => {
+                    "distort transform"
+                }
+                procraft_engine::transform::TransformMode::Warp if t.warp().is_some() => "warp transform",
+                _ => "non-uniform transform",
+            };
             if let Some(canvas) = self.canvas.as_mut() {
-                canvas.end_transform(false);
+                if beside {
+                    canvas.name_next_step(name);
+                }
+                canvas.end_transform(beside);
             }
             // its pixels back as they were: as its items were laid, if they were then
             self.flush();
             // the selection as it is again, where the transform took the items' own pixels
             self.show_selection();
-            if laid {
+            if laid && !beside {
                 self.trust_laid(layer);
             }
             if let Some(moved) = moved {
-                let name = match self.transform_mode {
-                    procraft_engine::transform::TransformMode::Uniform => "uniform transform",
-                    procraft_engine::transform::TransformMode::Distort if !kept_flat(&t, moved) => "distort transform",
-                    procraft_engine::transform::TransformMode::Warp if t.warp().is_some() => "warp transform",
-                    _ => "non-uniform transform",
-                };
+                self.laid_beside.turned = self
+                    .canvas
+                    .as_deref()
+                    .filter(|c| beside && c.steps_made() > steps)
+                    .and_then(procraft_gpu::Canvas::undo_step);
+                let turned = self.laid_beside.turned.is_some();
                 if kept_flat(&t, moved) {
                     self.move_taken_items(layer, Some(&ids), moved, name);
                 } else if let Some((forward, back)) = bend_of(&t) {
                     // distorted or warped, as no one transform holds: each point carried as the
                     // preview carried the pixels under it (once only its corners went: #451)
                     self.bend_taken_items(layer, &ids, &*forward, &*back, name);
+                }
+                // the items couldn't be moved: nor is the picture
+                if turned
+                    && self.laid_beside.turned.take().is_some()
+                    && let Some(canvas) = self.canvas.as_mut()
+                {
+                    canvas.undo();
+                    self.flush();
+                    // (nor does Redo bring it back turned)
+                    if let Some(canvas) = self.canvas.as_mut() {
+                        canvas.forget_redo();
+                    }
                 }
             }
             return;
@@ -498,8 +525,9 @@ impl State {
     /// Text layers `layers`, moved by a transform as map `m` does (canvas pixels to canvas
     /// pixels), kept as text there: each text's map takes `m` on, and its letters are drawn again
     /// where it now is, over where the transform showed them (`shown`), sharp at any size and
-    /// turn. Where on the canvas they were drawn; none if nowhere. With no font read in yet they stay as
-    /// the transform left them: drawn, they would be nothing.
+    /// turn. Where on the canvas they were drawn; none if nowhere. With no font read in yet, or one of
+    /// theirs not on this device, they stay as the transform left them: drawn, they would be nothing,
+    /// or in another typeface.
     fn carry_texts(&mut self, layers: &[LayerId], m: Affine, shown: IRect) -> Option<IRect> {
         let full = IRect::from_size(self.doc.width(), self.doc.height());
         let mut drawn: Option<IRect> = None;
@@ -508,7 +536,7 @@ impl State {
             let Some(text) = self.doc.layer(id).and_then(|l| l.text.clone()) else { continue };
             let moved = text.transformed(m);
             let (info, matrix) = (crate::text::TextInfo::from(&moved), moved.matrix());
-            if !self.doc.set_text(id, moved) || !fonts {
+            if !self.doc.set_text(id, moved) || !fonts || !crate::text_draw::has_fonts_of(&info) {
                 continue;
             }
             let region = shown.union(crate::text_draw::text_reach_on_canvas(&info, matrix)).intersect(full);
@@ -666,13 +694,24 @@ impl CanvasSession {
         begun
     }
 
+    /// Whether a transform is open: anything else done to the artwork (a layer cleared or copied by
+    /// its key, a plugin's change) ends it first, keeping it, and the apps then take its box away.
+    pub fn transform_open(&self) -> bool {
+        self.shared.lock().transform.is_some()
+    }
+
     /// [`CanvasSession::transform_begin`], before the trail notes it.
     fn transform_begin_now(&self) -> Option<TransformBox> {
+        self.keep_text_and_fill();
         self.frames_laid_first();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        // (not under Crop and Resize or the guide editor: a picture dropped there stays where it lands)
+        if st.editor_open() {
+            return None;
+        }
         st.finish_stroke();
-        st.settle();
+        st.settle_but_beside();
         let current = st.doc.current();
         // with layers picked or a group current, every paint layer chosen (those in a chosen
         // group too) moves
@@ -1059,6 +1098,28 @@ pub fn screen_box(corners: Vec<f32>, view: Vec<f32>, density: f32) -> Option<Scr
     })
 }
 
+/// Whether (`x`, `y`) is inside the four `corners` (x, y pairs, in order round the box, turned or
+/// distorted as they may be).
+fn inside(corners: &[f32], x: f32, y: f32) -> bool {
+    let (points, _) = corners.as_chunks::<2>();
+    let next = points.iter().cycle().skip(1);
+    // (a line to the right of the point crosses the sides an odd number of times)
+    let crossed = |(a, b): (&[f32; 2], &[f32; 2])| {
+        (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0])
+    };
+    points.iter().zip(next).filter(|sides| crossed(*sides)).count() % 2 == 1
+}
+
+/// How near a corner or an edge's node a touch inside the box must land to take it (window pixels):
+/// as outside, but in a narrow box a third of its shorter side, so its middle still moves it.
+fn reach_inside(shown: &ScreenBox, density: f32) -> f32 {
+    let (points, _) = shown.edges.as_chunks::<2>();
+    let across = |a: usize, b: usize| {
+        points.get(a).zip(points.get(b)).map_or(f32::MAX, |(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+    };
+    (GRAB_RADIUS * density).min(across(0, 2).min(across(1, 3)) / 3.0)
+}
+
 /// The handle a touch at window point (`x`, `y`) takes on the box `shown`: the nearest node within
 /// reach, otherwise a move.
 #[uniffi::export]
@@ -1076,8 +1137,9 @@ pub fn handle_at(shown: ScreenBox, x: f32, y: f32, density: f32) -> TransformHan
         .into_iter()
         .filter_map(|(h, at)| at.map(|(px, py)| (h, (px - x).hypot(py - y))))
         .min_by(|a, b| a.1.total_cmp(&b.1));
+    let reach = if inside(&shown.corners, x, y) { reach_inside(&shown, density) } else { GRAB_RADIUS * density };
     match nearest {
-        Some((h, d)) if d <= GRAB_RADIUS * density => h,
+        Some((h, d)) if d <= reach => h,
         _ => TransformHandle::Move,
     }
 }
@@ -1111,6 +1173,53 @@ mod handles {
     fn transforms_filter_bilinear_until_another_is_chosen() {
         let s = CanvasSession::new(32, 32);
         assert_eq!(s.shared.lock().interpolation, Interpolation::Bilinear);
+    }
+
+    /// The nodes of a box `w` x `h` at (100, 100), turned by `angle` about its middle, two pixels a point.
+    fn shown_box(w: f32, h: f32, angle: f32) -> (ScreenBox, impl Fn(f32, f32) -> (f32, f32)) {
+        let (sin, cos) = angle.sin_cos();
+        let at = move |x: f32, y: f32| {
+            let (dx, dy) = (x - w / 2.0, y - h / 2.0);
+            (100.0 + w / 2.0 + dx * cos - dy * sin, 100.0 + h / 2.0 + dx * sin + dy * cos)
+        };
+        let flat = |points: &[(f32, f32)]| points.iter().flat_map(|p| <[f32; 2]>::from(at(p.0, p.1))).collect();
+        let shown = ScreenBox {
+            corners: flat(&[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]),
+            edges: flat(&[(w / 2.0, 0.0), (w, h / 2.0), (w / 2.0, h), (0.0, h / 2.0)]),
+            rotate: flat(&[(w / 2.0, -ROTATE_LIFT * 2.0)]),
+            turn: flat(&[(w / 2.0, h + TURN_DROP * 2.0)]),
+            up: vec![sin, -cos],
+        };
+        (shown, at)
+    }
+
+    #[test]
+    fn a_narrow_box_is_moved_by_its_inside_and_scaled_by_its_nodes() {
+        for angle in [0.0, 0.5, 2.0] {
+            // 25 x 200 points
+            let (shown, at) = shown_box(50.0, 400.0, angle);
+            let taken = |x: f32, y: f32| {
+                let (x, y) = at(x, y);
+                handle_at(shown.clone(), x, y, 2.0)
+            };
+            for y in [20.0, 100.0, 200.0, 300.0, 380.0] {
+                assert_eq!(taken(25.0, y), TransformHandle::Move, "{angle}: inside at {y}");
+            }
+            assert_eq!(taken(4.0, 4.0), TransformHandle::Corner { index: 0 });
+            assert_eq!(taken(46.0, 200.0), TransformHandle::Edge { index: 1 });
+            // beside it, a node is taken from as far as ever
+            assert_eq!(taken(-60.0, 200.0), TransformHandle::Edge { index: 3 });
+            assert_eq!(taken(110.0, 410.0), TransformHandle::Corner { index: 2 });
+            assert_eq!(taken(25.0, -60.0), TransformHandle::Rotate);
+            // a roomy box's nodes are taken from as far inside as outside
+            let (shown, at) = shown_box(600.0, 600.0, angle);
+            for (x, y) in [(50.0, 50.0), (-50.0, -50.0)] {
+                let (x, y) = at(x, y);
+                assert_eq!(handle_at(shown.clone(), x, y, 2.0), TransformHandle::Corner { index: 0 });
+            }
+            let (x, y) = at(60.0, 60.0);
+            assert_eq!(handle_at(shown.clone(), x, y, 2.0), TransformHandle::Move);
+        }
     }
 
     #[test]

@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.canvas.pictureTurn
+import io.github.artcraftandroid.procraft.canvas.uprightPixels
 import io.github.artcraftandroid.procraft.tr
 import android.content.Context
 import android.graphics.Bitmap
@@ -134,9 +136,10 @@ private val PICTURE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp
 /** The longest side a picture is read at (a larger one is read smaller). */
 const val PICTURE_MOST_SIDE = 8192
 
-/** Artwork [dir] written as [format] at [out]: false if it couldn't be. */
+/** Artwork [dir] written as [format] at [out]: false if it couldn't be. A 3D one in our own format is whole, its model too. */
 fun writeArtwork(dir: String, format: String, out: File): Boolean = runCatching {
-    CanvasSession.open(dir).use { s ->
+    if (format == "ProCraft" && io.github.artcraftandroid.procraft.core.shareModelArtwork(dir, out.path)) true
+    else CanvasSession.openToRead(dir).use { s ->
         s.resetExportProgress()
         if (!s.prepareOffscreen()) return@use false
         when (format) {
@@ -197,7 +200,7 @@ fun isGif(type: String?, name: String?): Boolean =
     type.equals("image/gif", ignoreCase = true) || name?.trim()?.endsWith(".gif", ignoreCase = true) == true
 
 /**
- * The picture at [uri] in sRGB, for the core: [premultiplied] to make an artwork of, straight to
+ * The picture at [uri] in sRGB and upright, for the core: [premultiplied] to make an artwork of, straight to
  * bring onto a canvas; read at most [most] pixels on its longest side. Null if it can't be read.
  */
 fun readPicture(context: Context, uri: Uri, premultiplied: Boolean = true, most: Int = PICTURE_MOST_SIDE): ThumbnailImage? = runCatching {
@@ -213,9 +216,7 @@ fun readPicture(context: Context, uri: Uri, premultiplied: Boolean = true, most:
     }
     val bitmap = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return@runCatching null
     try {
-        val bytes = ByteBuffer.allocate(bitmap.byteCount)
-        bitmap.copyPixelsToBuffer(bytes)
-        ThumbnailImage(bitmap.width.toUInt(), bitmap.height.toUInt(), bytes.array())
+        uprightPixels(bitmap, pictureTurn { context.contentResolver.openInputStream(uri) })
     } finally {
         bitmap.recycle()
     }

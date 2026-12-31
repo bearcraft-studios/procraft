@@ -268,7 +268,7 @@ impl Selection {
         if model {
             buttons.push(Button::new(&icons::X_RAY, tr("X-Ray"), 44.0).active(session.selection_x_ray()));
         }
-        buttons.push(Button::new(&icons::CLEAR_SELECTION, tr("Clear"), 44.0).enabled(has || drawing));
+        buttons.push(Button::new(&icons::CLEAR_SELECTION, tr("Clear"), 44.0).enabled(has || drawing).holds());
         let tapped = floating_toolbar(ctx, look, "selection toolbar", BUTTON_ROOMY, &segments, &buttons, 41.0);
         match tapped {
             Some(Tapped::Background) => self.set_popup(session, Popup::None),
@@ -311,6 +311,14 @@ impl Selection {
                 self.has = false;
                 self.look(session);
             }
+            // Clear held: nothing is selected any more, and the tool closes
+            Some(Tapped::Held) => {
+                session.set_touch_selecting(None);
+                session.select_none();
+                self.has = false;
+                self.close(session);
+                return None;
+            }
             None => {}
         }
         // Escape closes the popover
@@ -322,6 +330,9 @@ impl Selection {
     }
 
     fn open_popup(&mut self, ctx: &egui::Context, session: &CanvasSession, p: Popup) {
+        // a path still open is closed first, so what the popover does has it
+        session.close_freehand();
+        self.changed(session);
         self.set_popup(session, if self.popup == p { Popup::None } else { p });
         if self.popup == Popup::Feather {
             self.feather = 0.0;

@@ -121,6 +121,25 @@ impl BackgroundPick {
     }
 }
 
+/// The colour last named (Color Description Notifications): the one in use, or the one the
+/// eyedropper open would pick and whether it reads the current layer alone.
+#[derive(Clone, Copy, PartialEq)]
+struct Named {
+    rgb: u32,
+    picking: Option<bool>,
+}
+
+impl Named {
+    /// Whether it is said after `last`: a new colour, the eyedropper opening or switching what it
+    /// reads; not the eyedropper closing (what it picks was named).
+    fn said_after(self, last: Named) -> bool {
+        match self.picking {
+            Some(_) => self != last,
+            None => last.picking.is_none() && self.rgb != last.rgb,
+        }
+    }
+}
+
 pub struct Interface {
     pub actions: Vec<Action>,
     /// Where the canvas shows, clear of the bar (points).
@@ -180,6 +199,11 @@ pub struct Interface {
     /// Layer Select's list: where (points) and the layers drawn there, top first.
     layer_choice: Option<(egui::Pos2, Vec<u64>)>,
     actions_panel: Actions,
+    /// The interface on its way to a size a plugin's switch gave it.
+    glide: crate::interface_glide::InterfaceGlide,
+    /// The floating windows and a plugin's own panel, coming and going with the plugins.
+    fades: crate::window_fade::WindowFades,
+    panel_fades: crate::window_fade::WindowFades,
     /// The plugin screen asks about one of the plugin store's downloads (else a file's).
     store_offered: bool,
     /// A plugin's panel's slider being moved: its row, and where it is.
@@ -194,6 +218,8 @@ pub struct Interface {
     filter_list: Option<crate::filter_list::FilterList>,
     /// A plugin's panel took Space as the key press it asked for: let go, it is no tap.
     space_to_panel: bool,
+    /// The modifier keys held while a plugin's panel asks for a key press.
+    drag_keys: DragKeys,
     layers: Layers,
     pub look: Look,
     side_bar: SideBar,
@@ -284,13 +310,13 @@ pub struct Interface {
     recolor_rgb: [f32; 3],
     /// The brush in use (its tool, set and place in it) and the one chosen before it with the
     /// same tool, for Previous brush.
-    brush_now: Option<(ToolKind, u32, u32)>,
-    brush_last: Option<(u32, u32)>,
+    brush_now: Option<(ToolKind, u64)>,
+    brush_last: Option<u64>,
     /// The artwork paints on a model; its Lighting Studio, while open.
     model: bool,
     lighting: crate::lighting::LightingStudio,
     /// The colour last named (Color Description Notifications) and when.
-    named: Option<(u32, Instant)>,
+    named: Option<(Named, Instant)>,
     /// Text being added or edited.
     text: crate::text::TextEditor,
     /// A field had the keys as the last frame ended.
@@ -348,6 +374,9 @@ impl Interface {
             copy_paste: false,
             layer_choice: None,
             actions_panel: Actions::default(),
+            glide: crate::interface_glide::InterfaceGlide::default(),
+            fades: crate::window_fade::WindowFades::default(),
+            panel_fades: crate::window_fade::WindowFades::default(),
             store_offered: false,
             plugin_panel_held: None,
             drawn: crate::drawn::Drawn::default(),
@@ -355,6 +384,7 @@ impl Interface {
             textures: None,
             filter_list: None,
             space_to_panel: false,
+            drag_keys: DragKeys::default(),
             layers: Layers::default(),
             look: Look::default(),
             side_bar: SideBar::default(),
@@ -500,6 +530,16 @@ impl Interface {
     /// in from files are waited for, Recolor ends keeping what it filled, Layer Opacity ends, and
     /// the selection tool closes (Color Fill filling what is selected).
     pub fn closing(&mut self, session: &CanvasSession) {
+        // what is open over the whole canvas ends with its artwork (another file, read meanwhile, comes in
+        // whatever is open): the brush studio and the guide's editor keep what was done, a crop is let
+        // go. They stood over the next artwork, where the guide's changed that one's guide, Cancel too late
+        if self.studio.open {
+            self.studio.close(session, true);
+        }
+        if self.guide_editor.open {
+            self.guide_editor.end(session, true);
+        }
+        self.crop.let_go(session);
         // a plugin's panel goes with the artwork it was open over
         self.prefs.plugins.close_panel();
         self.plugin_panel_held = None;
@@ -508,6 +548,7 @@ impl Interface {
             window.keep(session);
         }
         self.end_background_pick(session);
+        self.finish_inserting(session);
         self.library.finish_importing(session);
         self.end_recolor(session);
         session.set_touch_layer_opacity(None);
@@ -542,6 +583,24 @@ impl Interface {
     /// strokes (the GPU short of memory). Between frames only.
     pub fn let_go_of_kept(&mut self) {
         self.library.let_go_of_previews();
+    }
+
+    /// How big the interface shows `now` in `window` (the system's points) where that isn't simply as
+    /// the plugins say: a slider that sizes it is held, or it is on its way there after a switch.
+    pub fn interface_size(&mut self, window: (f32, f32), now: Instant) -> Option<f32> {
+        let at_once = self.actions_panel.take_reset();
+        if let Some((part, size)) = self.actions_panel.held_size() {
+            self.glide.hold();
+            return part.is_none().then_some(size);
+        }
+        let plugins = &self.prefs.plugins;
+        let said = crate::interface_glide::Sizes {
+            all: plugins.interface_scale(window.0, window.1),
+            parts: crate::panel::part_scales(plugins),
+        };
+        let at_once = at_once || crate::colour_drop::reduce_motion();
+        let (shown, moving) = self.glide.step(said, window, at_once, now);
+        moving.then_some(shown.all)
     }
 
     /// The plugins, which say how big the interface shows.
@@ -628,6 +687,13 @@ impl Interface {
         self.style_once(&ctx);
         // how big each part of the interface shows, as the plugins on say, before any of it draws
         crate::panel::set_part_scales(&ctx, &self.prefs.plugins);
+        if let Some((Some(part), size)) = self.actions_panel.held_size() {
+            crate::panel::hold_part_scale(&ctx, part, size);
+        } else if let Some(parts) = self.glide.parts() {
+            crate::panel::put_part_scales(&ctx, parts);
+            ctx.request_repaint();
+        }
+        crate::panel::fit_part_scales(&ctx);
         // and which notices show, and which panels float
         self.overlays.follow_plugins(&self.prefs.plugins);
         self.floating.follow(&self.prefs.plugins);
@@ -639,19 +705,26 @@ impl Interface {
         // looked at again soon while an insert is read, or brushes made
         let brushes_coming = self.brushes_added(session);
         // the autosave told of when it fails (once until a save works again; the storage full once
-        // until there is room, whichever meets it first), the palettes too
-        if let Some(said) = session.take_save_failure().and_then(procraft_core::save_failure_to_tell) {
+        // until there is room, whichever meets it first), the palettes too. Not under a page no
+        // notice shows over (the brush studio, a replay...): told unseen there, it was never told
+        // again, and hours went unsaved; it waits for the page to close
+        let seen = self.canvas_shown() || self.editor_open();
+        if seen && let Some(said) = session.take_save_failure().and_then(procraft_core::save_failure_to_tell) {
             self.overlays.notice(said, true);
         }
         // a crop or a smudge the GPU had no memory for
-        if let Some(why) = session.take_failure() {
+        if seen && let Some(why) = session.take_failure() {
             self.overlays.notice(why, true);
         }
         // text a transform distorted or warped, rasterized as it ended
         if let Some(said) = self.transform.take_told() {
             self.overlays.notice(said, true);
         }
-        if self.colours.palettes.take_failure().is_some() {
+        // the brushes' are told as they are opened (`files::open_brushes`)
+        if seen && let Some(said) = self.colours.palettes.take_unread() {
+            self.overlays.notice(said, true);
+        }
+        if seen && self.colours.palettes.take_failure().is_some() {
             self.overlays.notice(tr("The palettes couldn't be kept."), true);
         }
         // a mask current paints with masks' own colour
@@ -706,7 +779,10 @@ impl Interface {
         self.commands(&ctx, session, input);
         // the brush library closed: what was done in it is kept
         let brushes_open = self.open == Some(Popover::Brushes);
-        self.keep_brushes |= self.brushes_were_open && !brushes_open;
+        if self.brushes_were_open && !brushes_open {
+            self.library.keep_typed_name(session);
+            self.keep_brushes = true;
+        }
         self.brushes_were_open = brushes_open;
         let info = session.info();
         // a snapped shape's handles sit at window points, and the view can move under them from a
@@ -718,6 +794,8 @@ impl Interface {
         self.shortcuts(&ctx, session, &info);
         self.overlays.cursor_style = self.prefs.cursor_style;
         input.hover_shown = false;
+        input.covered = !self.canvas_shown() || self.text.editing();
+        self.keep_brushes |= std::mem::take(&mut input.brush_sized);
         input.turns_model = self.model && !session.model_flat();
         session.set_touch_companion(match self.companion.mode {
             crate::companion::Mode::None => None,
@@ -813,6 +891,7 @@ impl Interface {
         if self.crop.open {
             self.canvas_rect = Rect::EVERYTHING;
             self.crop.show(&ctx, &mut self.look, session);
+            self.overlays.show(ui, &mut self.look, colour, false);
             session.set_backdrops(Vec::new());
             self.popover_open = false;
             return;
@@ -823,6 +902,7 @@ impl Interface {
             guide_lines(ui.painter(), session);
             let mut glass = Vec::new();
             self.guide_editor.show(&ctx, &mut self.look, session, &mut glass);
+            self.overlays.show(ui, &mut self.look, colour, false);
             session.set_backdrops(glass);
             // a handle's menu takes a press on the canvas, to close
             self.popover_open = self.guide_editor.menu_open();
@@ -1147,9 +1227,21 @@ impl Interface {
             &ctx,
             Some((procraft_core::LayoutPiece::Transform, self.bottom_at(&ctx, procraft_core::LayoutPiece::Transform))),
         );
+        // ended by something else done to the artwork, which kept it: its box and bar go
+        if self.transform.on && !session.transform_open() {
+            self.transform.end(session, true);
+            self.selection.changed(session);
+        }
+        let transforming = self.transform.on;
         self.transform.show(&ctx, &mut self.look, session, &mut backdrops);
+        // left by its toolbar (Reset held), it ends the selection too, as by its button
+        if transforming && !self.transform.on {
+            self.selection.changed(session);
+        }
         crate::panel::drawing_bottom(&ctx, None);
+        let from = backdrops.len();
         self.plugin_panel(&ctx, session, &mut backdrops);
+        self.fade_plugin_panel(&ctx, &mut backdrops, from);
         // a texture control's sheet, over everything: what it changed kept as the card's would be
         if let Some(key) = self.actions_panel.take_textures_asked() {
             self.textures = crate::textures::Textures::open(&ctx, &self.prefs.plugins, &key);
@@ -1265,6 +1357,9 @@ impl Interface {
         self.blocked_alert(&ctx, session);
         _ = self.model_warning_alert.show(&ctx, &mut self.look);
         self.pdf_quality_alert(&ctx);
+        // the plugin store's window, over all of it but what asks
+        let asked = self.plugin_alert.is_open();
+        self.actions_panel.store_window(&ctx, &mut self.look, &self.prefs.plugins, asked, &mut backdrops);
         self.plugin_alert(&ctx);
         self.export_card.show(&ctx, &mut self.look);
         self.text_editor(&ctx, session);
@@ -1409,14 +1504,13 @@ impl Interface {
     /// one Previous brush goes back to.
     fn follow_brush(&mut self, session: &CanvasSession, tool: ToolKind) {
         let b = session.current_brush();
-        let now = (tool, b.set, b.index);
-        if let Some((was_tool, set, index)) = self.brush_now
+        if let Some((was_tool, was)) = self.brush_now
             && was_tool == tool
-            && (set, index) != (b.set, b.index)
+            && was != b.id
         {
-            self.brush_last = Some((set, index));
+            self.brush_last = Some(was);
         }
-        self.brush_now = Some(now);
+        self.brush_now = Some((tool, b.id));
     }
 
     /// Advanced settings' page, while it is up: a change is kept and the artwork follows it.
@@ -1440,22 +1534,30 @@ impl Interface {
     }
 
     /// With Color Description Notifications, the colour named in a message as it changes: at
-    /// once, or while it keeps changing, the latest at most every 150 ms.
+    /// once, or while it keeps changing, the latest at most every 150 ms. The eyedropper open, the
+    /// colour it would pick is named so, and again as what it reads is switched.
     fn name_colour(&mut self, ctx: &egui::Context) {
         const GAP: std::time::Duration = std::time::Duration::from_millis(150);
         if !self.prefs.colour_names {
             self.named = None;
             return;
         }
-        let rgb = to_hex(self.colours.rgb());
-        let (last, at) = *self.named.get_or_insert((rgb, Instant::now()));
-        if rgb == last {
+        let now = match &self.overlays.picking {
+            Some(p) => match p.rgb {
+                Some(rgb) => Named { rgb, picking: Some(p.from_layer) },
+                None => return,
+            },
+            None => Named { rgb: to_hex(self.colours.rgb()), picking: None },
+        };
+        let (last, at) = *self.named.get_or_insert((Named { picking: None, ..now }, Instant::now()));
+        if !now.said_after(last) {
+            self.named = Some((now, at));
             return;
         }
         let since = at.elapsed();
         if since >= GAP {
-            self.overlays.notice(procraft_core::colour_name(rgb), false);
-            self.named = Some((rgb, Instant::now()));
+            self.overlays.notice(procraft_core::colour_name(now.rgb), false);
+            self.named = Some((now, Instant::now()));
         } else {
             ctx.request_repaint_after(GAP - since);
         }
@@ -1464,6 +1566,10 @@ impl Interface {
     /// Text being edited, and the question about rasterizing a text layer.
     fn text_editor(&mut self, ctx: &egui::Context, session: &CanvasSession) {
         use crate::text::Said;
+        // (ended by something else done to the artwork, which kept it)
+        if self.text.editing() && session.editing_text().is_none() {
+            self.text.end(session, true);
+        }
         match self.text.show(ctx, &mut self.look, session) {
             Some(Said::Notice(text, warning)) => self.overlays.done(text, warning),
             Some(Said::Undo) => self.undo(session),
@@ -1515,6 +1621,19 @@ impl Interface {
     /// isn't, and the system's pointer stays where the pen went down, so the outline or the cross
     /// go on through the stroke.
     fn hover_cursor(&mut self, ctx: &egui::Context, session: &CanvasSession, info: &CanvasInfo, input: &mut Input) {
+        // a drag sizes the brush: it shows where the drag began, as big as it now is, and the
+        // system's pointer gives way (drawn by the frame, that pointer being elsewhere)
+        if let Some((x, y)) = input.sizing() {
+            let ppp = ctx.pixels_per_point();
+            let at = egui::pos2(x, y) / ppp;
+            self.overlays.pointer_room = None;
+            self.overlays.hover(session, info, ppp, Some(at));
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+            if !self.overlays.outline_shown() {
+                hover_cross(ctx, at);
+            }
+            return;
+        }
         let shown = session.adjustment_shown();
         let painting = shown.adjustment.is_none() && !self.selection.on && !self.transform.on;
         let on_canvas = |at: egui::Pos2| {
@@ -1785,6 +1904,9 @@ impl Interface {
     /// Undo (recoloring, the core takes back the open fill first).
     fn undo(&mut self, session: &CanvasSession) {
         self.feedback();
+        if self.step_editor(session, true) {
+            return;
+        }
         // transforming, the transform's last change goes back, the box with it
         if self.transform.on {
             self.transform.moved(session.transform_apply(procraft_core::TransformAction::Undo));
@@ -1818,6 +1940,21 @@ impl Interface {
         self.layers.follow_channel(session, &mut self.colours);
     }
 
+    /// Undo (`undo`) or redo with Crop and Resize or the guide editor open: the core steps the
+    /// editor's own changes, the artwork under it staying as it is. False with neither open.
+    fn step_editor(&mut self, session: &CanvasSession, undo: bool) -> bool {
+        if !self.crop.open && !self.guide_editor.open {
+            return false;
+        }
+        // (a handle's menu goes with the handle)
+        self.guide_editor.touched();
+        let name = if undo { session.undo() } else { session.redo() };
+        if name.is_some() {
+            self.step_notice(session, undo, name);
+        }
+        true
+    }
+
     /// The notice an undo (`undo`) or a redo of the step `name` shows, unless a plugin hides it.
     fn step_notice(&mut self, session: &CanvasSession, undo: bool, name: Option<String>) {
         if let Some(text) = session.step_notice(undo, name) {
@@ -1827,6 +1964,9 @@ impl Interface {
 
     fn redo(&mut self, session: &CanvasSession) {
         self.feedback();
+        if self.step_editor(session, false) {
+            return;
+        }
         // transforming, nothing is redone until it ends
         if self.transform.on {
             return;
@@ -1887,7 +2027,7 @@ impl Interface {
         match self.quick_menu.show(ctx, &mut self.look, session, &mut self.keep_brushes) {
             Some(crate::quick_menu::Ran::Action(action, at)) => self.run_quick_by_person(ctx, session, action, at),
             // a button set to a brush gives it to the current tool
-            Some(crate::quick_menu::Ran::Brush(b)) if session.select_brush(b.set, b.index) => {
+            Some(crate::quick_menu::Ran::Brush(b)) if session.select_brush_by_id(b.id) => {
                 self.keep_brushes = true;
                 self.library.library_changed();
             }
@@ -2004,8 +2144,8 @@ impl Interface {
             QuickAction::LayerOpacity => self.start_layer_opacity(session),
             QuickAction::PreviousBrush => {
                 // back to the brush chosen before this one (and Previous brush comes back here)
-                if let Some((set, index)) = self.brush_last
-                    && session.select_brush(set, index)
+                if let Some(brush) = self.brush_last
+                    && session.select_brush_by_id(brush)
                 {
                     self.keep_brushes = true;
                     self.library.library_changed();
@@ -2128,7 +2268,8 @@ impl Interface {
             }
         }
         self.library.add_brushes(session, brushes, true, &mut self.export_card);
-        if !pictures.is_empty() {
+        // (a picture isn't put on the artwork under Crop and Resize or the guide editor)
+        if !pictures.is_empty() && !self.crop.open && !self.guide_editor.open {
             self.open = None;
             self.insert_files(session, pictures, false);
         }
@@ -2170,7 +2311,7 @@ impl Interface {
                 crate::files::say(tr("This file has no brushes in it."));
             }
         }
-        self.keep_brushes |= std::mem::take(&mut self.library.changed);
+        self.keep_changed_brushes();
         self.library.importing()
     }
 
@@ -2189,6 +2330,42 @@ impl Interface {
             }
         });
         self.inserting.push(inserting);
+    }
+
+    /// The brush library, changed since it was last looked at, is to be kept.
+    fn keep_changed_brushes(&mut self) {
+        if std::mem::take(&mut self.library.changed) {
+            self.keep_brushes = true;
+            crate::files::brushes_changed();
+        }
+    }
+
+    /// Whether a picture or a video is still being brought in: the artwork is left once it is in.
+    pub fn inserting(&self) -> bool {
+        !self.inserting.is_empty()
+    }
+
+    /// Says what leaving the artwork waits for (see [`Interface::inserting`]).
+    pub fn tell_inserting(&mut self) {
+        self.overlays.notice(tr("Importing"), false);
+    }
+
+    /// The artwork is left: what is still being brought in waited for, so all of it is saved with the
+    /// artwork and nothing of it is left to act on the next.
+    fn finish_inserting(&mut self, session: &CanvasSession) {
+        for reading in std::mem::take(&mut self.inserting) {
+            for (inserted, _) in reading {
+                let full = matches!(inserted, Inserted::Picture(false) | Inserted::Frames { full: true, .. });
+                if full {
+                    crate::files::no_room_later(session);
+                }
+                match inserted {
+                    Inserted::Frames { assist: true, .. } => _ = session.set_animation_assist(true),
+                    Inserted::Failed(what) => crate::files::tell_later(tr("Can't insert it"), tr(what)),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// What inserts read meanwhile came to: a picture alone transformed, frames told of (Animation
@@ -2333,6 +2510,25 @@ impl Interface {
 
     /// Opens the plugin's filter `id` on the current layer, as [`Self::start_adjustment`] does. The
     /// artwork is saved first, the first time in a session.
+    /// A plugin's own panel, just drawn with its frost `backdrops` from `from` on, fading in as it comes
+    /// and out as it goes.
+    fn fade_plugin_panel(&mut self, ctx: &egui::Context, backdrops: &mut Vec<f32>, from: usize) {
+        let (now, smoothly) = (Instant::now(), !crate::colour_drop::reduce_motion());
+        let plugins = &self.prefs.plugins;
+        // (a ring is under the pen at once)
+        let card = plugins.panel().map(|panel| (!panel.ring).then(|| egui::Id::unique("plugin panel"))); // i18n: literal
+        let id = match card {
+            Some(card) => card,
+            None if plugins.drawn_panel().is_some() => Some(egui::Id::unique("drawn panel")), // i18n: literal
+            None => plugins.web_panel().map(|_| egui::Id::unique("web panel card")),          // i18n: literal
+        };
+        if let Some(id) = id {
+            let layer = egui::LayerId::new(egui::Order::Foreground, id);
+            self.panel_fades.drew(ctx, layer, backdrops, from, smoothly, now);
+        }
+        self.panel_fades.end(ctx, backdrops, smoothly, now);
+    }
+
     /// The panel a plugin's action showed, while it is open: a touch on it told to the plugin on a
     /// thread of its own (it may take seconds), Done closing it.
     fn plugin_panel(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, backdrops: &mut Vec<f32>) {
@@ -2785,6 +2981,12 @@ impl Interface {
         if !std::mem::replace(&mut self.plugins_platform, true) {
             self.prefs.plugins.use_platform(Arc::new(crate::plugin_platform::DesktopPlatform(ctx.clone())));
             self.prefs.plugins.set_foreground(true);
+            // what the plugin list kept says is broken is turned off before it runs (no network)
+            let plugins = Arc::clone(&self.prefs.plugins);
+            if self.actions_panel.store.start(&plugins) {
+                self.prefs.keep();
+                self.actions_panel.store.off_kept();
+            }
         }
         self.safe_mode_alert(ctx);
         // (a test's frames show no dialog of the system's, nor take the asks of another test)
@@ -2797,6 +2999,10 @@ impl Interface {
         }
         // the plugin store's: what to tell, and a download to ask about as a file is asked about
         self.actions_panel.store.poll();
+        if self.actions_panel.store.take_kept() {
+            self.prefs.keep();
+            self.actions_panel.store.off_kept();
+        }
         if let Some(said) = self.actions_panel.store.take_told() {
             self.plugin_alert.tell(tr("Plugin store"), &said, None);
         }
@@ -2982,7 +3188,7 @@ impl Interface {
             return;
         }
         self.choose_tool(session, target);
-        if session.select_brush(brush.set, brush.index) {
+        if session.select_brush_by_id(brush.id) {
             self.keep_brushes = true;
         }
         if self.open == Some(Popover::Brushes) {
@@ -3270,7 +3476,7 @@ impl Interface {
                 let shown =
                     self.library.show(ctx, &mut self.look, session, crate::panel::Hang::Button(button), backdrops);
                 // what was done in the library is kept
-                self.keep_brushes |= std::mem::take(&mut self.library.changed);
+                self.keep_changed_brushes();
                 // its grabber dragged out: it floats instead
                 if let Some((from, to)) = self.library.undock.take()
                     && self.floating.undock(procraft_core::FloatingPanel::Brushes, from, to)
@@ -3392,6 +3598,8 @@ impl Interface {
         use crate::floating_panels::Floating;
         use procraft_core::{FloatingPanel, LayoutPiece};
         self.floating.follow_pointer(ctx);
+        let (now, still) = (Instant::now(), crate::colour_drop::reduce_motion());
+        let smoothly = self.fades.switched(self.prefs.plugins.generation()) && !still;
         let order = self.floating.layout.order();
         for &piece in &order {
             let panel = match piece {
@@ -3416,7 +3624,10 @@ impl Interface {
             crate::panel::window_collapse(ctx, edge, collapses.then(|| self.any_collapsed()));
             // folded, its tab
             if window.folded {
+                let from = backdrops.len();
                 let touch = crate::floating_panels::tab(ctx, &mut self.look, window, piece_title(piece), backdrops);
+                let layer = egui::LayerId::new(egui::Order::Middle, crate::floating_panels::tab_id(piece_title(piece)));
+                self.fades.drew(ctx, layer, backdrops, from, smoothly, now);
                 if touch.unfold {
                     self.floating.fold(piece, false);
                 } else if touch.pressed
@@ -3433,6 +3644,7 @@ impl Interface {
                 self.floating.layout.tabs_of(piece).into_iter().map(|p| (p, piece_title(p), p == piece)).collect();
             crate::panel::window_tabs(ctx, tabs);
             let hang = crate::panel::Hang::Floating(rect);
+            let from = backdrops.len();
             let chrome = match panel {
                 None => {
                     // its own panel drawn as the window (see crate::panel::floating_in)
@@ -3465,7 +3677,7 @@ impl Interface {
                 }
                 Some(FloatingPanel::Brushes) => {
                     self.library.show(ctx, &mut self.look, session, hang, backdrops);
-                    self.keep_brushes |= std::mem::take(&mut self.library.changed);
+                    self.keep_changed_brushes();
                     std::mem::take(&mut self.library.chrome)
                 }
             };
@@ -3473,20 +3685,25 @@ impl Interface {
             crate::panel::window_tabs(ctx, Vec::new());
             crate::panel::window_collapse(ctx, None, None);
             self.window_chrome(ctx, piece, chrome);
+            if let Some(id) = window_id(piece) {
+                let layer = egui::LayerId::new(egui::Order::Middle, id);
+                self.fades.drew(ctx, layer, backdrops, from, smoothly, now);
+            }
         }
         // the Tool Belt, while a plugin says so
         self.tool_belt(ctx);
+        if self.floating.layout.belt_shown().is_some() {
+            let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("tool belt"));
+            let from = backdrops.len();
+            self.fades.drew(ctx, layer, backdrops, from, smoothly, now);
+        }
+        // those a plugin turned off took with it
+        self.fades.end(ctx, backdrops, smoothly, now);
         // the collapse buttons of the bars against a side, and the tabs of all that went in
         self.collapse_tabs(ctx);
         // the windows over one another as the layout orders them
         for &piece in &order {
-            let id = match piece {
-                LayoutPiece::Layers => egui::Id::unique("floating layers"),
-                LayoutPiece::Brushes => egui::Id::unique("floating brush library"),
-                LayoutPiece::Actions => egui::Id::unique("actions panel"),
-                LayoutPiece::Adjustments => egui::Id::unique("adjustments menu"),
-                _ => continue,
-            };
+            let Some(id) = window_id(piece) else { continue };
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
         }
         // the toolbars and an adjustment's controls: their strips, or their grabbers where they always are
@@ -3559,6 +3776,19 @@ impl Interface {
             edit_layout: self.floating.layout.look().edit,
         };
         let (shown, act) = self.actions_panel.show(ctx, &mut self.look, button, &showing, &mut self.prefs, backdrops);
+        // a live slider held: what it sets shows as it goes, and is kept as it is let go
+        if let Some(keep) = self.actions_panel.hold_slider(ctx, &self.prefs, Some(session)) {
+            self.prefs.apply(session);
+            if keep {
+                self.prefs.keep();
+            }
+        }
+        // a plugin's colour on the wheel, shown on the interface as it is dragged
+        let picks = (&*self.colours.palettes, self.colours.harmony, procraft_core::colours_in_p3(session.profile()));
+        if self.actions_panel.colour_wheel(ctx, &mut self.look, &mut self.prefs, picks) {
+            self.prefs.apply(session);
+            self.prefs.keep();
+        }
         match act {
             Some(Act::ImportPlugin) => {
                 if let Some(path) = crate::files::pick_plugin() {
@@ -3967,7 +4197,8 @@ impl Interface {
         if gone {
             return;
         }
-        egui::Area::new(egui::Id::unique("tool belt")).fixed_pos(rect.min).order(egui::Order::Middle).show(ctx, |ui| {
+        let id = egui::Id::unique("tool belt"); // i18n: literal
+        egui::Area::new(id).fixed_pos(rect.min).order(egui::Order::Middle).show(ctx, |ui| {
             // round, but square on its sides against the window's edges
             let sides = self.bars.touching(procraft_core::LayoutBar::Belt).unwrap_or_default();
             let corners = crate::chrome::bar_corners(ctx, egui::Id::unique("tool belt corners"), sides, 18.0 * k);
@@ -4082,6 +4313,7 @@ impl Interface {
                 || self.background_pick.is_some())
                 && self.colours.takes_keys())
             || self.animation.takes_keys()
+            || self.actions_panel.takes_keys()
     }
 
     /// Nothing covers the canvas: no full-screen page or editor is open.
@@ -4094,15 +4326,36 @@ impl Interface {
             || self.guide_editor.open
             || self.gesture_controls.open
             || self.canvas_info.is_some()
+            || self.actions_panel.store.window_open()
             || self.settings)
+    }
+
+    /// An editor that shows the canvas is open over it: Crop and Resize, the drawing guide's, the
+    /// Lighting Studio. Of the shortcuts only those in [`Self::editor_takes`] go through.
+    fn editor_open(&self) -> bool {
+        self.crop.open || self.guide_editor.open || self.lighting.open
+    }
+
+    /// Whether `shortcut` works with an editor open: the view's moves, and undo and redo where the
+    /// editor steps with them.
+    fn editor_takes(&self, shortcut: KeyShortcut) -> bool {
+        match shortcut {
+            KeyShortcut::ZoomView { .. }
+            | KeyShortcut::TurnView { .. }
+            | KeyShortcut::PanView { .. }
+            | KeyShortcut::FitView => true,
+            KeyShortcut::Undo | KeyShortcut::Redo => !self.lighting.open,
+            _ => false,
+        }
     }
 
     /// A hardware keyboard's shortcuts: the core's (keys.rs), and the desktop's own: Ctrl (⌘) with
     /// N, O, S (and Shift) for its files, with +, - and 0 for its view. A plugin rebinding keys takes
     /// each press as it says first; a plugin's panel asking for a key press takes the next.
     fn shortcuts(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, info: &CanvasInfo) {
-        // a text field, or the hex keypad, takes the keys; text being edited takes them all
-        if ctx.egui_wants_keyboard_input() || self.keys_taken() {
+        // a text field, or the hex keypad, takes the keys; text being edited takes them all; and a
+        // page over the canvas has none of the artwork's (they would change it unseen)
+        if ctx.egui_wants_keyboard_input() || self.keys_taken() || !(self.canvas_shown() || self.editor_open()) {
             return;
         }
         let keys: Vec<(Key, Modifiers, bool)> = ctx.input(|i| {
@@ -4115,24 +4368,25 @@ impl Interface {
                 .collect()
         });
         let mut asking = self.prefs.plugins.panel().is_some_and(|panel| panel.key_press);
+        // the modifier keys held and let go by themselves: the keys to hold for a drag
+        let held = ctx.input(|i| i.modifiers);
+        if let Some(press) = self.drag_keys.next(asking, !keys.is_empty(), held) {
+            self.tell_panel_key(ctx, session, press);
+        }
         for (key, modifiers, repeat) in keys {
             let Some(name) = key_name(key) else { continue };
             let press =
                 KeyCombo { key: name.into(), command: modifiers.command, shift: modifiers.shift, alt: modifiers.alt };
             if asking {
                 if !repeat {
-                    // the one press it asked for, told on a thread of its own (it may take a while)
+                    // the one press it asked for
                     asking = false;
                     match key {
                         Key::Escape => _ = escape(ctx),
                         Key::Space => self.space_to_panel = true,
                         _ => {}
                     }
-                    let (plugins, session, ctx) = (Arc::clone(&self.prefs.plugins), Arc::clone(session), ctx.clone());
-                    std::thread::spawn(move || {
-                        plugins.panel_key(press, session);
-                        ctx.request_repaint();
-                    });
+                    self.tell_panel_key(ctx, session, press);
                 }
                 ctx.input_mut(|i| i.consume_key(modifiers, key));
                 continue;
@@ -4148,6 +4402,8 @@ impl Interface {
                 continue;
             }
             let did = match self.prefs.plugins.key_press(press) {
+                // held down, only what goes a step at a time goes on: Ctrl+N asks once
+                Some(press) if repeat && !repeats(&press) => true,
                 Some(press) => self.press(ctx, session, info, &press),
                 // a key a plugin took away does nothing
                 None => true,
@@ -4158,10 +4414,24 @@ impl Interface {
         }
     }
 
+    /// The plugin's panel asking for a key press is told `press`, on a thread of its own (it may take
+    /// a while).
+    fn tell_panel_key(&self, ctx: &egui::Context, session: &Arc<CanvasSession>, press: KeyCombo) {
+        let (plugins, session, ctx) = (Arc::clone(&self.prefs.plugins), Arc::clone(session), ctx.clone());
+        std::thread::spawn(move || {
+            plugins.panel_key(press, session);
+            ctx.request_repaint();
+        });
+    }
+
     /// Does what `press` does (as a plugin rebinding keys took it): the desktop's own, else the
     /// core's shortcut on it. True if it did something.
     fn press(&mut self, ctx: &egui::Context, session: &CanvasSession, info: &CanvasInfo, press: &KeyCombo) -> bool {
         if press.command {
+            // (an editor open is done or cancelled before another artwork)
+            if self.editor_open() && matches!(press.key.as_str(), "n" | "o") {
+                return true;
+            }
             // Ctrl (⌘) with + or = zooms in about the window's middle, with - out, with 0 fits the
             // canvas (the desktop's own, as the R key's turn)
             let middle = ctx.content_rect().center() * ctx.pixels_per_point();
@@ -4189,8 +4459,9 @@ impl Interface {
         info: &CanvasInfo,
         press: &KeyCombo,
     ) -> bool {
+        let editing = self.editor_open();
         // a plugin's press with Alt before the app's shortcut taking the key alone
-        if self.prefs.plugins.plugin_press_first(press.clone()) {
+        if !editing && self.prefs.plugins.plugin_press_first(press.clone()) {
             return self.plugin_press(ctx, session, press);
         }
         let shortcut = procraft_core::key_shortcut(
@@ -4200,6 +4471,9 @@ impl Interface {
             press.alt,
             self.transform.on || self.selection.nudges(),
         );
+        if editing && !shortcut.is_some_and(|s| self.editor_takes(s)) {
+            return shortcut.is_some();
+        }
         let Some(shortcut) = shortcut else { return self.plugin_press(ctx, session, press) };
         let command = procraft_core::AppCommand::Key { shortcut };
         if self.prefs.plugins.dispatch(command.clone()) {
@@ -4306,6 +4580,37 @@ fn escape_untaken(ctx: &egui::Context) -> bool {
 
 fn escape_id() -> egui::Id {
     egui::Id::unique("escape taken")
+}
+
+/// The modifier keys held while a plugin's panel asks for a key press (the command key, Shift and
+/// Alt), to be told to it as the keys of a drag once let go with no other key pressed meanwhile.
+#[derive(Default)]
+struct DragKeys {
+    held: [bool; 3],
+    /// Another key was pressed with them: they were that press's.
+    spoiled: bool,
+}
+
+impl DragKeys {
+    /// A frame with `now` held, another key pressed in it if `pressed`: the press to tell a panel
+    /// `asking` for one, once they are all let go.
+    fn next(&mut self, asking: bool, pressed: bool, now: Modifiers) -> Option<KeyCombo> {
+        let now = [now.command, now.shift, now.alt];
+        let any = now.contains(&true);
+        if !asking || pressed {
+            *self = DragKeys { held: [false; 3], spoiled: any };
+            return None;
+        }
+        if any {
+            for (held, now) in self.held.iter_mut().zip(now) {
+                *held |= now;
+            }
+            return None;
+        }
+        let DragKeys { held, spoiled } = std::mem::take(self);
+        let [command, shift, alt] = held;
+        (held.contains(&true) && !spoiled).then(|| KeyCombo { key: "drag".into(), command, shift, alt })
+    }
 }
 
 /// The name the core's shortcuts know `key` by (keys.rs, as a plugin is told a press), if it has
@@ -4444,6 +4749,27 @@ fn style(ctx: &egui::Context) {
     });
 }
 
+/// Whether `press` held down does what it does again and again: the view's own keys, undo and redo,
+/// the brush's size, and the arrows moving what is transformed or selected. Nothing else does.
+fn repeats(press: &KeyCombo) -> bool {
+    if press.command && matches!(press.key.as_str(), "=" | "plus" | "-") {
+        return true;
+    }
+    let shortcut = procraft_core::key_shortcut(press.key.clone(), press.command, press.shift, press.alt, true);
+    matches!(
+        shortcut,
+        Some(
+            KeyShortcut::Undo
+                | KeyShortcut::Redo
+                | KeyShortcut::BrushSize { .. }
+                | KeyShortcut::Nudge { .. }
+                | KeyShortcut::ZoomView { .. }
+                | KeyShortcut::TurnView { .. }
+                | KeyShortcut::PanView { .. }
+        )
+    )
+}
+
 /// What an insert read on its own thread came to.
 enum Inserted {
     /// A picture on a layer of its own (to transform), or none for want of room.
@@ -4493,7 +4819,7 @@ fn read_insert(session: &CanvasSession, path: &std::path::Path, private: bool) -
         }
         return Inserted::Frames { added: done.added, full: done.full, assist: false };
     }
-    match image::load_from_memory(&bytes) {
+    match procraft_core::read_upright(&bytes) {
         Ok(picture) => {
             let rgba = picture.to_rgba8();
             let image =
@@ -4531,6 +4857,18 @@ fn bars_cover_canvas(ctx: &egui::Context, session: &CanvasSession) -> bool {
     procraft_core::bars_cover_canvas(canvas, top, side)
 }
 
+/// The window `piece` floats in, for one that has a window of its own.
+fn window_id(piece: procraft_core::LayoutPiece) -> Option<egui::Id> {
+    use procraft_core::LayoutPiece;
+    Some(match piece {
+        LayoutPiece::Layers => egui::Id::unique("floating layers"),
+        LayoutPiece::Brushes => egui::Id::unique("floating brush library"),
+        LayoutPiece::Actions => egui::Id::unique("actions panel"),
+        LayoutPiece::Adjustments => egui::Id::unique("adjustments menu"),
+        _ => return None,
+    })
+}
+
 fn piece_title(piece: procraft_core::LayoutPiece) -> &'static str {
     use procraft_core::LayoutPiece;
     match piece {
@@ -4549,6 +4887,8 @@ fn piece_title(piece: procraft_core::LayoutPiece) -> &'static str {
 
 #[cfg(test)]
 mod fit_walk;
+#[cfg(test)]
+mod palette_tests;
 #[cfg(test)]
 mod reference_tests;
 
@@ -4877,11 +5217,24 @@ mod tests {
         /// `key` pressed and let go with Ctrl (and Shift) held, as a keyboard sends it or a tablet's
         /// driver for one of its buttons.
         fn ctrl_key(&mut self, key: Key, shift: bool) {
-            let modifiers = Modifiers { ctrl: true, command: true, shift, ..Modifiers::NONE };
+            self.key(key, true, shift);
+        }
+
+        /// `key` pressed and let go, with Ctrl (`ctrl`) and Shift (`shift`).
+        fn key(&mut self, key: Key, ctrl: bool, shift: bool) {
+            let modifiers = Modifiers { ctrl, command: ctrl, shift, ..Modifiers::NONE };
             for pressed in [true, false] {
                 self.events.push(Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
             }
             self.frame();
+            self.frame();
+        }
+
+        /// `key` pressed and let go with `modifiers`, a frame after.
+        fn key_with(&mut self, key: Key, modifiers: Modifiers) {
+            for pressed in [true, false] {
+                self.events.push(Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+            }
             self.frame();
         }
 
@@ -4945,6 +5298,19 @@ mod tests {
             assert!(plugins.set_slider(format!("{INTERFACE}.{key}"), scale).is_some(), "{key}");
         }
         (plugins, dir)
+    }
+
+    /// The eyedropper's colour is named as it opens, changes, or is read from the other of the
+    /// canvas and the current layer; let go or cancelled, nothing is said again.
+    #[test]
+    fn the_eyedroppers_colour_is_named_at_each_switch() {
+        let own = |rgb| Named { rgb, picking: None };
+        let pick = |rgb, layer| Named { rgb, picking: Some(layer) };
+        assert!(own(2).said_after(own(1)) && !own(1).said_after(own(1)));
+        assert!(pick(1, false).said_after(own(1)));
+        assert!(!pick(1, false).said_after(pick(1, false)));
+        assert!(pick(1, true).said_after(pick(1, false)) && pick(2, true).said_after(pick(1, true)));
+        assert!(!own(1).said_after(pick(1, true)) && !own(3).said_after(pick(1, true)));
     }
 
     #[test]
@@ -5048,6 +5414,184 @@ mod tests {
         }
     }
 
+    /// Ctrl+Z and Ctrl+Shift+Z with Crop and Resize or the guide editor open leave the artwork under
+    /// it as it is: closed, its steps are where they were.
+    #[test]
+    fn ctrl_z_in_crop_and_the_guide_editor_leaves_the_artwork_alone() {
+        for crop in [true, false] {
+            let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+            w.session.set_guide_on(!crop);
+            for _ in 0..3 {
+                w.stroke();
+            }
+            w.ctrl_key(Key::Z, false);
+            if crop {
+                w.ui.crop.begin(&w.session);
+            } else {
+                w.ui.guide_editor.begin(&w.session);
+            }
+            w.frame();
+            // (more than there are of the artwork's, and one made again)
+            for shift in [false, false, false, false, true] {
+                w.ctrl_key(Key::Z, shift);
+            }
+            assert!(w.ui.crop.open == crop && w.ui.guide_editor.open != crop, "still open");
+            if crop {
+                w.session.set_touch_cropping(false);
+                w.session.crop_end(false);
+            } else {
+                w.session.set_touch_guide_editing(false);
+                w.session.guide_edit_end(false);
+            }
+            let left = |step: &dyn Fn() -> Option<String>| std::iter::from_fn(step).take(10).collect::<Vec<_>>();
+            let redone = left(&|| w.session.redo());
+            assert_eq!(redone, ["Paint stroke"], "crop {crop}");
+            let undone = left(&|| w.session.undo());
+            assert_eq!(undone.iter().filter(|n| *n == "Paint stroke").count(), 3, "crop {crop}: {undone:?}");
+        }
+    }
+
+    /// Every key of the app's pressed (as the keyboard gives it) in Crop and Resize and the guide
+    /// editor, none of undo's: closed, the artwork, its steps, the tool and the brush are as they
+    /// were, and nothing opened.
+    #[test]
+    fn the_keys_leave_the_artwork_alone_in_crop_and_the_guide_editor() {
+        for crop in [true, false] {
+            let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+            // (on already: the editor opened turns it on, a step)
+            w.session.set_guide_on(!crop);
+            for _ in 0..3 {
+                w.stroke();
+            }
+            w.session.select_shape(false, 100.0, 100.0, 500.0, 500.0, procraft_core::SelectionJoin::Add);
+            w.frame();
+            let seen = |w: &Window| {
+                let names: Vec<String> = w.session.layers().iter().map(|l| l.name.clone()).collect();
+                let picture = w.session.copy_canvas().map(|c| c.rgba);
+                let info = w.session.info();
+                (names, picture, info.tool, info.size, w.session.has_selection(), w.session.grey_view())
+            };
+            let before = seen(&w);
+            if crop {
+                w.ui.crop.begin(&w.session);
+            } else {
+                w.ui.guide_editor.begin(&w.session);
+            }
+            w.frame();
+            for (key, ctrl, shift) in WORKING_KEYS {
+                w.key(key, ctrl, shift);
+            }
+            w.frame();
+            assert!(w.ui.crop.open == crop && w.ui.guide_editor.open != crop, "still open");
+            assert!(w.ui.open.is_none() && !w.ui.transform.on && !w.ui.selection.on, "crop {crop}: nothing opened");
+            if crop {
+                w.session.set_touch_cropping(false);
+                w.session.crop_end(false);
+                w.ui.crop = Default::default();
+            } else {
+                w.session.set_touch_guide_editing(false);
+                w.session.guide_edit_end(false);
+                w.ui.guide_editor = Default::default();
+            }
+            for _ in 0..5 {
+                w.frame();
+            }
+            assert!(seen(&w) == before, "crop {crop}: the artwork, the tool and the brush as they were");
+            let undone: Vec<String> = std::iter::from_fn(|| w.session.undo()).take(10).collect();
+            assert_eq!(undone.iter().filter(|n| *n == "Paint stroke").count(), 3, "crop {crop}: {undone:?}");
+            assert!(undone[0] == "draw selection" && undone.len() <= 5, "crop {crop}: {undone:?}");
+        }
+    }
+
+    /// The app's keys that work on the artwork, or open something over it: with Ctrl, with Shift.
+    const WORKING_KEYS: [(Key, bool, bool); 24] = [
+        (Key::C, true, false),
+        (Key::X, true, false),
+        (Key::V, true, false),
+        (Key::A, true, false),
+        (Key::B, true, false),
+        (Key::U, true, false),
+        (Key::D, true, false),
+        (Key::J, true, false),
+        (Key::Backspace, true, false),
+        (Key::Delete, true, false),
+        (Key::Semicolon, true, false),
+        (Key::OpenBracket, true, false),
+        (Key::G, true, false),
+        (Key::E, false, false),
+        (Key::OpenBracket, false, false),
+        (Key::CloseBracket, false, true),
+        (Key::M, false, false),
+        (Key::S, false, false),
+        (Key::V, false, false),
+        (Key::L, false, false),
+        (Key::K, false, false),
+        (Key::X, false, false),
+        (Key::J, false, false),
+        (Key::U, false, false),
+    ];
+
+    /// With Transform open, a key that works on the artwork ends it first, keeping what it moved:
+    /// what the interface shows open is what the core has open.
+    #[test]
+    fn a_key_under_transform_never_leaves_its_box_up_with_nothing_in_it() {
+        let mut wrong = Vec::new();
+        for (key, ctrl, shift) in WORKING_KEYS {
+            let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+            w.stroke();
+            w.key(Key::V, false, false);
+            assert!(w.ui.transform.on);
+            w.key(Key::ArrowRight, false, false);
+            w.key(key, ctrl, shift);
+            for _ in 0..5 {
+                w.frame();
+            }
+            let inside = w.session.transform_arrow(0.0, 0.0).is_some();
+            if w.ui.transform.on != inside {
+                wrong.push(format!("{key:?} ctrl {ctrl}: shown {}, open {inside}", w.ui.transform.on));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// In Crop and Resize the turn's slider dragged is one step, however many moves, and another drag
+    /// another; Ctrl+Z takes them back one at a time and Ctrl+Shift+Z makes them again. So in the
+    /// guide editor with its colour bar.
+    #[test]
+    fn ctrl_z_in_crop_and_the_guide_editor_steps_its_sliders_drags() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        for crop in [true, false] {
+            let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+            let shown = |w: &Window| {
+                if crop { w.session.crop_shown().map_or(9.0, |c| c.angle) } else { w.session.guide().hue }
+            };
+            let bar = if crop {
+                w.ui.crop.begin(&w.session);
+                w.ui.crop.settings_shown(Rect::from_min_size(Pos2::ZERO, w.size))
+            } else {
+                w.session.set_guide_on(true);
+                w.ui.guide_editor.begin(&w.session);
+                Rect::from_min_size(pos2(0.0, 84.0), vec2(w.size.x, 10.0))
+            };
+            for _ in 0..3 {
+                w.frame();
+            }
+            let start = shown(&w);
+            let drag = |w: &mut Window, from: f32, to: f32| {
+                let at = pos2(bar.left() + bar.width() * from, bar.center().y);
+                w.mouse_slide(at, vec2(bar.width() * (to - from), 0.0), 5);
+                shown(w)
+            };
+            let first = drag(&mut w, 0.6, 0.7);
+            let second = drag(&mut w, 0.7, 0.9);
+            assert!(!near(first, start) && !near(second, first), "crop {crop}: {start} {first} {second}");
+            for (shift, now) in [(false, first), (false, start), (false, start), (true, first), (true, second)] {
+                w.ctrl_key(Key::Z, shift);
+                assert!(near(shown(&w), now), "crop {crop} shift {shift}: {} for {now}", shown(&w));
+            }
+        }
+    }
+
     /// A tablet's pen taps the side bar's undo and redo sliding some points as it lands (a small
     /// tablet's millimetre is several of the screen's points), or slowly: each is still a tap, as
     /// on a touch screen's buttons (a click stopped at 6 points and 0.8 s, so they were lost), by
@@ -5136,6 +5680,73 @@ mod tests {
         assert!(w.ui.overlays.outline_shown(), "hovering again, it shows again");
     }
 
+    /// A drag with the keys the Keyboard shortcuts plugin gives it: the brush's outline shows where it
+    /// began, bigger and bigger as the mouse goes right, and the size is kept as the side bar's is.
+    #[test]
+    fn a_drag_that_sizes_the_brush_shows_it_where_it_began() {
+        let dir = std::env::temp_dir().join(format!("procraft-drag-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = procraft_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        let id = plugins.plugins().into_iter().find(|p| p.id.ends_with(".keyboard-shortcuts")).unwrap().id;
+        assert!(plugins.set_on(id, true));
+        let style = crate::prefs::CursorStyle::Contrast;
+        let prefs = crate::prefs::Prefs { cursor_style: style, plugins, ..Default::default() };
+        let Some(mut w) = Window::open_with(vec2(1200.0, 800.0), prefs) else { return };
+        // (its code is made ready on a thread of its own)
+        let started = std::time::Instant::now();
+        while w.session.key_drag_held(false, true, false).is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "the plugin never started");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            w.session.use_plugins(Arc::clone(&w.ui.prefs.plugins));
+        }
+        w.session.set_brush_size(0.6);
+        let from = pos2(500.0, 400.0);
+        w.hover(from);
+        let keys = winit::keyboard::ModifiersState::SHIFT;
+        w.canvas_hears(&WindowEvent::ModifiersChanged(keys.into()));
+        let button = |w: &mut Window, state: ElementState| {
+            w.canvas_hears(&WindowEvent::MouseInput { device_id: DeviceId::dummy(), state, button: MouseButton::Left });
+            w.frame();
+        };
+        w.ui.keep_brushes = false;
+        button(&mut w, ElementState::Pressed);
+        let mut shown = Vec::new();
+        for k in 0..=6 {
+            w.hover(from + vec2(20.0 * k as f32, 5.0));
+            shown.push(w.ui.overlays.shown_at().expect("the outline shows"));
+        }
+        assert!(shown.iter().all(|(at, _)| (*at - from).length() < 0.5), "{shown:?}");
+        assert!(shown.windows(2).all(|w| w[1].1 > w[0].1), "{shown:?}");
+        assert!(!w.ui.keep_brushes, "not before it is let go");
+        button(&mut w, ElementState::Released);
+        assert!(w.ui.keep_brushes);
+        // as much wider as the mouse went right: its edges go out half as far each
+        let grown = shown.last().unwrap().1 - shown[0].1;
+        assert!((grown - 60.0).abs() < 0.1, "{shown:?}");
+        assert_eq!(w.session.undo(), None, "nothing painted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modifier_keys_held_and_let_go_alone_are_a_drag_s_keys_for_a_panel_asking() {
+        let (shift, alt) = (Modifiers::SHIFT, Modifiers::ALT);
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let told = |frames: &[(bool, bool, Modifiers)]| -> Vec<(bool, bool, bool)> {
+            let mut keys = DragKeys::default();
+            let said = frames.iter().filter_map(|&(asking, pressed, now)| keys.next(asking, pressed, now));
+            said.inspect(|p| assert_eq!(p.key, "drag")).map(|p| (p.command, p.shift, p.alt)).collect()
+        };
+        let none = Modifiers::NONE;
+        assert_eq!(told(&[(true, false, shift), (true, false, none), (true, false, none)]), [(false, true, false)]);
+        // let go one after the other
+        let both = Modifiers { alt: true, ..ctrl };
+        let frames = [(true, false, ctrl), (true, false, both), (true, false, alt), (true, false, none)];
+        assert_eq!(told(&frames), [(true, false, true)]);
+        // a key pressed with them, or no panel asking: no drag's
+        assert_eq!(told(&[(true, false, shift), (true, true, shift), (true, false, shift), (true, false, none)]), []);
+        assert_eq!(told(&[(false, false, shift), (true, false, shift), (true, false, none)]), []);
+    }
+
     /// The reporter's strokes (#603): a brush of several small shapes, drawn with the pen pressed
     /// lighter and harder, its outline shown where it paints. Every frame of them draws the outline,
     /// and no frame a thin line shooting out of it over the canvas.
@@ -5144,12 +5755,8 @@ mod tests {
         let prefs = crate::prefs::Prefs { cursor_shows: crate::prefs::CursorShows::Both, ..Default::default() };
         let Some(mut w) = Window::open_with(vec2(1200.0, 800.0), prefs) else { return };
         let library = w.session.brush_library();
-        let coromandel = library
-            .iter()
-            .enumerate()
-            .find_map(|(set, s)| s.brushes.iter().position(|b| b.name == "Coromandel").map(|i| (set as u32, i as u32)));
-        let (set, index) = coromandel.expect("the brush reported");
-        assert!(w.session.select_brush(set, index));
+        let coromandel = library.iter().flat_map(|set| &set.brushes).find(|b| b.name == "Coromandel");
+        assert!(w.session.select_brush_by_id(coromandel.expect("the brush reported").id));
         let light = crate::brush_pointer::strokes(2, Color32::BLACK).0;
         let (mut frames, mut sizes, mut furthest) = (0, std::collections::BTreeSet::new(), 0.0f32);
         for size in [0.1, 0.2, 0.35] {
@@ -5642,6 +6249,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A picture still being read as its artwork is left comes in and is saved with it, and nothing of
+    /// it acts on the artwork opened next.
+    #[test]
+    fn a_picture_still_being_brought_in_is_kept_with_the_artwork_left() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        let dir = std::env::temp_dir().join(format!("procraft-desktop-inserting-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        // (big, so that it is still being read below)
+        let picture = dir.join("picture.png");
+        image::RgbaImage::from_pixel(3000, 3000, image::Rgba([200, 30, 30, 255])).save(&picture).expect("a picture");
+        // (painted on: an empty layer would take the picture itself)
+        w.stroke();
+        let layers = w.session.layers().len();
+        let session = Arc::clone(&w.session);
+        w.ui.insert_files(&session, vec![picture], false);
+        assert!(w.ui.inserting());
+        w.ui.closing(&session);
+        assert!(!w.ui.inserting());
+        let saved = dir.join("left").to_string_lossy().into_owned();
+        assert_eq!(Arc::clone(&session).save_to_leave(saved.clone()), procraft_core::Leaving::Left);
+        assert_eq!(CanvasSession::open(saved).expect("saved").layers().len(), layers + 1, "the picture is lost");
+        let next = CanvasSession::new(400, 300);
+        next.set_display_scale(1.0);
+        next.use_gpu(w.gpu.clone());
+        next.show_in(w.size.x as u32, w.size.y as u32);
+        w.ui.opened(&next, 1.0);
+        w.session = next;
+        w.stroke();
+        for _ in 0..10 {
+            w.frame();
+        }
+        assert!(!w.ui.transform.on, "the picture's transform opened on the next artwork");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Artworks opened and left one after another in the same interface, as the app goes from one
     /// to the next through the gallery: each painted on with its panels shown in turn, a picker
     /// plugin's square drawn from it (the floating colour panel holds its session for that), then
@@ -5835,5 +6477,362 @@ mod tests {
         assert!(w.ui.text.asks_rasterize());
         assert!(!w.ui.text.editing());
         assert_eq!(current(&w), Some(upper));
+    }
+
+    /// A key held down: Ctrl+N asks for one new artwork and V opens Transform once, however long it
+    /// is held; undo goes on, and so does an arrow moving what is transformed.
+    #[test]
+    fn a_held_key_repeats_only_what_goes_a_step_at_a_time() {
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        for _ in 0..2 {
+            w.stroke();
+        }
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let hold = |w: &mut Window, key: Key, modifiers: Modifiers| {
+            for n in 0..4 {
+                let physical_key = Some(key);
+                w.events.push(Event::Key { key, physical_key, pressed: true, repeat: n > 0, modifiers });
+                w.frame();
+            }
+            w.events.push(Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers });
+            w.frame();
+        };
+        w.ui.actions.clear();
+        hold(&mut w, Key::N, ctrl);
+        assert_eq!(w.ui.actions.len(), 1, "Ctrl+N held");
+        w.ui.actions.clear();
+        hold(&mut w, Key::V, Modifiers::NONE);
+        assert!(w.ui.transform.on, "V held");
+        // (no drag to cancel: the box as it stands)
+        let left = |w: &Window| w.session.transform_cancel_drag().expect("a transform open").corners[0];
+        let before = left(&w);
+        hold(&mut w, Key::ArrowRight, Modifiers::NONE);
+        let moved = left(&w) - before;
+        assert!((moved - 4.0).abs() < 0.01, "an arrow held moved it by {moved}");
+        w.key_with(Key::V, Modifiers::NONE);
+        assert!(!w.ui.transform.on);
+        assert!(w.session.info().can_undo);
+        hold(&mut w, Key::Z, ctrl);
+        assert!(!w.session.info().can_undo, "Ctrl+Z held");
+        let press = |key: &str, command| KeyCombo { key: key.into(), command, shift: false, alt: false };
+        assert!(repeats(&press("=", true)) && repeats(&press("-", true)));
+        assert!(repeats(&press("[", false)) && !repeats(&press("s", true)));
+    }
+
+    /// The plugin store's window over the canvas, its Actions panel under it, reading from nowhere.
+    fn open_store(w: &mut Window, name: &str) {
+        let folder = std::env::temp_dir().join(format!("procraft-store-{name}-{}", std::process::id()));
+        w.ui.open = Some(Popover::Actions);
+        let store = &mut w.ui.actions_panel.store;
+        store.folder = Some(folder);
+        store.sources = Some(crate::store_net::fixture::nowhere());
+        store.open_window(&Arc::clone(&w.ui.prefs.plugins));
+    }
+
+    /// The store's window takes every press: a stroke over it paints nothing, one beside it only closes
+    /// it, and the Actions panel it came from is there after.
+    #[test]
+    fn a_stroke_over_the_plugin_store_paints_nothing() {
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        w.frame();
+        open_store(&mut w, "stroke");
+        w.frame();
+        w.frame();
+        let edits = w.session.edits();
+        w.stroke();
+        assert_eq!(w.session.edits(), edits);
+        assert!(w.ui.actions_panel.store.window_open(), "it stays");
+        w.click(pos2(10.0, 400.0));
+        w.frame();
+        assert!(!w.ui.actions_panel.store.window_open());
+        assert_eq!(w.session.edits(), edits);
+        assert_eq!(w.ui.open, Some(Popover::Actions));
+        w.key_with(Key::Escape, Modifiers::NONE);
+        w.frame();
+        assert_eq!(w.ui.open, None, "Escape is the panel's again");
+    }
+
+    /// The brush studio, the guide's editor and a crop end with the artwork they were opened on: another
+    /// one coming in (Open's, read meanwhile) had them over it, the guide's editor changing its guide.
+    #[test]
+    fn what_is_open_over_the_canvas_ends_with_its_artwork() {
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        let ctx = w.ctx.clone();
+        w.ui.studio.begin(&ctx, &w.session, None);
+        w.ui.closing(&w.session);
+        assert!(!w.ui.studio.open, "the brush studio");
+        w.ui.guide_editor.begin(&w.session);
+        w.ui.closing(&w.session);
+        assert!(!w.ui.guide_editor.open, "the guide's editor");
+        assert!(w.session.guide().on, "its guide kept");
+        w.ui.crop.begin(&w.session);
+        assert!(w.session.crop_shown().is_some());
+        w.ui.closing(&w.session);
+        assert!(!w.ui.crop.open && w.session.crop_shown().is_none(), "the crop");
+        w.frame();
+        assert!(w.ui.canvas_shown());
+    }
+
+    /// A save that fails under the brush studio, where no notice shows, is told once it closes: told
+    /// there it was over unseen, and isn't told again while saves go on failing. Palettes too.
+    #[test]
+    fn a_failed_save_under_the_brush_studio_is_told_once_it_closes() {
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        // a file where their folder would be: nothing can be saved there
+        let blocked = std::env::temp_dir().join(format!("procraft-ui-blocked-{}", std::process::id()));
+        std::fs::write(&blocked, b"not a folder").unwrap();
+        let palettes = blocked.join("palettes.json").to_string_lossy().into_owned();
+        w.ui.colours.palettes = procraft_core::Palettes::open(palettes);
+        let ctx = w.ctx.clone();
+        w.ui.studio.begin(&ctx, &w.session, None);
+        w.frame();
+        w.ui.colours.palettes.add();
+        w.frame();
+        assert!(w.ui.colours.palettes.take_failure().is_some(), "taken with nowhere to show it");
+        // palettes that couldn't be read as the app started
+        let damaged = std::env::temp_dir().join(format!("procraft-ui-damaged-{}.json", std::process::id()));
+        std::fs::write(&damaged, b"{\0\0\0").unwrap();
+        let unread = procraft_core::Palettes::open(damaged.to_string_lossy().into_owned());
+        let _ = std::fs::remove_file(damaged.with_extension("json.unreadable"));
+        w.ui.colours.palettes = unread;
+        w.frame();
+        assert!(w.ui.colours.palettes.take_unread().is_some(), "taken with nowhere to show it");
+        // the artwork's, a few seconds after it changes: the studio stays open well past that and as
+        // long as a notice shows
+        Arc::clone(&w.session).start_autosave(blocked.to_string_lossy().into_owned());
+        w.session.add_layer();
+        for _ in 0..70 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            w.frame();
+        }
+        w.session.studio_end(false);
+        w.ui.studio.open = false;
+        let told = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            w.frame();
+            w.text_at(tr("This artwork couldn't be saved.")).is_some()
+        });
+        w.session.stop_autosave();
+        let _ = std::fs::remove_file(&blocked);
+        assert!(told, "never told");
+    }
+
+    /// The Brush Studio, the settings and the other pages over the canvas leave the artwork alone
+    /// whatever is pressed: Ctrl+Z, Ctrl+J, Ctrl+Backspace, V, Ctrl+N. With the page closed they work.
+    #[test]
+    fn shortcuts_leave_the_artwork_alone_under_a_page() {
+        for page in ["studio", "settings", "gestures", "store", "crop", "guide"] {
+            let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+            for _ in 0..3 {
+                w.stroke();
+            }
+            let steps = page != "crop" && page != "guide";
+            match page {
+                "studio" => {
+                    let ctx = w.ctx.clone();
+                    w.ui.studio.begin(&ctx, &w.session, None);
+                }
+                "settings" => w.ui.settings = true,
+                "gestures" => w.ui.gesture_controls.open = true,
+                "store" => open_store(&mut w, "shortcuts"),
+                "crop" => w.ui.crop.begin(&w.session),
+                _ => {
+                    w.session.set_guide_on(true);
+                    w.ui.guide_editor.begin(&w.session);
+                }
+            }
+            w.frame();
+            assert!(!w.ui.canvas_shown(), "{page}");
+            let (edits, layers) = (w.session.edits(), w.session.layers().len());
+            w.ui.actions.clear();
+            let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+            let keys =
+                [(Key::J, ctrl), (Key::Backspace, ctrl), (Key::X, ctrl), (Key::N, ctrl), (Key::V, Modifiers::NONE)];
+            for (key, modifiers) in keys.into_iter().chain(steps.then_some((Key::Z, ctrl))) {
+                w.key_with(key, modifiers);
+                assert_eq!((w.session.edits(), w.session.layers().len()), (edits, layers), "{page}: {key:?}");
+                assert!(!w.ui.transform.on && w.ui.actions.is_empty(), "{page}: {key:?}");
+            }
+        }
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        w.stroke();
+        let edits = w.session.edits();
+        w.ctrl_key(Key::Z, false);
+        assert_ne!(w.session.edits(), edits, "nothing over the canvas");
+    }
+
+    /// A phone's tester: a finger on a handle of the letters chosen moved the text instead. By a
+    /// finger (an own touch the interface takes as the pointer) and by the mouse.
+    #[test]
+    fn a_handle_of_the_letters_chosen_is_dragged_and_the_box_from_elsewhere() {
+        for finger in [true, false] {
+            let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+            let ctx = w.ctx.clone();
+            assert!(w.ui.text.add(&ctx, &w.session, [0.0; 3]));
+            w.frame();
+            w.events.push(Event::Text("one two three".to_owned()));
+            for _ in 0..3 {
+                w.frame();
+            }
+            let info = |w: &Window| w.session.layer_text(w.session.editing_text().unwrap()).unwrap();
+            assert_eq!(info(&w).text, "one two three");
+            // where the caret at `i` shows: its line's top and foot
+            let line = |w: &Window, i: u32| {
+                let (c, m) = (procraft_core::text_caret(info(w), i), w.session.view_matrix());
+                let on = |y: f32| pos2(m[0] * c[0] + m[2] * y + m[4], m[1] * c[0] + m[3] * y + m[5]);
+                (on(c[1]), on(c[2]))
+            };
+            let button = |w: &mut Window, phase: TouchPhase, at: Pos2| {
+                if finger {
+                    let location = PhysicalPosition::new(f64::from(at.x), f64::from(at.y));
+                    w.egui_touch(&Touch { device_id: DeviceId::dummy(), phase, location, force: None, id: 5 });
+                } else {
+                    w.events.push(Event::PointerMoved(at));
+                    if phase != TouchPhase::Moved {
+                        w.events.push(Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed: phase == TouchPhase::Started,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                w.frame();
+            };
+            let drag = |w: &mut Window, from: Pos2, to: Pos2| {
+                button(w, TouchPhase::Started, from);
+                for k in 1..=5 {
+                    button(w, TouchPhase::Moved, from.lerp(to, k as f32 / 5.0));
+                }
+                button(w, TouchPhase::Ended, to);
+                // clicks after it don't count on from it
+                w.time += 1.0;
+                w.frame();
+                w.frame();
+            };
+            // a word chosen, its handles dragged from beside their dots: the end, then the start
+            let before = info(&w);
+            let (a, b) = line(&w, 5);
+            let word = a.lerp(b, 0.5);
+            for _ in 0..2 {
+                button(&mut w, TouchPhase::Started, word);
+                button(&mut w, TouchPhase::Ended, word);
+            }
+            w.time += 1.0;
+            w.frame();
+            w.frame();
+            assert_eq!(w.ui.text.chosen(), (4, 7), "finger {finger}");
+            let off = vec2(4.0, 9.0);
+            let (from, to) = (line(&w, 7).1 + off, line(&w, 11).1 + off);
+            drag(&mut w, from, to);
+            assert_eq!(w.ui.text.chosen(), (4, 11), "finger {finger}");
+            let (from, to) = (line(&w, 4).0 - off, line(&w, 1).0 - off);
+            drag(&mut w, from, to);
+            assert_eq!(w.ui.text.chosen(), (1, 11), "finger {finger}");
+            assert_eq!(info(&w), before, "the text stayed where it is");
+            // what is typed takes their place
+            w.events.push(Event::Text("X".to_owned()));
+            w.frame();
+            w.frame();
+            assert_eq!(info(&w).text, "oXee");
+        }
+    }
+
+    /// `words` on the interface pressed and held for a second, then let go.
+    fn hold_words(w: &mut Window, words: &str) {
+        let at = w.text_at(words).expect("it shows");
+        w.hover(at);
+        w.mouse_button(at, true);
+        for _ in 0..60 {
+            w.frame();
+        }
+        w.mouse_button(at, false);
+        w.frame();
+    }
+
+    /// Clear held in the selection tool lets go of what is selected and leaves the tool, tapped only
+    /// the first; Reset held in Transform puts the layer back and leaves, tapped only the first.
+    #[test]
+    fn clear_and_reset_held_leave_their_tools() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        w.stroke();
+        let layer = w.session.layers().into_iter().find(|l| l.current).unwrap().id;
+        for held in [false, true] {
+            w.ui.toggle_selection(&w.session);
+            assert!(w.session.select_layer_contents(layer));
+            w.ui.selection.changed(&w.session);
+            w.frame();
+            w.frame();
+            if held {
+                hold_words(&mut w, "Clear");
+            } else {
+                let at = w.text_at("Clear").unwrap();
+                w.click(at);
+            }
+            assert!(!w.session.has_selection());
+            assert_eq!(w.ui.selection.on, !held);
+            if !held {
+                w.ui.toggle_selection(&w.session);
+            }
+        }
+        let before = w.painted();
+        for held in [false, true] {
+            w.ui.toggle_transform(&w.session);
+            w.frame();
+            w.session.transform_apply(procraft_core::TransformAction::FitToCanvas);
+            w.frame();
+            if held {
+                hold_words(&mut w, "Reset");
+            } else {
+                let at = w.text_at("Reset").unwrap();
+                w.click(at);
+            }
+            assert_eq!(w.ui.transform.on, !held);
+            if !held {
+                w.ui.transform.end(&w.session, true);
+            }
+            assert_eq!(w.painted(), before, "back as it was");
+        }
+    }
+
+    /// Add Frame tapped adds an empty frame; held, a copy of the current one, and only one.
+    #[test]
+    fn add_frame_held_duplicates_the_frame() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        w.stroke();
+        let painted = w.painted();
+        assert!(painted > 0 && w.session.set_animation_assist(true));
+        w.frame();
+        w.frame();
+        let frames = w.session.animation_frames().len();
+        hold_words(&mut w, "Add Frame");
+        assert_eq!(w.session.animation_frames().len(), frames + 1);
+        assert_eq!(w.painted(), painted, "the copy is current");
+        let at = w.text_at("Add Frame").unwrap();
+        w.click(at);
+        assert_eq!(w.session.animation_frames().len(), frames + 2);
+        assert_eq!(w.painted(), 0);
+    }
+
+    /// The colour dragged onto the canvas with the modify key (Alt) held goes straight into Continue
+    /// filling; without it, the band only offers to.
+    #[test]
+    fn a_colour_dropped_with_the_modify_button_held_goes_on_filling() {
+        for held in [false, true] {
+            let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+            w.frame();
+            w.frame();
+            let button = w.tool_button(BarButton::Colour, 1.0);
+            let middle = w.paper().center();
+            w.hover(button);
+            w.input.hold_modify(held);
+            w.mouse_button(button, true);
+            w.mouse_drag(button, middle, 12);
+            w.mouse_button(middle, false);
+            w.input.hold_modify(false);
+            w.frame();
+            assert!(w.painted() > 0, "it filled");
+            assert_eq!(w.ui.drop.filling(), held);
+        }
     }
 }
